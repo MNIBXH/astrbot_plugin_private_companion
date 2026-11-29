@@ -477,6 +477,9 @@ class NativeExtensionRegistry(AstrBotToolPort):
             application.daily_outfit.port = self
         if getattr(application, "qzone_life_images", None) is not None:
             application.qzone_life_images.port = self
+        generated_images = getattr(getattr(application, "messages", None), "generated_images", None)
+        if generated_images is not None:
+            generated_images.read_qzone_life_image = self.read_qzone_life_image
         proactive_images = getattr(getattr(application, "proactive", None), "images", None)
         if proactive_images is not None:
             proactive_images.port = self
@@ -623,6 +626,19 @@ class NativeExtensionRegistry(AstrBotToolPort):
     def outfit_image_route(self, context, identity=None):
         return self.role_image_route(context, identity)
 
+    def read_qzone_life_image(self, spec, operation_id, receipt_ref, *, load_content=True):
+        from companion_v2.qzone.life_images import CALL_ID
+
+        for declaration, lease in self._entries.values():
+            if declaration.descriptor.tool.action != "image.generate":
+                continue
+            read = getattr(lease.port, "read_background_original", None)
+            if callable(read):
+                return read(json.loads(encode(spec.context)), origin_key=spec.context.key,
+                            task_id=spec.task_id, invocation_id=spec.request_ref, call_id=CALL_ID,
+                            operation_id=operation_id, receipt_ref=receipt_ref, load_content=load_content)
+        return None
+
     def role_image_route(self, context, identity=None):
         external = self.application.external if self.application else None
         if external is None:
@@ -700,14 +716,36 @@ class NativeExtensionRegistry(AstrBotToolPort):
                 return self._preflight_failure(invocation, error.code, prefix="astrbot.camera-preflight.")
         request = invocation_request(invocation)
         if action in IMAGE_ACTIONS and self.runtime is not None:
-            from companion_v2.conversation.media.output_settings import effective_settings, apply_prompts
+            from companion_v2.conversation.media.output_settings import (
+                apply_prompts,
+                effective_settings,
+                resolve_image_subject_intent,
+            )
             preferences = effective_settings(self.runtime, invocation.context)
-            prompts = apply_prompts(request["arguments"], action, preferences)
-            request["image_prompt"] = {"positive":prompts["prompt"], "negative":prompts["negative_prompt"]}
-            nai_prompts = apply_prompts(request["arguments"], action,
-                                       {**preferences, "style": "custom", "style_prompt": ""})
+            effective_roles = ()
+            if reference_lease is not None:
+                effective_roles = reference_lease.selected_roles()
+            elif action == "image.edit" and str(request["arguments"].get("artifact_id") or "").strip():
+                effective_roles = ("edit_source",)
+            intent = resolve_image_subject_intent(
+                request["arguments"], action, preferences, reference_roles=effective_roles,
+            )
+            prompts = apply_prompts(
+                request["arguments"], action, preferences, reference_roles=effective_roles,
+            )
+            request["image_prompt"] = {"positive": prompts["prompt"], "negative": prompts["negative_prompt"]}
+            nai_prompts = apply_prompts(
+                request["arguments"], action,
+                {**preferences, "style": "custom", "style_prompt": ""},
+                reference_roles=effective_roles,
+            )
             request["nai_prompt"] = {"positive": nai_prompts["prompt"],
                                     "negative": request["arguments"].get("negative_prompt", "")}
+            request["image_intent"] = {
+                "subject_mode": intent["subject_mode"],
+                "preserve_source_style": intent["preserve_source_style"],
+                "allow_fallback_references": intent["allow_fallback_references"],
+            }
         if invocation.descriptor.tool.action == TOGETHER_CREATE_ACTION:
             if self.persona_guard is None:
                 raise TaskError("native_persona_guard_missing", "room creation requires a verified host persona")
