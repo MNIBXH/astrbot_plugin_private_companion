@@ -31,6 +31,15 @@
 `validate_judge` 与上游逐字相同，`claim()` 仍带 `held >= capacity` 保护，上游全部契约测试通过。
 文件保留在仓库中等待按新契约迁移，暂不纳入发布门禁。
 
+### 待迁移：`tests/test_proactive_zone.py`
+
+该文件 pin 了 fork 的 zoned-contact 续轮契约（`ProactiveContacts.attach_qzone` +
+`ZONE_FOLLOWUP` 追加轮 + `_zone_followup_refresh` 校验）。上游 7.1.0+ 把主动联系
+改为结构化输出，开口轮不再携带工具目录，模型一旦调用空间工具整轮以
+`model_tools_not_offered` 失败——测试自身的 docstring 已按此新契约断言
+（"zone round 直接 failed"）。QQ 空间发布能力由上游 `qzone_life_publisher`
+独立保留。测试文件保留在仓库中等待按新契约迁移，暂不纳入发布门禁。
+
 ## 二、发布契约定制
 
 上游把版本号硬编码在 5 处，并在 `verify_v2_release.py` 里硬校验 `metadata.yaml` 的

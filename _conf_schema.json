@@ -9,7 +9,53 @@
         "hint": "适合低配置设备或远程访问卡顿的环境。保存后请重载插件；性能模式下如需修改高级设置，请先关闭本项并重载。",
         "type": "bool",
         "default": false
+      },
+      "profile": {
+        "description": "性能调优档位",
+        "hint": "自动推荐（auto）会根据本机可用内存与 CPU 核心数自动匹配；也可手动选省内存轻量化（eco）、平衡推荐（balanced）、高性能流畅（turbo）或兼容稳妥（compat）。请在「陪伴小屋 → 资料与维护 → 性能调优」中管理。",
+        "type": "string",
+        "options": [
+          "auto",
+          "eco",
+          "balanced",
+          "turbo",
+          "compat"
+        ],
+        "default": "auto",
+        "invisible": true
+      },
+      "overrides": {
+        "description": "性能高级微调覆盖项",
+        "hint": "仅保存手动微调过的参数覆盖值，由陪伴小屋「资料与维护 → 性能调优」管理。",
+        "type": "dict",
+        "default": {},
+        "invisible": true
       }
+    }
+  },
+  "qq_pre_reply_reaction": {
+    "description": "QQ 回复前表情",
+    "hint": "NapCat / OneBot v11 确认进入模型回复后，在原消息上贴表情。回复后自动撤销。",
+    "type": "object",
+    "items": {
+      "enabled": {"description": "启用回复前表情", "type": "bool", "default": false},
+      "emoji_id": {"description": "QQ 表情编号", "type": "int", "default": 212},
+      "scope": {
+        "description": "适用回复范围",
+        "type": "string",
+        "options": ["all", "companion"],
+        "default": "all"
+      },
+      "clear_after_reply": {"description": "回复后撤销表情", "type": "bool", "default": true}
+    }
+  },
+  "qzone_credential_watch": {
+    "description": "QQ 空间凭据自动恢复",
+    "hint": "空间已启用时在后台尝试恢复凭据，按连接状态退避。可向同一 QQ 账号下的核心管理员私聊报告状态。",
+    "type": "object",
+    "items": {
+      "enabled": {"description": "启用凭据自动恢复", "type": "bool", "default": false},
+      "notify_admin": {"description": "向核心管理员发送凭据状态", "type": "bool", "default": true}
     }
   },
   "storage": {
@@ -582,7 +628,7 @@
       "timeout_seconds": {
         "description": "合成超时秒数",
         "type": "int",
-        "default": 30
+        "default": 120
       },
       "trigger_keywords": {
         "description": "请求触发词",
@@ -1092,53 +1138,6 @@
       }
     }
   },
-  "qq_pre_reply_reaction": {
-    "description": "QQ 表情预回应（NapCat / OneBot v11）",
-    "hint": "消息被唤醒、确认要回复后，在等待模型回复的这段时间里，给「触发回复的那条消息」贴一个表情；未命中回复的消息不贴。只支持 NapCat / OneBot v11 的 set_msg_emoji_like 扩展动作，其他平台自动跳过。贴表情失败不会影响正常回复。",
-    "type": "object",
-    "items": {
-      "enabled": {
-        "description": "启用表情预回应",
-        "hint": "默认关闭。保存后重载插件生效；建议先在本地用小号 QQ 试，再上生产。",
-        "type": "bool",
-        "default": false
-      },
-      "emoji_id": {
-        "description": "「处理中 / 等待」表情 ID",
-        "hint": "QQ 表情 ID：212=🤔思考（默认，处理中）、324=👌收到/等待、32=✅、351=👍、319=🎉、0=😲、14=🙂、67=❤️。填 NapCat 支持的整数。",
-        "type": "int",
-        "default": 212
-      },
-      "emoji_type": {
-        "description": "表情类型",
-        "hint": "NapCat 官方接口只需要 message_id / emoji_id / set 三个参数；这里保留 emoji_type 是为了与本机已装的 parser 插件保持一致。留空则不传这个参数。",
-        "type": "string",
-        "default": "1"
-      },
-      "scope": {
-        "description": "作用范围",
-        "hint": "all = 只要这条消息被唤醒、确定要回复就贴（默认，符合需求）；companion = 额外要求陪伴小屋在准入阶段挂过核心回复上下文，只给陪伴小屋接管的消息贴。",
-        "type": "string",
-        "options": [
-          "companion",
-          "all"
-        ],
-        "default": "all"
-      },
-      "clear_after_reply": {
-        "description": "回复发出后撤销表情",
-        "hint": "开启后，机器人正式回复发出时自动把「处理中」表情取消；关闭则一直保留在这条消息上。",
-        "type": "bool",
-        "default": true
-      },
-      "timeout_seconds": {
-        "description": "兜底撤销时间（秒）",
-        "hint": "模型失败、事件被丢弃等没有发出回复时，最多保留这么久再自动撤销，避免表情永久挂着。默认 180 秒。",
-        "type": "int",
-        "default": 180
-      }
-    }
-  },
   "legacy": {
     "description": "兼容｜从 V1 迁移数据",
     "hint": "首次从 V1 换到 V2 时用。V1 的数据留在原来的插件数据目录里，这里填它的绝对路径（例如 …/data/plugin_data/astrbot_plugin_private_companion）。留空则按 V2 数据目录的同级目录自动寻找 V1。迁移是只读 V1、单向写入 V2：过程中不会修改或删除 V1 的任何文件，所以可以先试算几遍再决定。实际执行在「陪伴小屋 → 开始使用」的最后一步完成。",
@@ -1151,5 +1150,36 @@
         "default": ""
       }
     }
+  },
+  "private_debounce_semantic": {
+    "description": "私聊语义防抖",
+    "type": "object",
+    "items": {
+      "model_dir": {
+        "description": "本地模型目录",
+        "type": "string",
+        "default": "",
+        "hint": "填写 AstrBot 进程可读取的绝对目录。目录下应直接包含 model.onnx 和 tokenizer/tokenizer.json。已有消息防抖插件模型可复用，手动下载方法见 README「配置本地 ONNX 语义防抖」。留空时使用计时防抖。"
+      },
+      "threshold": {
+        "description": "完整性阈值",
+        "hint": "范围为大于 0 至 1，分数低于阈值时继续等补话。",
+        "type": "float",
+        "default": 0.8
+      },
+      "maximum_wait_ms": {
+        "description": "未说完时等待毫秒",
+        "hint": "范围 10～120000，从最近一条消息起算。仍受陪伴小屋中的单轮总上限限制。",
+        "type": "int",
+        "default": 15000
+      },
+      "inference_timeout_ms": {
+        "description": "推理超时毫秒",
+        "hint": "范围 10～10000，推理超时后按原静默规则收口。",
+        "type": "int",
+        "default": 1500
+      }
+    },
+    "hint": "仅在陪伴小屋「私聊节奏 · 连续输入 → 语义补话判断」选择「本地 ONNX 小模型」时需要配置：在 AstrBot 的 Python 环境安装 onnxruntime 和 tokenizers，填写模型目录并重载插件。若选择「复用 Laya 决策模型」，则无需配置此处。"
   }
 }

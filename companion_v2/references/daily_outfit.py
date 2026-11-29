@@ -223,7 +223,7 @@ def load_daily_outfit_record(runtime, owner: str, image_id: str) -> dict | None:
 
 PROMPT = """Create one image of this character wearing a newly designed outfit for today.
 Treat the material below as background. Use the character's persona and visual reference for identity, and prefer the explicit character profile when it supplies a detail. Preserve recognizable facial features, hair, build and visual style. Use the clothing preferences and any suggested garment as inspiration.
-Read the day's agenda as an itinerary. Dress for its main occasion and any meaningful transitions between activities. Let the observed weather guide layers, fabrics, footwear and accessories where relevant. Use an adaptable outfit or a simple setting when the agenda or weather is missing.
+Read the day's agenda as an itinerary. Dress for its main occasion and any meaningful transitions between activities. Let the observed weather guide layers, fabrics, footwear and accessories where relevant. When outfit_prompt is supplied, preserve its clothing colors, fabrics, layers and accessories as today's plan. Use an adaptable outfit or a simple setting when the agenda or weather is missing.
 Show one cohesive outfit on the character in a natural three-quarter or full-length portrait with a visible face. Use a setting compatible with the plans. Keep the image free of text, labels, logos and collage panels."""
 PROFILE_FIELDS = ("name", "species", "gender", "age", "occupation", "appearance_points",
                   "hair", "eyes", "appearance", "clothing", "hobbies", "world_name", "era")
@@ -299,6 +299,13 @@ class DailyOutfitPhotos:
 
     def request(self, context, *, operation_key=None):
         at = self.app.now()
+        prepared = self.prepare_request(context, at=at, operation_key=operation_key)
+        if prepared is not None:
+            self._launch(*prepared)
+        return self.status(context, at=at)
+
+    def prepare_request(self, context, *, at, operation_key=None):
+        """Submit the task to storage before starting its worker on the host loop."""
         self._allowed(context, at)
         if self.port is None or not self.port.outfit_image_route(context, self._identity(context, at)):
             raise TaskError("daily_outfit_image_unavailable", "the role has no active Image route")
@@ -312,16 +319,15 @@ class DailyOutfitPhotos:
             if active and active.state not in TERMINAL:
                 task = active
             elif existing or (operation_key is None and document):
-                return self.status(context, at=at)
+                return None
             else:
                 spec = TaskSpec(task_id, context, KIND, task_id, task_id, at, at + timedelta(minutes=15))
                 self._write(connection, key, {"task_id": task_id, "photo": document.get("photo")})
                 task = require(self.app.tasks.submit(spec))
-        self._launch(key, task)
-        return self.status(context, at=at)
+        return key, task
 
     def _launch(self, key, task):
-        if task.state not in ("created", "retry_scheduled") or key in self.workers:
+        if self.closed or task.state not in ("created", "retry_scheduled") or key in self.workers:
             return
         worker = asyncio.create_task(self._run(key, task.spec), name=KIND)
         self.workers[key] = worker
@@ -441,8 +447,12 @@ class DailyOutfitPhotos:
             selected = references.assets.daily_outfit_item(references.owner(context), day.isoformat())
             if selected:
                 wardrobe["suggested_garment"] = {"name": selected.name, "details": selected.description[:400]}
-        return {"date": day.isoformat(), "character": role, "agenda": agenda, "weather": weather,
-                "wardrobe": wardrobe}
+        outfit = self.app.calendar_planning.today_outfit(context, at)
+        material = {"date": day.isoformat(), "character": role, "agenda": agenda,
+                    "weather": weather, "wardrobe": wardrobe}
+        if outfit and outfit["local_date"] == day.isoformat():
+            material["outfit_prompt"] = outfit["prompt"]
+        return material
 
     async def generate(self, run):
         spec = run.task.spec

@@ -62,9 +62,14 @@ echo "::group::fork customization tests"
 # validate_judge draft shape). Upstream 7.1.20 rewrote both, so the file hangs
 # / errors on the merged tree. It is kept in the repo for migration; see
 # FORK_CUSTOMIZATIONS.md. Upstream contract tests cover the same behaviour.
+# tests/test_proactive_zone.py is likewise NOT run here: it pins the fork's
+# zoned-contact continuation (attach_qzone + ZONE_FOLLOWUP followup round).
+# Upstream 7.1.0+ replaced that interaction with structured-output contacts
+# that never offer tools; QQ Zone publishing survives as qzone_life_publisher.
+# The test's own docstring already asserts a zone round must fail outright.
+# Kept in the repo for migration; see FORK_CUSTOMIZATIONS.md.
 python -X utf8 -m unittest -q \
-  tests.test_qq_pre_reply_reaction tests.test_qzone_credential_watch \
-  tests.test_proactive_zone
+  tests.test_qq_pre_reply_reaction tests.test_qzone_credential_watch
 node --test \
   tests/test_workbench_status_push.cjs tests/test_host_api_timeout_budget.cjs
 echo "::endgroup::"

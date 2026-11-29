@@ -14,12 +14,12 @@
       "拟人化"
     ],
     "social_link": "https://github.com/qq1258070309",
-    "version": "7.3.5",
+    "version": "7.3.7",
     "astrbot_version": ">=4.27.2",
     "support_platforms": [
       "aiocqhttp"
     ],
-    "updated_at": "2026-11-27T13:42:03Z",
+    "updated_at": "2026-11-29T09:25:55Z",
     "logo": "https://raw.githubusercontent.com/qq1258070309/astrbot_plugin_private_companion/main/logo.png"
   }
 }

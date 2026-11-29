@@ -134,6 +134,11 @@ class BackgroundHistory:
                     root["_history_round"] = "delivery:" + digest([request.owner, request.logical_key])
                     root["_history_part"] = {"sequence": request.sequence + 1,
                                              "part_count": request.part_count}
+                    if request.owner == "proactive.contact":
+                        router = getattr(self.delivery, "private_account_router", None)
+                        actual = router.actual_context(identifier) if router is not None else None
+                        if actual is None or actual.key == context.key:
+                            root["_history_same_window"] = True
                 root_request = request
         return root, root_request
 
@@ -170,76 +175,66 @@ class BackgroundHistory:
             raise TaskError("delivery_history_changed", "historical body no longer matches the dispatch")
         return row, request, body
 
-    def capture(self, context, at, *, action="conversation.reply", limit=None, max_chars=None):
-        with self.validation_scope() as cache:
-            return self._capture(context, at, action=action, limit=limit, max_chars=max_chars,
+    def capture(self, context, at, *, action="conversation.reply", limit=None, max_chars=None, since=None):
+        with validation_batch(self.runtime, at), self.validation_scope() as cache:
+            return self._capture(context, at, action=action, limit=limit, max_chars=max_chars, since=since,
                                  validated_records=cache["records"])
 
-    def _capture(self, context, at, *, action, limit, max_chars, validated_records=None):
+    def _capture(self, context, at, *, action, limit, max_chars, since, validated_records=None):
         self._authorize(context, action, at)
         item_cap = DEFAULT_ITEMS if limit is None else max(0, min(int(limit), MAX_ITEMS))
         char_cap = MAX_CHARS if max_chars is None else max(0, min(int(max_chars), MAX_CHARS))
         snapshot = {"version": VERSION, "context_key": context.key, "references": []}
-        # 只把「候选引用」这一段放进读快照：正文校验若也在快照里跑，一条前台回复
-        # 会整段占住全局读锁（7.1.0 实测数秒，见 2026-11-07 性能报告 D2）。
-        # 每条正文自己复核授权与撤回，read() 再复核一遍封存引用，语义不变。
-        with validation_batch(self.runtime, at):
-            groups = self._candidate_groups(context, at, item_cap=item_cap, char_cap=char_cap)
-        if not groups:
-            return snapshot
-        used = 0
-        selected = []
-        for group_refs in groups:
-            if len(selected) >= item_cap:
-                break
-            checked, group_size = [], 0
-            for ref in group_refs:
-                try:
-                    item = self._body(ref, context, at, validated_records=validated_records)
-                except TaskError:
-                    continue  # Optional history unavailable before sealing does not block a new conversation.
-                checked.append(ref)
-                group_size += len(json.dumps(item, ensure_ascii=False))
-            if not checked or used + group_size > char_cap:
-                continue
-            selected.append(checked)
-            used += group_size
-        snapshot["references"] = [ref for refs in reversed(selected) for ref in refs]
-        return snapshot
-
-    def _candidate_groups(self, context, at, *, item_cap, char_cap):
-        """Read the bounded candidate references while the shared snapshot is held."""
         if not item_cap or not char_cap:
-            return ()
+            return snapshot
         scan_limit = max(item_cap, MAX_SCAN_ROUNDS)
         reset = boundary(self.runtime, context.scope)
+        bounds = (context.key, stamp(at), reset["background_sequence"] if reset is not None else 0,
+                  stamp(since) if since is not None else "")
         rounds = self.runtime.read_all("""SELECT owner, json_extract(request_json, '$.logical_key') AS logical_key,
                 MAX(delivered_at) AS latest_at
             FROM background_deliveries
-            WHERE origin_key = ? AND state = 'delivered' AND delivered_at <= ? AND rowid > ?
+            WHERE origin_key = ? AND state = 'delivered' AND delivered_at <= ? AND rowid > ? AND delivered_at >= ?
             GROUP BY owner, logical_key ORDER BY latest_at DESC, owner, logical_key LIMIT ?""",
-            (context.key, stamp(at), reset["background_sequence"] if reset is not None else 0, scan_limit))
+            (*bounds, scan_limit))
         if not rounds:
-            return ()
+            return snapshot
         clauses = " OR ".join("(owner = ? AND json_extract(request_json, '$.logical_key') = ?)"
                               for _ in rounds)
         pair_values = tuple(value for row in rounds for value in (row["owner"], row["logical_key"]))
         rows = self.runtime.read_all(f"""SELECT * FROM background_deliveries
-            WHERE origin_key = ? AND state = 'delivered' AND delivered_at <= ? AND rowid > ?
+            WHERE origin_key = ? AND state = 'delivered' AND delivered_at <= ? AND rowid > ? AND delivered_at >= ?
               AND ({clauses}) ORDER BY delivered_at DESC, delivery_id DESC""",
-            (context.key, stamp(at), reset["background_sequence"] if reset is not None else 0, *pair_values))
+            (*bounds, *pair_values))
         grouped = {(row["owner"], row["logical_key"]): [] for row in rounds}
         for row in rows:
             request = DeliveryRequest.restore(row["request_json"])
             grouped.setdefault((request.owner, request.logical_key), []).append(row)
         latest = {(row["owner"], row["logical_key"]): row["latest_at"] for row in rounds}
         ordered = sorted(grouped.items(), key=lambda item: latest.get(item[0], ""), reverse=True)
-        return tuple(
-            tuple(self.reference(row) for row in sorted(
-                group_rows,
-                key=lambda item: DeliveryRequest.restore(item["request_json"]).sequence))
-            for _, group_rows in ordered
-        )
+        used = 0
+        selected = []
+        # Only this synchronous database snapshot shares validation. Every new
+        # read (including the send fence) rechecks withdrawals and authority.
+        for key, group_rows in ordered:
+            if len(selected) >= item_cap:
+                break
+            group_refs, group_size = [], 0
+            for row in sorted(group_rows,
+                              key=lambda item: DeliveryRequest.restore(item["request_json"]).sequence):
+                ref = self.reference(row)
+                try:
+                    item = self._body(ref, context, at, validated_records=validated_records)
+                except TaskError:
+                    continue  # Optional history unavailable before sealing does not block a new conversation.
+                group_refs.append(ref)
+                group_size += len(json.dumps(item, ensure_ascii=False))
+            if not group_refs or used + group_size > char_cap:
+                continue
+            selected.append(group_refs)
+            used += group_size
+        snapshot["references"] = [ref for refs in reversed(selected) for ref in refs]
+        return snapshot
 
     def read(self, snapshot, context, at, *, action="conversation.reply", historical=False,
              round_metadata=False):
@@ -269,15 +264,20 @@ class BackgroundHistory:
         with validation_batch(self.runtime, at), self.validation_scope():
             return self.read(self.capture(context, at), context, at)
 
-    def interaction(self, context, at, *, action="conversation.reply"):
-        """Observable communication only; unanswered does not mean unread or unwilling."""
+    def latest_observed_input(self, context, at, *, action="conversation.reply", by_admission=False):
+        """Use event time for readback and admission order when fencing pending work."""
         self._authorize(context, action, at)
         reset = boundary(self.runtime, context.scope)
-        latest = self.runtime.read_one("""SELECT i.event_key, i.event_hash, i.event_json, b.created_at FROM conversation_inputs i
+        order = "i.rowid DESC" if by_admission else "received_at DESC, i.rowid DESC"
+        latest = self.runtime.read_one(f"""SELECT i.event_key, i.event_hash, b.created_at,
+            json_extract(i.event_json, '$.received_at') AS received_at FROM conversation_inputs i
             JOIN conversation_batches b ON b.batch_id = i.batch_id WHERE b.origin_key = ? AND i.withdrawn = 0
-            AND b.rowid > ? ORDER BY i.rowid DESC LIMIT 1""",
-            (context.key, reset["batch_sequence"] if reset is not None else 0))
-        last_at = max(json.loads(latest["event_json"])["received_at"], latest["created_at"]) if latest else None
+            AND b.rowid > ? AND json_extract(i.event_json, '$.received_at') <= ?
+            ORDER BY {order} LIMIT 1""",
+            (context.key, reset["batch_sequence"] if reset is not None else 0, stamp(at)))
+        last_at = latest["received_at"] if latest else None
+        if latest is not None and by_admission:
+            last_at = max(last_at, latest["created_at"])
         input_reference = {"event_key": latest["event_key"], "event_hash": latest["event_hash"]} if latest else None
         if self.messages is not None:
             from companion_v2.conversation.native_history import latest_input
@@ -297,15 +297,20 @@ class BackgroundHistory:
                     and (last_at is None or turn_input["observed_at"] > last_at)):
                 last_at = turn_input["observed_at"]
                 input_reference = {"event_key": turn_input["turn_id"], "event_hash": turn_input["observed_at"]}
+        return {"latest_input": input_reference, "last_input_at": last_at}
+
+    def interaction(self, context, at, *, action="conversation.reply"):
+        """Observable communication only; unanswered does not mean unread or unwilling."""
+        latest = self.latest_observed_input(context, at, action=action, by_admission=True)
+        reset = boundary(self.runtime, context.scope)
         counts = self.runtime.read_one("""SELECT
             COUNT(DISTINCT CASE WHEN state = 'delivered' AND delivered_at > ? AND delivered_at <= ? AND rowid > ?
                 THEN json_extract(request_json, '$.source_ref') END) AS unanswered,
             COUNT(DISTINCT CASE WHEN state IN ('dispatched', 'accepted', 'unknown')
                 THEN json_extract(request_json, '$.source_ref') END) AS unresolved
             FROM background_deliveries WHERE origin_key = ? AND owner = 'proactive.contact'""",
-            (last_at or "", stamp(at), reset["background_sequence"] if reset is not None else 0, context.key))
-        return {"latest_input": input_reference,
-                "last_input_at": last_at, "contacts_since_last_input": counts["unanswered"],
+            (latest["last_input_at"] or "", stamp(at), reset["background_sequence"] if reset is not None else 0, context.key))
+        return {**latest, "contacts_since_last_input": counts["unanswered"],
                 "unresolved_contacts": counts["unresolved"], "recipient_read": "unknown"}
 
     def latest_reply(self, context, at, *, within_minutes, action="proactive.contact", part_id=None, historical=False):

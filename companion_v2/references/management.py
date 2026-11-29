@@ -20,6 +20,7 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from PIL import Image, ImageOps
 
+from companion_v2.conversation.media.external_generated_album import ExternalImageDescriptor
 from companion_v2.conversation.media.models import MAX_IMAGE_BYTES, ImageDescriptor
 from companion_v2.conversation.media.output_settings import effective_settings as image_settings, parse_scene_presets
 from companion_v2.execution.models import TaskContext, TaskError, digest, require
@@ -58,6 +59,7 @@ from companion_v2.references.wardrobe import (
 from companion_v2.storage.generated_album import (
     ALBUM_HIDDEN_KEY_PREFIX, album_filename, hidden_album_ids, sync_generated_album_folder,
 )
+from companion_v2.storage.local_folder import FolderOpenResult, clean_windows_path, open_local_folder
 from companion_v2.storage.runtime import StorageRuntime
 
 
@@ -661,24 +663,30 @@ class ReferenceMaterialManagement:
             synced = sync_generated_album_folder(root, entries, role_id=effective_role_id, owner=owner)
         except (OSError, ValueError) as error:
             raise TaskError("generated_album_folder_unavailable", "the generated album folder could not be prepared") from error
-        target = Path(synced["path"])
+        target = Path(clean_windows_path(synced["path"]) if os.name == "nt" else synced["path"])
         if not target.is_dir():
             raise TaskError("generated_album_folder_unavailable", "the generated album folder is unavailable")
         try:
-            if os.name == "nt":
-                os.startfile(str(target))
-            elif sys.platform == "darwin":
-                subprocess.Popen(["open", str(target)])
-            else:
-                subprocess.Popen(["xdg-open", str(target)])
+            outcome = open_local_folder(target)
         except (OSError, AttributeError, ValueError) as error:
             raise TaskError("generated_album_open_failed", "the generated album folder could not be opened") from error
-        return {
-            "path": synced["path"],
-            "opened": True,
+        if isinstance(outcome, FolderOpenResult):
+            opened_path = outcome.path or str(target)
+            opened = bool(outcome.opened)
+            reason = outcome.reason
+        else:
+            opened_path = outcome if isinstance(outcome, str) and outcome else str(target)
+            opened = True
+            reason = ""
+        payload = {
+            "path": opened_path,
+            "opened": opened,
             "synced_count": synced["synced_count"],
             "total_count": synced["total_count"],
         }
+        if not opened and reason:
+            payload["reason"] = reason
+        return payload
 
     @staticmethod
     def _resolve_album_mime_type(content: bytes, declared: str = "") -> str:
@@ -986,7 +994,7 @@ class ReferenceMaterialManagement:
         if len(payload) > MAX_ASSET_BYTES:
             raise TaskError("reference_asset_too_large", "this image exceeds the 20 MiB reference limit")
         descriptor = original.descriptor
-        if type(descriptor) is not ImageDescriptor:
+        if type(descriptor) not in (ImageDescriptor, ExternalImageDescriptor):
             raise TaskError("reference_image_animated", "animated images cannot be registered as reference material")
         identifier = self._asset_id(owner, operation_key)
         media_ref = OWNED_REFERENCE_PREFIX + "album:" + sha256(image_id.encode("utf-8")).hexdigest() + ":" + identifier
@@ -1078,3 +1086,11 @@ class ReferenceMaterialManagement:
     def generate_daily_outfit_photo(self, operator, context, *, at, operation_key):
         self._admit(operator, context, at)
         return self.application.daily_outfit.request(context, operation_key=self._operation_key(operation_key))
+
+    def prepare_daily_outfit_photo(self, operator, context, *, at, operation_key):
+        self._admit(operator, context, at)
+        operation_key = self._operation_key(operation_key)
+        outfit = self.application.daily_outfit
+        requested_at = self.application.now()
+        prepared = outfit.prepare_request(context, at=requested_at, operation_key=operation_key)
+        return prepared, outfit.status(context, at=requested_at)
