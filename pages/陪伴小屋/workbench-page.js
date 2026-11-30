@@ -86,7 +86,7 @@ window.CompanionWorkbench = (() => {
     operation_scope_mismatch: "操作与当前作用范围不一致，请重新读取后再试。",
     scope_installation_mismatch: "当前页面对应的安装实例已变化，请刷新页面后重试。",
     role_binding_changed: "当前角色绑定已变化，请重新读取后再保存。",
-    supervisor_fenced: "插件运行代际已切换，请重新读取页面后再试。",
+    supervisor_fenced: "插件已重载，请读取最新设置后再保存。",
     dashboard_identity_required: "请从已登录的 AstrBot 管理界面打开陪伴小屋。",
     core_access_required: "当前账号没有管理权限。",
     staging_not_initialized: "角色数据尚未加载，请重新读取。",
@@ -2794,8 +2794,8 @@ window.CompanionWorkbench = (() => {
       const previousConflicts = state.conflicts;
       const keepDraft = !options?.discardDraft && dirty();
       const cacheKey = JSON.stringify([endpoint, group, query || null,
-        window.CompanionProduct?.scopeKey?.() || "",
-        window.CompanionProduct?.selection?.() || null]);
+        scopeKeyOverride || window.CompanionProduct?.scopeKey?.() || "",
+        scopeKeyOverride ? null : window.CompanionProduct?.selection?.() || null]);
       const prefetched = options?.prefetched && typeof options.prefetched === "object" ? options.prefetched : null;
       const cached = prefetched || (options?.allowCache && !options?.force && !keepDraft && !state.pending
         ? readCache(cacheKey) : null);
@@ -3093,6 +3093,7 @@ window.CompanionWorkbench = (() => {
         state.bad = true;
         const problemCode = problem?.code || (isCode(problem?.message) ? problem.message : "");
         const conflict = problemCode === "configuration_revision_conflict";
+        const fenced = ["supervisor_fenced", "supervisor_generation_conflict"].includes(problemCode);
         /* 明确回绝：服务端已答复「没有写入」，待核对请求到此为止；草稿保留，
            用户改完可以重新保存。只有连接层/宿主内部错误才继续等待核对——
            那两种情况写入可能已经落库，重发会变成第二次写。 */
@@ -3101,7 +3102,7 @@ window.CompanionWorkbench = (() => {
         if (refused) {
            state.pending = null; state.pendingReason = ""; savePending();
            clearAutoRecovery(request.operation_key);
-           state.stale = conflict;
+           state.stale = conflict || fenced;
            state.notice = conflict
              ? localized(problem, "配置已经更新。草稿已保留，读取新版本后再核对。")
              : refusalNotice(problem, problemCode);
@@ -3116,6 +3117,7 @@ window.CompanionWorkbench = (() => {
            state.bad = false;
          }
         paint();
+        if (fenced && refused && dirty()) await refresh({force: true});
       }
     }
 
