@@ -216,8 +216,9 @@ window.CompanionConfigEditors = (() => {
      fields: ["action_min_interval_minutes", "max_actions_per_tick", "daily_limits_enabled", "publish_max_daily"]},
     {id: "life", title: "生活说说",
      help: "低频把角色自己的生活发到空间。检查到点时先记一次尝试，再写草稿、走和手动发说说完全相同的发布链路与审计；失败或结果未知都不会立刻重来。",
-     fields: ["life_publish_enabled", "life_publish_probability", "life_publish_min_interval_hours",
-              "life_publish_max_daily", "life_publish_retry_minutes", "life_publish_style_prompt"]},
+     fields: ["life_publish_enabled", "life_publish_active_hours", "life_publish_probability",
+              "life_publish_min_interval_hours", "life_publish_max_daily", "life_publish_retry_minutes",
+              "life_publish_style_prompt"]},
     {id: "topics", title: "主题判定",
      help: "一条说说在写出正文之前必须先定主题与场景：这里决定谁来定、要不要人工确认，以及给模型的补充指引。",
      fields: ["topic_auto_enabled", "topic_require_confirmation", "topic_prompt_guidance"]},
@@ -1714,6 +1715,7 @@ window.CompanionConfigEditors = (() => {
         topic_require_confirmation: "主题必须人工确认",
         topic_prompt_guidance: "补充表达指引",
         life_publish_enabled: "启用生活说说",
+        life_publish_active_hours: "自动发布时段（北京时间）",
         life_publish_probability: "每次检查的发布概率",
         life_publish_min_interval_hours: "两条生活说说最短间隔（小时）",
         life_publish_max_daily: "生活说说每日上限",
@@ -1744,6 +1746,7 @@ window.CompanionConfigEditors = (() => {
         topic_require_confirmation: "开启时模型提出的主题必须有人确认才能发布；默认开启，只有上面那项打开且这一项关闭，模型才可能不经过确认就发。",
         topic_prompt_guidance: "给模型的补充表达指引（例如口吻、篇幅、不要写什么）；只影响怎么写，不改主题目录、场景放行与任何授权。",
         life_publish_enabled: "开启后按下面的间隔与概率把角色自己的生活写成说说；还需要「启用 QQ 空间」和「允许在空间发说说」同时打开，发布时仍会再查一次主题门槛与额度。",
+        life_publish_active_hours: "默认 9-23，09:00 起可发，23:00 起停止。也可填 09:30-22:30、22-2（跨午夜）或 0-24（全天）。",
         life_publish_probability: "每次到点检查时的发布概率，0 到 1 之间；0 表示永不自动发，1 表示每次到点都发。",
         life_publish_min_interval_hours: "两条成功说说的最短间隔，1 到 168 小时；只按成功发布计算，草稿或已知发布失败不会占满整个间隔。",
         life_publish_max_daily: "仅在「启用每日次数限制」开启时生效：生活说说每天最多发几条，1 到 10；与「每日说说上限」同时生效时，先撞到哪条算哪条。",
@@ -1865,10 +1868,12 @@ window.CompanionConfigEditors = (() => {
    * 工作区也全都不会挂上。用户看到的就是「这些页面完全无法使用」。
    * 读不到就返回 null，由调用方渲染等待态，而不是把整页一起带走。 */
   const INSTALLATION_KINDS = new Set(["proactive.contact", "reaction", "budget", "private_access_installation"]);
+  const SETUP_ENDPOINT = PREFIX + "setup/config";
   const groupOnlyUnavailable = (product, kind, override) => !(typeof override === "string" && override.endsWith("/reply/participation"))
     && product?.roleTarget?.()?.scope_kind === "group" && kind !== "system.prompts"
     && !INSTALLATION_KINDS.has(kind);
   function endpointFor(product, override = "", kinds = []) {
+    if (override === SETUP_ENDPOINT) return override;
     if (Array.isArray(kinds) && kinds.some(kind => INSTALLATION_KINDS.has(kind))) {
       return kinds.every(kind => INSTALLATION_KINDS.has(kind)) ? PREFIX + "config" : null;
     }
@@ -1890,7 +1895,8 @@ window.CompanionConfigEditors = (() => {
   function create(kinds, rootProvider, views = {}, endpointOverride = "") {
     const product = window.CompanionProduct;
     const names = (kinds || []).filter(kind => Object.hasOwn(spec, kind));
-    const unavailableKinds = new Set(names.filter(kind => groupOnlyUnavailable(product, kind, endpointOverride)));
+    const unavailableKinds = new Set(names.filter(kind => endpointOverride !== SETUP_ENDPOINT
+      && groupOnlyUnavailable(product, kind, endpointOverride)));
     const availableNames = names.filter(kind => !unavailableKinds.has(kind));
     const endpoint = endpointFor(product, endpointOverride, availableNames);
     if (!names.length || (!endpoint && availableNames.length)) return null;
@@ -2000,9 +2006,11 @@ window.CompanionConfigEditors = (() => {
       audit: current.audit || null,
       onStatus: current.onStatus || null,
       endpoint,
+      scopeKey: endpoint === SETUP_ENDPOINT ? view?.scopeKey : null,
       unavailable: unavailableKinds.has(kind)
         ? "当前角色只有群聊入口，此设置尚无角色默认接口。请在「账号与会话」配置该角色的私聊入口后使用。" : "",
       statusRestriction: status => {
+        if (endpoint === SETUP_ENDPOINT) return "";
         if (typeof product?.selection !== "function") return "";
         const fields = status?.fields || {};
         const fieldNames = Object.keys(fields);
