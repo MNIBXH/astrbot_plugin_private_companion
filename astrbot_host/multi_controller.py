@@ -34,6 +34,7 @@ from .multi_settings import MultiHostSettings, find_persona_mapping
 from .bootstrap_provider import resolve_bootstrap_provider
 from .group_settings import GroupTarget
 from .native import installed_native_types, native_text_provider
+from .persona_catalog import refresh_persona_mapping_cache
 from .backup_api import guard_restore_startup
 from .storage_location import resolve_data_root, selected_backup_directory
 from .native_extensions import NativeExtensionRegistry, together_execution_binding
@@ -859,6 +860,7 @@ class AstrBotMultiController:
     async def _probe(self, settings=None, *, include_conversations=True, include_window_personas=True,
                      allow_unavailable_model=False, allow_unavailable_accounts=True):
         settings = settings or self._settings()
+        await refresh_persona_mapping_cache(self.context, (mapping.persona_id for mapping in settings.personas))
         personas = []
         for mapping in settings.personas:
             native = (None if mapping.persona_id == "[%None]" else
@@ -1757,6 +1759,13 @@ class AstrBotMultiController:
         if special or type(persona_id) is not str:
             return None
         return find_persona_mapping(self.settings.personas, target.bot_id, persona_id)
+
+    def observe_private_window_input(self, event, target):
+        from companion_v2.conversation.native_turns import note_private_window_input
+
+        if self.runtime is not None and event_peer_id(event) != target.account_id:
+            window = (target.platform_id, target.account_id, target.bot_id, event_session_id(event))
+            note_private_window_input(self.runtime, window, self.now())
 
     def claims(self, event):
         from .recalls import is_notice_event
