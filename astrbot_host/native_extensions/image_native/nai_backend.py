@@ -129,12 +129,13 @@ class NAIImageBackend:
         if type(allow_fallback_references) is not bool:
             allow_fallback_references = subject_mode == "character"
         request = {"prompt_text": prompt, "negative": negative,
-                   "workflow_kind": invocation.operation,
-                   "session_key": invocation.scope_key, "reference_roles": roles,
-                   "character_source": "companion",
-                   "subject_mode": subject_mode,
+                   "workflow_kind": invocation.operation, "session_key": invocation.scope_key, "reference_roles": roles,
+                   "character_source": "companion", "subject_mode": subject_mode,
                    "preserve_source_style": preserve_source_style,
                    "allow_fallback_references": allow_fallback_references}
+        from ..image_prompt_capture import write_submission
+        write_submission("nai", {"prompt_text": prompt, "negative": negative},
+                         reference_roles=roles, boundary="nai_plugin_input")
         parameters = invocation.parameters
         if "width" in parameters or "height" in parameters:
             if "width" not in parameters or "height" not in parameters:
@@ -188,7 +189,8 @@ class NAIImageBackend:
         image = await asyncio.to_thread(path.read_bytes)
         inspect_image(image)
         return BackendResult(images=(image,), receipt={"backend": "nai", "plugin": PLUGIN_NAME,
-                                                       "response_received": True})
+                                                       "response_received": True,
+                                                       **invocation.outfit_prompt_receipt(prompt, negative)})
 
     @staticmethod
     def _sanitize_note(note):
