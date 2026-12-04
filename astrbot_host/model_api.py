@@ -567,6 +567,10 @@ class ModelWebAPI:
             (PREFIX + "/image", self.image, ["GET"], "Read native image actions"),
             (PREFIX + "/image/save", self.image_save, ["POST"], "Save native image switches"),
             (PREFIX + "/image/test", self.image_test, ["POST"], "Check native image registration"),
+            (PREFIX + "/image/prompts", self.image_prompt_captures, ["GET"], "Read current-role image prompt captures"),
+            (PREFIX + "/image/prompts/settings", self.image_prompt_capture_settings, ["POST"], "Toggle current-role prompt capture"),
+            (PREFIX + "/image/prompts/detail", self.image_prompt_capture_detail, ["POST"], "Read one current-role prompt capture"),
+            (PREFIX + "/image/prompts/clear", self.image_prompt_capture_clear, ["POST"], "Clear current-role prompt captures"),
             (PREFIX + "/image/output", self.image_output, ["GET"], "Read the executing V2 image backend configuration"),
             (PREFIX + "/image/output/save", self.image_output_save, ["POST"], "Save the executing V2 image backend configuration"),
             (PREFIX + "/image/output/test", self.image_output_test, ["POST"], "Test one saved image API endpoint"),
@@ -1649,6 +1653,35 @@ class ModelWebAPI:
         status = require(ReplyManagement(session.application, session.profile.target,
             layer=ConfigLayer.ROLE).status(operator))
         settings = status["settings"]
+        effective_settings = settings
+        active_channel = ""
+        target_ctx = getattr(session.profile, "target", None)
+        scope_kind = getattr(getattr(target_ctx, "scope", None), "kind", None)
+        if scope_kind is not None and getattr(scope_kind, "value", "") in VOICE_CHANNELS:
+            active_channel = scope_kind.value
+            try:
+                window_status = require(ReplyManagement(
+                    session.application, target_ctx, layer=ConfigLayer.WINDOW).status(operator))
+                if isinstance(window_status, dict) and isinstance(window_status.get("settings"), dict):
+                    effective_settings = window_status["settings"]
+            except Exception:
+                effective_settings = settings
+        raw_lang = str(
+            effective_settings.get("voice_language") or settings.get("voice_language") or ""
+        ).strip().lower()
+        active_language = raw_lang if raw_lang in LANGUAGES else "zh"
+        active_provider_id = ""
+        if active_channel in VOICE_CHANNELS:
+            ch_field = CHANNEL_VOICE_FIELDS[active_channel][active_language]
+            active_provider_id = str(effective_settings.get(ch_field) or settings.get(ch_field) or "").strip()
+        if not active_provider_id:
+            lang_field = VOICE_FIELDS[active_language]
+            active_provider_id = str(effective_settings.get(lang_field) or settings.get(lang_field) or "").strip()
+        if not active_provider_id:
+            active_provider_id = str(
+                effective_settings.get("voice_provider_id") or settings.get("voice_provider_id") or ""
+            ).strip()
+        effective_voice_enabled = bool(effective_settings.get("voice_enabled", settings.get("voice_enabled", False)))
         catalog = ReplyWebAPI(self.controller)._tts_catalog()
         return {"languages": [{"k": lang, "n": label, "bind": settings[field]}
                                for lang, label in LANGUAGES.items() for field in (VOICE_FIELDS[lang],)],
@@ -1658,7 +1691,13 @@ class ModelWebAPI:
                              for channel, label in VOICE_CHANNELS.items()],
                 "providers": catalog["providers"], "catalog_state": catalog["state"],
                 "timeout_seconds": settings["voice_timeout_seconds"],
-                "voice_enabled": settings["voice_enabled"], "edit_token": status["edit_token"]}
+                "voice_enabled": settings["voice_enabled"],
+                "effective_voice_enabled": effective_voice_enabled,
+                "voice_language": active_language,
+                "active_language": active_language,
+                "active_channel": active_channel,
+                "active_provider_id": active_provider_id,
+                "edit_token": status["edit_token"]}
 
     async def image_schema(self):
         """按 provider 类型返回生图字段声明（只读，不涉及凭证）。
@@ -2449,6 +2488,70 @@ class ModelWebAPI:
             return self._response(Outcome.failed(error.code, str(error)))
         except Exception:
             return self._response(Outcome.failed("model_image_output_failed", "image backend settings could not be read"))
+
+    def _image_capture_root(self):
+        api = self._image_extension_api()
+        directory = getattr(api, "data_dir", None)
+        if directory is None:
+            raise TaskError("model_image_output_unavailable", "the image capture store is unavailable")
+        return Path(directory)
+
+    @staticmethod
+    def _image_capture_scope(session):
+        from companion_v2.execution.models import encode
+        from .native_extensions.image_native.adapter import scope_key
+        return scope_key(json.loads(encode(session.profile.target)))
+
+    async def image_prompt_captures(self):
+        try:
+            from .native_extensions.image_prompt_capture import listing
+            payload = await self._run_authorized_read(
+                lambda session, *_: listing(self._image_capture_root(), self._image_capture_scope(session)))
+            return self._response(Outcome.success(payload))
+        except TaskError as error:
+            return self._response(Outcome.failed(error.code, str(error)))
+        except (OSError, ValueError, TypeError):
+            return self._response(Outcome.failed("image_prompt_capture_unavailable", "prompt captures could not be read"))
+
+    async def image_prompt_capture_settings(self):
+        try:
+            data = _document(await request.body(), {"enabled"}, limit=4096)
+            if type(data["enabled"]) is not bool:
+                raise ValueError("invalid setting")
+            from .native_extensions.image_prompt_capture import settings
+            async with self.controller._control_lock:
+                session, *_ = self._authorized()
+                result = settings(self._image_capture_root(), self._image_capture_scope(session), data["enabled"])
+            return self._response(Outcome.success(result))
+        except TaskError as error:
+            return self._response(Outcome.failed(error.code, str(error)))
+        except (OSError, ValueError, TypeError, KeyError):
+            return self._response(Outcome.failed("image_prompt_capture_invalid", "prompt capture setting was not saved"))
+
+    async def image_prompt_capture_clear(self):
+        try:
+            _document(await request.body(), set(), limit=1024)
+            from .native_extensions.image_prompt_capture import clear
+            async with self.controller._control_lock:
+                session, *_ = self._authorized()
+                result = clear(self._image_capture_root(), self._image_capture_scope(session))
+            return self._response(Outcome.success(result))
+        except TaskError as error:
+            return self._response(Outcome.failed(error.code, str(error)))
+        except (OSError, ValueError, TypeError):
+            return self._response(Outcome.failed("image_prompt_capture_clear_failed", "prompt captures could not be cleared"))
+
+    async def image_prompt_capture_detail(self):
+        try:
+            data = _document(await request.body(), {"id"}, limit=4096)
+            from .native_extensions.image_prompt_capture import detail
+            payload = await self._run_authorized_read(
+                lambda session, *_: detail(self._image_capture_root(), self._image_capture_scope(session), data["id"]))
+            return self._response(Outcome.success(payload))
+        except TaskError as error:
+            return self._response(Outcome.failed(error.code, str(error)))
+        except (OSError, ValueError, TypeError, KeyError):
+            return self._response(Outcome.failed("image_prompt_capture_missing", "prompt capture is unavailable in this role"))
 
     async def image_output_reconnect(self):
         try:

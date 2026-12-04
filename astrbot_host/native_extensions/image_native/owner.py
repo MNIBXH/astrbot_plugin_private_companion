@@ -25,7 +25,8 @@ class NativeImageOwner:
         if generation is not None:
             require_text(generation, "provider_generation")
         identity_key = identity_key or fingerprint({"package": package_hash(), "backend": getattr(backend, "revision", type(backend).__module__ + "." + type(backend).__qualname__)})
-        self.store = ImageStore(directory, generation, identity_key=identity_key)
+        self.directory = Path(directory)
+        self.store = ImageStore(self.directory, generation, identity_key=identity_key)
         self.generation = self.store.generation
         self.backend = backend
         self._closed = False
@@ -79,8 +80,12 @@ class NativeImageOwner:
                        for item, offer in zip(actual, expected)):
                     raise NativeImageError("reference_binding_mismatch")
                 references = resolved
-            # The backend calls dispatch immediately before every remote mutation.
-            result = await self.backend.execute(invocation, tuple(references), dispatch)
+            # Prompt capture is opt-in and never contains reference image bytes.
+            from ..image_prompt_capture import capture_turn
+            with capture_turn(self.directory.parent, invocation.scope_key, invocation.invocation_id,
+                              invocation.prompt, invocation.negative_prompt, invocation.operation,
+                              dict(invocation.parameters)):
+                result = await self.backend.execute(invocation, tuple(references), dispatch)
             self._live()
             current = self.store.get(invocation.scope_key, operation["id"])
             if current["state"] != "dispatching":
@@ -118,10 +123,14 @@ class NativeImageOwner:
     def _accept(self, operation: dict, result: BackendResult) -> dict:
         if not isinstance(result, BackendResult):
             raise NativeImageError("backend_result_invalid")
+        receipt = dict(result.receipt)
+        if "generation_prompt" in operation["receipt"]:
+            receipt.setdefault("generation_prompt", operation["receipt"]["generation_prompt"])
         if result.images:
-            return self.store.complete(operation["scope"], operation["id"], tuple(result.images), dict(result.receipt))
+            return self.store.complete(operation["scope"], operation["id"], tuple(result.images), receipt)
         if result.locator:
-            return self.store.state(operation["scope"], operation["id"], "pending", locator=dict(result.locator), receipt=dict(result.receipt))
+            return self.store.state(operation["scope"], operation["id"], "pending",
+                                    locator=dict(result.locator), receipt=receipt)
         raise NativeImageError("backend_result_unconfirmed")
 
     async def recover(self, scope: str, operation_id: str, *, authorize: Callable) -> dict:

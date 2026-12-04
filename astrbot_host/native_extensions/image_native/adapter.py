@@ -10,7 +10,7 @@ from .output_configuration import MAX_TASK_TIMEOUT_SECONDS, task_timeout_seconds
 from .package import package_hash
 from .references import (EDIT_REFERENCE_ROLES, ReferenceSelectionError, edit_role,
                          select_edit_tickets)
-from .types import (ASPECT_RATIOS, MAX_REFERENCE_IMAGES, ImageInvocation, NativeImageError, ReferenceImage,
+from .types import (ASPECT_RATIOS, DAILY_OUTFIT_CALL_ID, MAX_REFERENCE_IMAGES, ImageInvocation, NativeImageError, ReferenceImage,
                     ReferenceOffer, document, fingerprint, require_text)
 from .waiting import deadline_timestamp, wait_for_output
 
@@ -100,7 +100,7 @@ class NativeImageProvider:
                 properties["reference_indices"] = {"type": "array", "items": {"type": "integer"},
                     "description": "可选：按 0 起始编号精确选择本轮私聊或群聊附图；省略时自动选中本轮附图/引用图，若本轮无图则自动选用当前会话最近生成的图片；仅使用 reference_ids 时才填写 []。"}
                 properties["reference_roles"] = {"type": "array",
-                    "items": {"type": "string", "enum": list(EDIT_REFERENCE_ROLES)},
+                    "items": {"type": "string", "enum": sorted(EDIT_REFERENCE_ROLES)},
                     "description": "按 reference_indices 的选择顺序、再按 reference_ids 顺序指定用途；必须属于素材声明的角色用途。"}
             elif operation == "mask_edit":
                 properties["reference_ids"] = {"type": "array", "items": {"type": "string"},
@@ -217,11 +217,9 @@ class NativeImageProvider:
         code = operation.get("error") if isinstance(operation, dict) else None
         return code if isinstance(code, str) and code else None
 
-    def read_background_original(self, context, *, origin_key, task_id, invocation_id, call_id,
-                                 operation_id, receipt_ref, load_content=True):
-        """Read the first original only when the host's settled receipt matches."""
-        scope = scope_key(context)
-        operation = self.owner.store.get(scope, operation_id)
+    def _read_background_operation(self, context, *, origin_key, task_id, invocation_id, call_id,
+                                   operation_id, receipt_ref):
+        operation = self.owner.store.get(scope_key(context), operation_id)
         request, receipt = operation["request"], operation["receipt"]
         envelope = request["envelope"]
         if (operation["state"] != "succeeded" or request["operation"] not in {"generate", "edit"}
@@ -233,7 +231,18 @@ class NativeImageProvider:
         artifact = receipt["artifacts"][0]
         if artifact["ordinal"] != 0 or artifact["operation_id"] != operation_id:
             raise NativeImageError("native_artifact_binding_mismatch")
-        return self.owner.store.artifact(scope, artifact["artifact_id"], load_content=load_content)
+        return operation, artifact
+
+    def read_background_original(self, context, *, load_content=True, **binding):
+        """Read the first original only when the host's settled receipt matches."""
+        operation, artifact = self._read_background_operation(context, **binding)
+        return self.owner.store.artifact(operation["scope"], artifact["artifact_id"], load_content=load_content)
+
+    def read_outfit_prompt(self, context, *, content_hash, **binding):
+        operation, artifact = self._read_background_operation(context, call_id=DAILY_OUTFIT_CALL_ID, **binding)
+        if artifact["sha256"] != content_hash:
+            raise NativeImageError("native_artifact_binding_mismatch")
+        return operation["receipt"]["backend"].get("generation_prompt")
 
     @staticmethod
     def _same_request(request: dict, operation: dict):
