@@ -103,7 +103,7 @@ test("pages/陪伴小屋/*.css 不再存在未定义的语义/尺度/兼容 CSS 
   assert.doesNotMatch(readPage("migration-config-table.css"), /var\(--t-warn-soft\b|#fff4df|#946020/i);
   assert.doesNotMatch(readPage("weather-source.css"), /var\(--font-mono\b/);
   assert.doesNotMatch(readPage("screen-access.js"), /var\(--fs-small\b/);
-  assert.doesNotMatch(readPage("styles.css"), /-\s*var\(--/);
+  assert.doesNotMatch(readPage("styles.css"), /(?:^|[:(,\s])-var\(--/);
   assert.doesNotMatch(readPage("styles.css"), /\.all-functions-error\{[^}]*var\(--danger\)/);
   assert.doesNotMatch(readPage("styles.css"), /#87521f/i);
 });
@@ -126,6 +126,7 @@ test("六套主题在 tokens.css 中的核心前景/背景对比度均达到 WCA
     ["--t-text", "--t-canvas"],
     ["--t-text", "--t-surface"],
     ["--t-text", "--t-surface-raised"],
+    ["--t-text-strong", "--t-surface-raised"],
     ["--t-text-soft", "--t-surface"],
     ["--t-text-soft", "--t-surface-soft"],
     ["--t-ok-ink", "--t-surface"],
@@ -166,12 +167,16 @@ test("theme-skins.css 覆盖深色弹层、冷紫控件与 #3FE0A6 荧光绿读�
     /\.detail-dialog\{[^}]*background:var\(--t-surface-raised\)/,
     /\.dialog-head\{[^}]*background:var\(--t-veil\)/,
     /\.source-box\{[^}]*background:var\(--t-surface-soft\)/,
+    /\.feature-banner\{[^}]*background:var\(--t-surface-soft\)/,
+    /\.empty-state\{[^}]*background:var\(--t-surface-soft\)/,
     /\.switch\[aria-checked="true"\]\{[^}]*background:var\(--t-accent-solid\)/,
-    /#toast\{[^}]*background:var\(--t-text-strong\)[^}]*color:var\(--t-text-invert\)/,
+    /#toast\{[^}]*background:var\(--t-surface-raised\)[^}]*color:var\(--t-text-strong\)[^}]*border:1px solid var\(--t-line-firm\)[^}]*border-radius:var\(--r-md\)[^}]*box-shadow:var\(--t-shadow-lift\)/,
     /\.maint-cache-donut strong,\s*\.maint-cache-rate-copy \.maint-cache-period-comparison\[data-direction="up"\]\{color:var\(--t-ok-ink\)\}/,
   ]) {
     assert.match(skins, pattern);
   }
+  assert.doesNotMatch(skins, /#toast\{[^}]*background:var\(--t-text-strong\)/,
+    "#toast 不得反色使用 --t-text-strong 作为底色，否则深色主题会出现刺眼白块");
 
   // 确认 bundle.css 中 theme-skins.css 排在 styles.css 和 maintenance-page.css 之后
   const stylesPos = bundle.indexOf("/* styles.css */");
@@ -278,6 +283,15 @@ test("视觉打磨回归：.voxel-hint 深色令牌化、搜索底栏与清空�
   assert.match(styles, /\.search-clear\{[^}]*white-space:\s*nowrap/);
   assert.match(styles, /\.search-hint\{[^}]*justify-content:\s*space-between/);
   assert.match(styles, /\.search-hint-esc\{[^}]*display:\s*inline-flex[^}]*white-space:\s*nowrap/);
+
+  // 暗色主题下 #toast / .feature-banner / .empty-state / 移动端 .rail 不得残留浅色半透明硬编码，且多行状态芯片不使用 --r-pill
+  assert.doesNotMatch(styles, /\.feature-banner\{[^}]*#ffffff/i);
+  assert.doesNotMatch(styles, /\.empty-state\{[^}]*#ffffff/i);
+  assert.doesNotMatch(styles, /\.rail\{[^}]*(?:#f9faffef|#ffffffed|rgba\(255,\s*255,\s*255)/i);
+  assert.match(styles, /#toast\{[^}]*width:\s*max-content[^}]*max-width:\s*min\(360px,\s*calc\(100vw - 24px\)\)[^}]*border-radius:\s*var\(--r-md\)[^}]*background:\s*var\(--t-surface-raised\)[^}]*color:\s*var\(--t-text-strong\)/);
+  assert.match(styles, /\.all-feature-ext-count,\.all-feature-ext-status\{[^}]*border-radius:\s*var\(--r-md\)/);
+  assert.match(stripComments(readPage("output-page.css")), /\.output-status-chip\{[^}]*border-radius:\s*var\(--r-md\)/);
+  assert.match(stripComments(readPage("native-extension-panel.css")), /\.mobile-gateway-head\s+\.native-extension-status\s*\{[^}]*border-radius:\s*var\(--r-md\)/);
 
   const shell = stripComments(readPage("shell.css"));
   assert.match(

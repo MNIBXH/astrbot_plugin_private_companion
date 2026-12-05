@@ -31,6 +31,18 @@ import re
 import unicodedata
 
 from companion_v2.configuration.models import ConfigurationError
+from companion_v2.conversation.text_processing import (
+    has_closing_tag, strip_closing_protocol, strip_trailing_meta_protocol,
+)
+from companion_v2.conversation.trailing_meta import extract_trailing_meta
+from companion_v2.decision.turn_intent_bundle import coerce_turn_intent_bundle
+
+
+CLOSING_TAG_INSTRUCTION = (
+    "【自然收尾标记】当你本轮回复明确是在和对方道别、互道晚安或自然结束这一段对话、"
+    "并且不再追问也不期待对方继续接话时，可在回复末尾附带不可见标签 <pc_closing/>（发送前会自动剥离）；"
+    "只要回复包含提问、请求或新话题，就不要附带该标签。"
+)
 
 
 DEFAULTS = {
@@ -243,21 +255,29 @@ def _ends_with_strong_closing(compact):
     return False
 
 
-def role_closed(text):
+def role_closed(text, *, explicit_closing=False):
     """Whether the role's own message is a strong, non-question closing.
 
     The message may contain other content, but it must end in a strong closing
-    and must not ask or request anything.  A bare acknowledgement is not enough:
-    the user's first goodnight still deserves one reply.
+    (or carry a validated model-authored ``<pc_closing/>`` / ``<pc_meta>``
+    ``closing: true`` marker) and must not ask or request anything. An explicit
+    ``<pc_meta>{"closing": false}</pc_meta>`` authoritatively declines closing.
     """
     raw = str(text or "")
-    if not raw.strip():
+    _, meta = extract_trailing_meta(raw)
+    if not explicit_closing and meta.closing is False:
         return False
-    if _QUESTION_OR_REQUEST.search(raw):
+    tagged = bool(explicit_closing) or meta.closing is True or has_closing_tag(raw)
+    visible = strip_closing_protocol(strip_trailing_meta_protocol(raw))
+    if not visible.strip():
         return False
-    compact = normalize(raw)
+    if _QUESTION_OR_REQUEST.search(visible):
+        return False
+    compact = normalize(visible)
     if not compact or len(compact) > MAX_BOT_CLOSING_CHARS:
         return False
+    if tagged:
+        return True
     kinds = _scan(compact)
     if kinds and any(kind in STRONG_KINDS for kind in kinds):
         return True
@@ -297,13 +317,15 @@ def _last_exchange(dialogue):
     return items[assistant_index], prior_user
 
 
-def closing_decision(settings, dialogue, *, current_text, at, has_media=False):
+def closing_decision(settings, dialogue, *, current_text, at, has_media=False, turn_intent_bundle=None):
     """Decide whether this private turn is the redundant half of a closing loop.
 
     ``dialogue`` is chronological, already validated native dialogue with
     ``speaker``/``text``/``at`` entries.  The current inbound is not required to
     be present; the guard deliberately looks only at the last role reply and the
-    user message that preceded it.
+    user message that preceded it. When a Laya ``TurnIntentBundle`` evaluated
+    ``private_closing_intent``, trust it authoritatively instead of static token
+    matching (keeping all window/media/history safety guards intact).
     """
     base = {
         "suppress_reply": False, "action": "reply", "reason": "not_evaluated",
@@ -322,7 +344,10 @@ def closing_decision(settings, dialogue, *, current_text, at, has_media=False):
         if role_at is not None and now is not None:
             delta = (now - role_at).total_seconds()
             if 0 <= delta <= settings.window_seconds:
-                role_closed_flag = role_closed(assistant.get("text"))
+                role_closed_flag = role_closed(
+                    assistant.get("text"),
+                    explicit_closing=bool(assistant.get("closing_tag")),
+                )
                 prior_closed = bool(prior_user is not None and is_closing(prior_user.get("text")))
                 evidence.update(
                     last_reply_at=assistant.get("at"),
@@ -333,6 +358,36 @@ def closing_decision(settings, dialogue, *, current_text, at, has_media=False):
         evidence["categories"] = categories
     if has_media:
         return {**evidence, "reason": "media_input"}
+    bundle = coerce_turn_intent_bundle(turn_intent_bundle)
+    if bundle is not None and bundle.is_laya_bundle and bundle.has_head("private_closing_intent"):
+        intent = bundle.private_closing_intent
+        if intent == "continue":
+            return {**evidence, "suppress_reply": False, "action": "reply",
+                    "reason": "laya_bundle_continue", "categories": ()}
+        if intent == "playful_goodnight":
+            return {**evidence, "suppress_reply": False, "action": "reply",
+                    "reason": "laya_bundle_playful_goodnight",
+                    "categories": evidence["categories"] or ("goodnight",)}
+        # intent == "closing": apply the exact same window & prior-closing safety checks.
+        bundle_categories = evidence["categories"] or ("laya_closing",)
+        evidence["categories"] = bundle_categories
+        if assistant is None:
+            return {**evidence, "reason": "no_role_reply"}
+        if delta is None:
+            return {**evidence, "reason": "history_time_unknown"}
+        if delta < 0:
+            return {**evidence, "reason": "history_after_input",
+                    "last_reply_at": assistant.get("at")}
+        if delta > settings.window_seconds:
+            return {**evidence, "reason": "outside_window",
+                    "last_reply_at": assistant.get("at")}
+        if role_closed_flag:
+            return {**evidence, "suppress_reply": True, "action": "silent",
+                    "reason": "laya_bundle_role_already_closed"}
+        if prior_closed:
+            return {**evidence, "suppress_reply": True, "action": "silent",
+                    "reason": "laya_bundle_repeated_user_closing"}
+        return {**evidence, "reason": "role_did_not_close"}
     if not categories:
         # The current message is not a closing, so it can never be suppressed.
         # Keep the closing evidence for the optional prompt guidance.

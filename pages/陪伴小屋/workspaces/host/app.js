@@ -20,6 +20,7 @@
     staging_not_initialized: "角色数据正在自动准备，请稍候刷新状态。",
     staging_session_unavailable: "当前没有可用的 V2 会话，请刷新状态后重试。",
     staging_host_terminated: "插件正在停止或已停止，请刷新状态后重试。",
+    staging_provider_missing: "配置的模型提供方不存在（可能已被删除或改名）：请重新绑定模型提供方。",
     staging_batch_invalid: "指定的对话批次不存在或已不可读取。",
     staging_delivery_session_active: "角色映射正在应用，请稍候再保存。",
     authorization_denied: "当前关系设置不允许在这个会话中回复。",
@@ -144,6 +145,7 @@
   let topologySessionFilter = "all";
   let bindingConfig = null;
   let modelConfig = null;
+  let sharedFallbackDraft = null;
   let modelSaving = false;
   let modelRestartRequired = false;
   let bindingsDirty = false;
@@ -188,7 +190,34 @@
     const text = String(value ?? "").trim();
     return text || fallback;
   };
-  const platformLabel = value => ({telegram:"Telegram",qq:"QQ · OneBot",default:"QQ · OneBot",aiocqhttp:"QQ · OneBot",onebot:"QQ · OneBot",qq_official:"QQ 官方机器人",qq_official_webhook:"QQ 官方机器人（Webhook）"})[value] || "当前平台";
+  const PLATFORM_LABELS = Object.freeze({
+    telegram: "Telegram",
+    qq: "QQ · OneBot",
+    default: "QQ · OneBot",
+    aiocqhttp: "QQ · OneBot",
+    onebot: "QQ · OneBot",
+    qq_official: "QQ 官方机器人",
+    qq_official_webhook: "QQ 官方机器人（Webhook）",
+    weixin_oc: "微信",
+    wechat: "微信",
+    wechat_native: "微信",
+    gewechat: "微信",
+    wecom: "企业微信",
+    wecom_ai_bot: "企业微信 AI 机器人",
+    weixin_official_account: "微信公众号",
+    douyin: "抖音",
+    lark: "飞书机器人",
+    discord: "Discord",
+    slack: "Slack",
+    kook: "KOOK",
+    dingtalk: "钉钉",
+    line: "LINE",
+    satori: "Satori",
+    mattermost: "Mattermost",
+    misskey: "Misskey",
+    webchat: "WebChat",
+  });
+  const platformLabel = value => PLATFORM_LABELS[String(value ?? "").trim().toLowerCase()] || "当前平台";
   const nativeId = value => String(value ?? "").trim();
   const numericId = value => /^\d+$/.test(nativeId(value)) ? nativeId(value) : "";
   const topologyScope = (target) => {
@@ -1314,6 +1343,49 @@
     const config = modelConfig || {};
     return config.providers?.find(item => item.id === providerId)?.name || providerId || "未选择";
   }
+  function renderSharedFallbacks(container, select, choices, primary, optionMarkup) {
+    const backups = (sharedFallbackDraft ?? modelConfig.fallback_provider_ids).filter(id => id !== primary);
+    const available = choices.filter(item => !backups.includes(item.id));
+    const disabled = busy || modelSaving;
+    const button = (action, index, label, shown, blocked = false) =>
+      `<button class="button" type="button" data-shared-fallback-action="${action}" data-shared-fallback-index="${index}" aria-label="${escapeHTML(label)}" title="${escapeHTML(label)}" ${disabled || blocked ? "disabled" : ""}>${shown}</button>`;
+    if (container) container.innerHTML = backups.length ? `<ol>${backups.map((provider, index) => {
+      const name = modelProviderName(provider);
+      return `<li>${escapeHTML(name)}<span class="shared-fallback-actions">
+        ${button("up", index, `提高 ${name} 的优先级`, "↑", index === 0)}
+        ${button("down", index, `降低 ${name} 的优先级`, "↓", index === backups.length - 1)}
+        ${button("remove", index, `移除 ${name}`, "移除")}</span></li>`;
+    }).join("")}</ol>${button("clear", -1, "清空备用模型", "清空")}` : "";
+    select.innerHTML = `<option value="">${backups.length >= 8 ? "已添加 8 个备用模型" : "添加备用模型…"}</option>${available.map(optionMarkup).join("")}`;
+    select.value = "";
+    select.disabled = disabled || backups.length >= 8 || !available.length;
+  }
+  function editSharedFallbacks(action, value) {
+    if (busy || modelSaving || !Array.isArray(modelConfig?.fallback_provider_ids)) return;
+    const primary = $("shared-model-provider")?.value;
+    const backups = (sharedFallbackDraft ?? modelConfig.fallback_provider_ids).filter(id => id !== primary);
+    let index = Number(value);
+    if (action === "add") {
+      if (!value || value === primary || backups.includes(value) || backups.length >= 8) return;
+      backups.push(value);
+    } else if (action === "clear") {
+      backups.length = 0;
+    } else if (index >= 0 && index < backups.length) {
+      if (action === "remove") backups.splice(index, 1);
+      else {
+        const next = index + (action === "up" ? -1 : 1);
+        if (next < 0 || next >= backups.length) return;
+        [backups[index], backups[next]] = [backups[next], backups[index]];
+        index = next;
+      }
+    } else return;
+    sharedFallbackDraft = backups;
+    renderSharedModel();
+    const container = $("shared-model-fallback-chain");
+    const focused = container?.querySelector(`[data-shared-fallback-action="${action}"][data-shared-fallback-index="${index}"]:not([disabled])`);
+    const alternative = container?.querySelector(`[data-shared-fallback-index="${index}"]:not([disabled])`);
+    (focused || alternative || $("shared-model-fallback"))?.focus();
+  }
   function renderSharedModel() {
     const select = $("shared-model-provider"), fallbackSelect = $("shared-model-fallback"),
       save = $("save-shared-model"), note = $("shared-model-note");
@@ -1331,30 +1403,57 @@
     }
     const providers = Array.isArray(modelConfig?.providers) ? modelConfig.providers : [];
     const current = String(modelConfig?.provider_id || "");
-    const savedFallback = String(modelConfig?.fallback_provider_id || "");
+    const savedBackups = modelConfig.fallback_provider_ids ?? (modelConfig.fallback_provider_id ? [modelConfig.fallback_provider_id] : []);
+    const savedFallback = savedBackups[0] || "";
+    const backupNames = savedBackups.filter(id => id !== current).map(modelProviderName).join(" → ");
     const source = String(modelConfig?.provider_source || "");
-    const previous = select.value;
+    const hasConfigured = Object.hasOwn(modelConfig || {}, "configured_provider_id");
+    const configured = hasConfigured
+      ? String(modelConfig.configured_provider_id ?? "")
+      : (source === "auto" ? "" : current);
+    const hasFollowTarget = Boolean(providers.length && (current || source === "auto" || configured));
+    const touched = select.dataset?.touched === "1";
+    const previous = touched
+      ? select.value
+      : (providers.some(item => item.id === select.value) ? select.value : null);
     const optionMarkup = provider => {
       const name = String(provider.name || "");
       const label = name && name !== provider.id
         ? `${escapeHTML(name)}（${escapeHTML(provider.id)}）` : escapeHTML(provider.id);
       return `<option value="${escapeHTML(provider.id)}">${label}</option>`;
     };
-    select.innerHTML = `<option value="">请选择已加载的文本模型</option>${providers.map(optionMarkup).join("")}`;
-    const desired = providers.some(item => item.id === previous) ? previous
-      : providers.some(item => item.id === current) ? current : "";
+    const emptyOptionLabel = hasFollowTarget
+      ? (current ? `始终跟随上级（AstrBot 当前模型：${escapeHTML(current)}）` : "始终跟随上级（AstrBot 当前模型）")
+      : "请选择已加载的文本模型";
+    select.innerHTML = `<option value="">${emptyOptionLabel}</option>${providers.map(optionMarkup).join("")}`;
+    const desired = previous !== null
+      ? (previous === "" || providers.some(item => item.id === previous) ? previous : "")
+      : (configured && providers.some(item => item.id === configured) ? configured : "");
     select.value = desired;
     select.disabled = busy || modelSaving || !providers.length;
-    if (fallbackSelect) {
+    const effectivePrimary = desired || current;
+    const hasFallbackChain = Array.isArray(modelConfig.fallback_provider_ids);
+    if (fallbackSelect && hasFallbackChain) {
+      renderSharedFallbacks($("shared-model-fallback-chain"), fallbackSelect,
+        providers.filter(item => item.id !== effectivePrimary), effectivePrimary, optionMarkup);
+    } else if (fallbackSelect) {
       const prevFallback = fallbackSelect.dataset?.touched === "1" ? fallbackSelect.value : savedFallback;
-      const fallbackChoices = providers.filter(item => item.id !== desired);
+      const fallbackChoices = providers.filter(item => item.id !== effectivePrimary);
       fallbackSelect.innerHTML = `<option value="">不使用备用模型</option>${fallbackChoices.map(optionMarkup).join("")}`;
       const desiredFallback = fallbackChoices.some(item => item.id === prevFallback) ? prevFallback : "";
       fallbackSelect.value = desiredFallback;
       fallbackSelect.disabled = busy || modelSaving || !providers.length;
     }
-    save.disabled = busy || modelSaving || !providers.length || !select.value;
-    save.textContent = source === "auto" ? "固定陪伴通用模型" : "保存陪伴通用模型";
+    const providerChanged = select.value !== configured;
+    const fallbackChanged = hasFallbackChain
+      ? sharedFallbackDraft !== null
+      : Boolean(fallbackSelect
+        && (fallbackSelect.dataset?.touched === "1" || String(fallbackSelect.value || "") !== savedFallback));
+    const canSaveEmpty = select.value === "" && hasFollowTarget && (providerChanged || fallbackChanged);
+    save.disabled = busy || modelSaving || !providers.length || (select.value === "" ? !canSaveEmpty : false);
+    save.textContent = select.value === "" && configured
+      ? "改回跟随上级"
+      : (select.value !== "" && !configured ? "固定陪伴通用模型" : "保存陪伴通用模型");
     if (!providers.length) {
       note.textContent = "AstrBot 没有读取到已加载的文本模型。请先在 AstrBot 模型配置中添加并启用一个 Provider。";
       note.dataset.kind = "error";
@@ -1364,22 +1463,23 @@
     } else if (source === "fallback") {
       note.textContent = "已保存的陪伴通用模型不可用，已自动改用 AstrBot 当前模型。";
       note.dataset.kind = "info";
-    } else if (source === "auto") {
-      note.textContent = savedFallback
-        ? `主模型已自动跟随 AstrBot 当前模型；当前全局备用模型：${modelProviderName(savedFallback)}。`
-        : "已自动跟随 AstrBot 当前模型；无需手动保存，可直接准备并启动。";
+    } else if (source === "auto" || !configured) {
+      note.textContent = backupNames
+        ? `主模型已始终跟随上级（AstrBot 当前模型：${modelProviderName(current)}）；当前全局备用模型：${backupNames}。可前往「模型与连接 → 任务模型」选择哪些子任务默认跟随上级。`
+        : `主模型已始终跟随上级（AstrBot 当前模型：${modelProviderName(current)}）；切换 AstrBot 模型时会自动跟随。可前往「模型与连接 → 任务模型」选择哪些子任务默认跟随上级。`;
       note.dataset.kind = "info";
     } else if (!providers.some(item => item.id === current)) {
       note.textContent = `已保存的陪伴通用模型 ${current} 当前不可用，请重新选择。`;
       note.dataset.kind = "error";
     } else {
       const running = isAccepting() || status?.state === "running";
-      const fallbackText = savedFallback ? ` · 备用：${modelProviderName(savedFallback)}` : "";
+      const restartPending = typeof modelRestartRequired !== "undefined" && modelRestartRequired;
+      const fallbackText = backupNames ? ` · 备用：${backupNames}` : "";
       note.textContent = running
-        ? (modelRestartRequired
+        ? (restartPending
           ? `当前陪伴通用模型（全局默认）：${modelProviderName(current)}${fallbackText}。已保存，需重载插件后生效。`
-          : `当前陪伴通用模型（全局默认）：${modelProviderName(current)}${fallbackText}。宿主运行中，保存后将即时热生效。`)
-        : `当前陪伴通用模型（全局默认）：${modelProviderName(current)}${fallbackText}。保存角色映射后即可点「准备并启动」。`;
+          : `当前陪伴通用模型（全局默认）：${modelProviderName(current)}${fallbackText}。宿主已在运行，保存后将即时热生效；如需按任务控制是否跟随上级，请前往「模型与连接 → 任务模型」。`)
+        : `当前陪伴通用模型（全局默认）：${modelProviderName(current)}${fallbackText}。保存角色映射后即可点「准备并启动」；也可随时切回「始终跟随上级」。`;
       note.dataset.kind = "info";
     }
   }
@@ -1388,21 +1488,36 @@
     const select = $("shared-model-provider"), fallbackSelect = $("shared-model-fallback"),
       button = $("save-shared-model");
     const providerId = String(select?.value || "");
-    if (!providerId) { notice("请先选择一个已加载的文本模型。", "error"); return; }
+    const source = String(modelConfig?.provider_source || "");
+    const hasConfigured = Object.hasOwn(modelConfig || {}, "configured_provider_id");
+    const configured = hasConfigured
+      ? String(modelConfig.configured_provider_id ?? "")
+      : (source === "auto" ? "" : String(modelConfig?.provider_id || ""));
+    const canFollowParent = Boolean(
+      Array.isArray(modelConfig?.providers) && modelConfig.providers.length
+      && (modelConfig?.provider_id || source === "auto" || configured)
+    );
+    if (!providerId && !canFollowParent) { notice("请先选择一个已加载的文本模型。", "error"); return; }
+    const effectivePrimary = providerId || String(modelConfig?.provider_id || "");
     const savedFallback = String(modelConfig?.fallback_provider_id || "");
     const fallbackValue = fallbackSelect ? String(fallbackSelect.value || "") : "";
     const fallbackChanged = Boolean(fallbackSelect && (fallbackSelect.dataset?.touched === "1" || fallbackValue !== savedFallback));
-    const body = fallbackChanged
-      ? {provider_id: providerId, fallback_provider_id: fallbackValue === providerId ? "" : fallbackValue}
+    const body = Array.isArray(modelConfig?.fallback_provider_ids)
+      ? {provider_id: providerId, fallback_provider_ids: (sharedFallbackDraft ?? modelConfig.fallback_provider_ids)
+          .filter(id => id !== effectivePrimary)}
+      : fallbackChanged
+      ? {provider_id: providerId, fallback_provider_id: fallbackValue === effectivePrimary ? "" : fallbackValue}
       : {provider_id: providerId};
     modelSaving = true;
     setLoading(button, true);
     setBusy(true);
-    notice("正在保存陪伴通用模型（全局默认）…", "info");
+    notice(providerId ? "正在保存陪伴通用模型（全局默认）…" : "正在切回始终跟随上级（AstrBot 当前模型）…", "info");
     try {
       const result = await api("POST", `${accountApi}/model-provider`, body, 60000);
       if (result?.model) modelConfig = result.model;
-      modelRestartRequired = Boolean(result?.restart_required);
+      sharedFallbackDraft = null;
+      if (typeof modelRestartRequired !== "undefined") modelRestartRequired = Boolean(result?.restart_required);
+      if (select?.dataset) delete select.dataset.touched;
       if (fallbackSelect?.dataset) delete fallbackSelect.dataset.touched;
       let refreshed = true;
       try { await readStatus(); } catch { refreshed = false; }
@@ -1448,6 +1563,103 @@
       && String(target.persona_override || target.persona_id || "") === personaId);
   }
 
+  const EXISTING_ROLE_DATALIST_ID = "existing-role-names";
+  function knownRoleCatalog() {
+    const roles = new Map();
+    const record = (roleId, personaId = "") => {
+      const key = String(roleId || "").trim();
+      if (!key) return;
+      if (!roles.has(key)) roles.set(key, new Set());
+      const pid = String(personaId || "").trim();
+      if (pid) roles.get(key).add(pid);
+    };
+    for (const row of bindingConfig?.personas || []) {
+      record(row.role_id, row.persona_id);
+    }
+    const editor = $("edit-accounts");
+    if (editor) {
+      editor.querySelectorAll(".role-binding-card").forEach(card => {
+        const roleId = card.querySelector("[data-role-id]")?.value?.trim() || "";
+        if (!roleId) return;
+        const checked = [...card.querySelectorAll("[data-persona-choice]:checked")];
+        if (!checked.length) record(roleId);
+        else checked.forEach(input => record(roleId, input.dataset.personaId));
+      });
+    }
+    return [...roles.entries()]
+      .map(([roleId, personaIds]) => ({roleId, personaIds: [...personaIds]}))
+      .sort((left, right) => left.roleId.localeCompare(right.roleId, "zh-CN"));
+  }
+  function applyExistingRoleToCard(card, roleId) {
+    const value = String(roleId || "").trim();
+    if (!card || !value) return false;
+    const input = card.querySelector("[data-role-id]");
+    if (!input) return false;
+    input.value = value;
+    input.title = value;
+    const owner = card.closest(".account-binding-card");
+    const catalogEntry = knownRoleCatalog().find(item => item.roleId === value);
+    if (catalogEntry?.personaIds?.length && !card.querySelectorAll("[data-persona-choice]:checked").length) {
+      const usedOnAccount = new Set(
+        [...(owner?.querySelectorAll("[data-persona-choice]:checked") || [])]
+          .map(item => nativePersonaKey(item.dataset.botId, item.dataset.personaId))
+      );
+      const wanted = new Set(catalogEntry.personaIds);
+      card.querySelectorAll("[data-persona-choice]").forEach(checkbox => {
+        const key = nativePersonaKey(checkbox.dataset.botId, checkbox.dataset.personaId);
+        if (wanted.has(checkbox.dataset.personaId) && !usedOnAccount.has(key)) {
+          checkbox.checked = true;
+          usedOnAccount.add(key);
+        }
+      });
+    }
+    markBindingsDirty(owner);
+    return true;
+  }
+  function refreshExistingRolePickers() {
+    const catalog = knownRoleCatalog();
+    const datalist = $(EXISTING_ROLE_DATALIST_ID);
+    if (datalist) {
+      datalist.replaceChildren(...catalog.map(item => {
+        const option = document.createElement("option");
+        option.value = item.roleId;
+        return option;
+      }));
+    }
+    const editor = $("edit-accounts");
+    if (!editor) return;
+    editor.querySelectorAll(".role-binding-card").forEach(card => {
+      const picker = card.querySelector("[data-reuse-role]");
+      if (!picker) return;
+      const owner = card.closest(".account-binding-card");
+      const currentValue = card.querySelector("[data-role-id]")?.value?.trim() || "";
+      const siblingRoles = new Set(
+        [...(owner?.querySelectorAll(".role-binding-card") || [])]
+          .filter(other => other !== card)
+          .map(other => other.querySelector("[data-role-id]")?.value?.trim() || "")
+          .filter(Boolean)
+      );
+      const choices = catalog.filter(item => item.roleId !== currentValue && !siblingRoles.has(item.roleId));
+      picker.hidden = choices.length === 0;
+      if (picker.hidden) {
+        picker.replaceChildren();
+        return;
+      }
+      const placeholder = document.createElement("option");
+      placeholder.value = "";
+      placeholder.textContent = "复用已有角色…";
+      picker.replaceChildren(placeholder, ...choices.map(item => {
+        const option = document.createElement("option");
+        option.value = item.roleId;
+        option.textContent = item.personaIds.length
+          ? `${item.roleId}（${item.personaIds.slice(0, 2).join("、")}）`
+          : item.roleId;
+        return option;
+      }));
+      picker.value = "";
+    });
+  }
+
   function roleBindingCard(account, roleId = "", mappings = []) {
     const botId = String(account.bot_id || "");
     const card = document.createElement("section");
@@ -1460,9 +1672,21 @@
     input.maxLength = 128;
     input.dataset.roleId = "";
     input.value = roleId;
-    input.placeholder = "角色名";
+    input.placeholder = "角色名（同名可跨平台共用小屋）";
     input.setAttribute("aria-label", "角色名");
+    input.setAttribute("list", EXISTING_ROLE_DATALIST_ID);
     input.title = roleId;
+    const reuse = document.createElement("select");
+    reuse.className = "role-reuse-select";
+    reuse.dataset.reuseRole = "";
+    reuse.setAttribute("aria-label", "复用已有角色名以共用小屋");
+    reuse.hidden = true;
+    reuse.addEventListener("change", (event) => {
+      event.stopPropagation();
+      const picked = reuse.value.trim();
+      if (!picked) return;
+      applyExistingRoleToCard(card, picked);
+    });
     const remove = document.createElement("button");
     remove.type = "button";
     remove.className = "button button-quiet binding-remove";
@@ -1487,7 +1711,7 @@
       input.setAttribute("aria-label", "内部角色标识");
       identity.append(name, input, hint);
       heading.append(identity, remove);
-    } else heading.append(input, remove);
+    } else heading.append(input, reuse, remove);
     const choices = document.createElement("div");
     choices.className = "role-persona-choices";
     const selected = new Set(mappings.map(row => nativePersonaKey(row.bot_id, row.persona_id)));
@@ -1616,6 +1840,7 @@
       empty.textContent = "已保存的人格所属账号当前未连接";
       root.append(empty);
     }
+    refreshExistingRolePickers();
     refreshPersonaVisibility();
   }
   function refreshPersonaVisibility() {
@@ -1931,6 +2156,7 @@
   function markBindingsDirty(source) {
     bindingsDirty = true;
     syncSharedAccountDraft(source);
+    refreshExistingRolePickers();
     refreshPersonaVisibility();
     updateBindingCheck(); updateGroupTargetControls(); renderTopology();
   }
@@ -2174,10 +2400,21 @@
     finally { setBusy(false); setLoading($("refresh"), false); }
   });
   $("start-host")?.addEventListener("click", startHost);
-  $("shared-model-provider")?.addEventListener("change", renderSharedModel);
-  $("shared-model-fallback")?.addEventListener("change", event => {
+  $("shared-model-provider")?.addEventListener("change", event => {
     if (event.target?.dataset) event.target.dataset.touched = "1";
     renderSharedModel();
+  });
+  $("shared-model-fallback")?.addEventListener("change", event => {
+    if (Array.isArray(modelConfig?.fallback_provider_ids)) {
+      editSharedFallbacks("add", event.target.value);
+      return;
+    }
+    if (event.target?.dataset) event.target.dataset.touched = "1";
+    renderSharedModel();
+  });
+  $("shared-model-fallback-chain")?.addEventListener("click", event => {
+    const button = event.target.closest("[data-shared-fallback-action]");
+    if (button) editSharedFallbacks(button.dataset.sharedFallbackAction, button.dataset.sharedFallbackIndex);
   });
   $("save-shared-model")?.addEventListener("click", saveSharedModel);
   $("topology-session-prev").addEventListener("click", () => changeTopologySessionPage(-1));

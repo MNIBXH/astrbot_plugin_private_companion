@@ -1,17 +1,30 @@
 """Persona review of a sealed draft, with one optional wording correction."""
 
+import asyncio
 from dataclasses import dataclass
 from datetime import timedelta
 import json
+import logging
+import math
 
-from companion_v2.conversation.foreground import (BackgroundPromptTrigger, PromptMaterial,
-                                                  PromptRequest, SealedForegroundContext)
+from companion_v2.conversation.foreground import (BackgroundPromptTrigger, ContributionState,
+                                                  PromptMaterial, PromptRequest, SealedForegroundContext)
 from companion_v2.conversation.private_history import INSTRUCTION as DIALOGUE_INSTRUCTION
+from companion_v2.decision.prompt import (
+    PROACTIVE_JUDGE_PRESCREEN_CHOICES,
+    proactive_judge_prescreen_question,
+    render_proactive_judge_prescreen_state,
+)
 from companion_v2.delivery.history import CONTEXT_INSTRUCTION
 from companion_v2.execution.models import digest, encode, stamp
+from companion_v2.system_prompts.background_rules import (
+    PROACTIVE_JUDGE_FORMAT,
+    PROACTIVE_JUDGE_GUIDANCE,
+)
 
 from .configuration import GROUP, PURPOSES, judge_exempt_purposes
-from .prompts import TOPIC_CONTINUITY_INSTRUCTION, evidence_materials, history_materials
+from .prompts import (MEMORY_INSTRUCTION, TIMING_ANCHOR_INSTRUCTION, TOPIC_CONTINUITY_INSTRUCTION,
+                      _recent_timing, evidence_materials, history_materials)
 
 
 KIND = "proactive.judge"
@@ -21,28 +34,97 @@ KIND = "proactive.judge"
 OUTPUT_FORMAT = "proactive_contact"
 DRAFT_PURPOSE = "proactive_draft"
 DECISIONS = ("send", "drop", "rewrite")
-REVIEW_CATEGORIES = frozenset({"timing", "wording", "boundary", "facts", "duplicate"})
-INSTRUCTION = """替这个角色对已写好的主动消息做一次发送前自检。
-上面的人格就是判定标准：检查这条消息是否符合当前人格、世界观、关系边界和此刻语境。自然的小感想、轻问候、好奇或独立话题本身就能成立，不要求重大新事件或用户先表达同等意愿；没有具体矛盾或越界时，允许角色主动开口。
-若提供 role_state（角色此刻的精力、作息、忙碌或心情状态），同时检查这条主动消息的语气与精神头是否同角色当前状态自洽。
-它是否重复、是否过度解读对方、是否宣称未发生的事、是否越过授权，都属于判定范围。
-结合提供的近期问答和实际已发消息，按时间辨明谁说过、做过什么，用户是否已经回答或展示过，后文是否有纠正、转向或收尾。重点判断这次开口是否接得上，而不只是单句像不像角色；缺少历史不等于之前没聊过，也不补猜附件内容或用户反应。
-重复看意思和进展，不按相同词语或话题出现次数判定。常用口吻可以保留，不因单个语气词或熟悉的话题就拦下。
-未回复不等于拒绝，已完成的一轮普通问答也不等于一个未获回应的主动邀约；经过合适间隔的独立内容可以放行，不把沉默本身当作不适合联系的证据。明确要求停止、短时间连续追问同一邀约或重复索取评价时仍应拦下。
-contact_evidence 是本次机会经核验的来源材料，thought 只是候选话头，不证明内容已经发生或用户希望听。依据来源实际支持的范围检查正文：计划时间结束只说明预定时段已过，不证明执行、完成作品或取得新进展；不把角色自己写下的计划、心愿和旧回复当作完成回执或用户意愿。
-符合当前关系和时机时用 send。时机不合适、事实没有来源、越过边界或只是重复时用 drop，category 分别填 timing、facts、boundary 或 duplicate。
-仅当话题、时机、事实和关系边界都合适，问题只在表达生硬、像通知或语气不像角色时，用 rewrite，当场给出一版可发送的正文。沿用相同受众、话题、事实、人物与时间，不增添新的行动或承诺。措辞无需为了显得不同刻意换掉常用口吻。
-只输出 JSON，不添加 Markdown 围栏：
-{"decision":"send","score":85,"reason":"一句短理由"}，
-{"decision":"drop","score":20,"category":"timing","reason":"一句短理由"}，
-或 {"decision":"rewrite","score":85,"category":"wording","reason":"一句短理由","text":"改写后的完整正文"}。
-score 是 0 到 100 的整数。改写时按改写后正文评分，reason 使用简短理由。
-角色状态只用于检查语气是否自洽，不要求正文复述状态。生活分享、轻巧关心和自然收尾本身可以成立；若正文主要是连续汇报角色自身状态，结合近期实际已发内容判断是否还有交流价值，而不是见到生活细节就拦下。把普通关心写成对用户的饮食、作息、健康训诫时应 drop。
-涉及用户具体习惯或身体事实的断言（例如「你又/总是/老是……」后接某种饮食、作息或健康习惯）必须有材料直接支持；人格里的关心健康、监督饮食不是证据，无法核对时 drop。
-疑问句同样携带事实预设：「你上班路上吃了没」预设了对方正在通勤，「你又熬夜了吧」预设了对方昨晚没睡。这类预设与陈述句里的断言同等对待：预设涉及对方的作息、位置、工作状态或身体情况时，必须有材料直接支持，否则 drop。
-contact_now 是 UTC 机器时间，只用于核对事件先后。判定时段、星期与「现在是几点」只看 local_now、local_time、period 和 weekday，不要用 contact_now 的钟点自行换算，也不要凭正文语感另编一个钟点。
-period 只说明一天中的时段，不说明对方此刻在上班、下班、通勤或休息。正文若据此假设对方正在做什么，按上面两条要求核对材料；材料只显示夜班或跨夜班次时，period=早上 应当理解为快下班，而不是去上班。
-"""
+PRESCREEN_CHOICES = ("send", "drop", "needs_rewrite")
+DEFAULT_PRESCREEN_MIN_CONFIDENCE = 0.78
+PRESCREEN_TIMEOUT_SECONDS = 1.5
+REVIEW_CATEGORIES = frozenset({"timing", "wording", "boundary", "facts", "duplicate", "dangling"})
+_logger = logging.getLogger(__name__)
+
+
+@dataclass(frozen=True)
+class PrescreenVerdict:
+    """Fast ~30ms Laya pre-screen result before invoking full generative proactive.judge LLM."""
+
+    resolved: bool
+    triage: str
+    score: int
+    reason: str
+    confidence: float | None = None
+    engine: str = ""
+
+
+async def prescreen_proactive_draft(
+    entry: dict,
+    *,
+    laya_service=None,
+    min_confidence: float = DEFAULT_PRESCREEN_MIN_CONFIDENCE,
+    threshold: int = 70,
+    timeout_seconds: float = PRESCREEN_TIMEOUT_SECONDS,
+) -> PrescreenVerdict:
+    """Triage a proactive draft into send / drop / needs_rewrite via Laya before calling LLM.
+
+    - High-confidence ``send`` (score >= threshold and confidence >= min_confidence)
+      resolves immediately without spending generative ``proactive.judge`` tokens.
+    - High-confidence ``drop`` (confidence >= min_confidence) short-circuits safely.
+    - ``needs_rewrite``, low-confidence results, or any Laya unavailability/error
+      silently escalate (``resolved=False``) to the full generative ``proactive.judge`` LLM.
+    """
+    classify_fn = getattr(laya_service, "classify_questions", None)
+    if not callable(classify_fn):
+        return PrescreenVerdict(False, "unavailable", 0, "laya_unavailable")
+    try:
+        state = render_proactive_judge_prescreen_state(entry)
+        questions = proactive_judge_prescreen_question()
+        result = await asyncio.wait_for(
+            classify_fn(
+                state,
+                questions,
+                logical_source="proactive_judge_prescreen",
+                timeout_seconds=timeout_seconds,
+            ),
+            timeout=max(0.2, float(timeout_seconds) + 0.2),
+        )
+    except asyncio.CancelledError:
+        raise
+    except Exception as error:
+        _logger.debug("[CompanionV2] 主动人格自检 Laya 预筛降级 error_type=%s", type(error).__name__)
+        return PrescreenVerdict(False, "unavailable", 0, f"prescreen_error:{type(error).__name__}")
+
+    if not isinstance(result, dict) or result.get("status") != "ok":
+        return PrescreenVerdict(False, "unavailable", 0, str((result or {}).get("reason") or "prescreen_skipped"))
+    answer = (result.get("answers") or {}).get("proactive_judge_triage")
+    if not isinstance(answer, dict):
+        return PrescreenVerdict(False, "unavailable", 0, "prescreen_answer_missing")
+    triage = str(answer.get("choice") or "").strip()
+    if triage not in PROACTIVE_JUDGE_PRESCREEN_CHOICES:
+        return PrescreenVerdict(False, "unavailable", 0, "prescreen_choice_invalid")
+    raw_conf = answer.get("answer_confidence")
+    confidence = (
+        float(raw_conf)
+        if type(raw_conf) in (int, float) and not isinstance(raw_conf, bool) and math.isfinite(raw_conf)
+        else None
+    )
+    engine = f"laya:{result.get('mode') or 'laya'}"
+    if triage == "needs_rewrite":
+        return PrescreenVerdict(False, "needs_rewrite", 0, "需要完整复核模型润色与判定", confidence=confidence, engine=engine)
+    if confidence is None or confidence < float(min_confidence):
+        return PrescreenVerdict(False, triage, round((confidence or 0.0) * 100), "预筛置信度不足，交由完整复核模型", confidence=confidence, engine=engine)
+    if triage == "send":
+        score = max(0, min(100, round(confidence * 100)))
+        if score < int(threshold):
+            return PrescreenVerdict(False, "send", score, "预筛得分低于发送阈值，交由完整复核模型", confidence=confidence, engine=engine)
+        return PrescreenVerdict(True, "send", score, "Laya 快速预筛通过：草稿自然合时宜", confidence=confidence, engine=engine)
+    # High-confidence drop
+    drop_score = max(0, min(100, round((1.0 - confidence) * 100)))
+    return PrescreenVerdict(True, "drop", drop_score, "Laya 快速预筛拦截：草稿不合时宜或重复打扰", confidence=confidence, engine=engine)
+INSTRUCTION = PROACTIVE_JUDGE_GUIDANCE + "\n" + PROACTIVE_JUDGE_FORMAT + "\n"
+EXPRESSION_REVIEW_INSTRUCTION = (
+    "若本轮同时提供 expression_style_rule，一并完成表达润色复核：检查草稿是否生硬套用、"
+    "照抄用户、标点或表情堆叠或泄露内部学习、审核与规则。若话题、时机、事实和边界都合适且表达已自然，"
+    "直接输出 send，无需额外改写；只在确有表达生硬或上述问题时输出 rewrite（category=wording）"
+    "给出小幅润色后的完整正文。若提供 protected_statements，其中每项原文必须逐字保留，"
+    "不改事实、时间、数字、名称、引用、承诺边界和不确定性，不扩写新内容。"
+)
 
 
 @dataclass(frozen=True)
@@ -75,34 +157,107 @@ class JudgeVerdict:
                 "task_id": self.task_id or None, "category": self.category}
 
 
-def judge_request(job):
+JUDGE_DIALOGUE_TURN_LIMIT = 6
+JUDGE_DIALOGUE_MAX_CHARS = 1800
+JUDGE_HISTORY_ITEM_LIMIT = 3
+
+
+def _slim_judge_dialogue(dialogue):
+    """Bound judge dialogue input to the most recent turns so judge stays lean without losing context."""
+    if not isinstance(dialogue, (list, tuple)) or not dialogue:
+        return ()
+    tail = list(dialogue)[-JUDGE_DIALOGUE_TURN_LIMIT:]
+    kept = []
+    remaining = JUDGE_DIALOGUE_MAX_CHARS
+    for item in reversed(tail):
+        if isinstance(item, dict):
+            text = str(item.get("text") or "")
+            if remaining <= 0:
+                break
+            if len(text) > remaining:
+                item = {**item, "text": text[:remaining].rstrip() + "…"}
+            remaining -= len(str(item.get("text") or ""))
+            kept.append(item)
+        else:
+            kept.append(item)
+    return tuple(reversed(kept))
+
+
+def judge_request(job, *, prompt_overrides=None):
     """Review the finished body against the verified conversation."""
+    overrides = prompt_overrides or {}
+    local_fields = job.get("local") or {}
     draft = {
         "purpose": PURPOSES[job["purpose"]], "purpose_id": job["purpose"],
         "draft_body": job["body"], "contact_now": job["at"],
         # Judging "may this leave now" needs the same local vocabulary compose
         # used. A bare UTC stamp is not that: the judge has to turn a wrong part
         # of the day into a wrong verdict about a correct body.
-        **job["local"],
+        **local_fields,
         "draft_decision_confidence": job["confidence"],
         "preference_note": job["note"]}
+    recent_timing = job.get("recent_timing")
+    if recent_timing is None and job.get("observed_at") is not None:
+        timezone_name = local_fields.get("timezone") if isinstance(local_fields, dict) else None
+        recent_timing = _recent_timing(
+            job.get("dialogue", ()),
+            job.get("history", ()),
+            job.get("last_reply"),
+            job["observed_at"],
+            timezone_name=timezone_name,
+        )
+    if recent_timing:
+        draft["recent_timing"] = recent_timing
     if job.get("role_state"):
         draft["role_state"] = job["role_state"]
+    if job.get("invitation_schedule") is not None:
+        draft["invitation_schedule"] = job["invitation_schedule"]
     if job.get("thought"):
         draft["thought"] = job["thought"]
+    if job.get("awaiting_user_reply") is not None:
+        draft["awaiting_user_reply"] = bool(job["awaiting_user_reply"])
+    expression_rules = tuple(str(item) for item in (job.get("expression_rules") or ())
+                             if isinstance(item, str) and item)
+    protected_statements = tuple(item for item in (job.get("protected_statements") or ())
+                                 if isinstance(item, str) and item)
+    if protected_statements:
+        draft["protected_statements"] = list(protected_statements)
     dedup_instruction = job.get("dedup_instruction", "")
     materials = [PromptMaterial(GROUP, DRAFT_PURPOSE, json.dumps(draft, ensure_ascii=False))]
     materials.extend(evidence_materials(job.get("records", ())))
-    materials.extend(history_materials(job.get("history", ()), dialogue=job.get("dialogue", ()),
+    memory_materials = tuple(
+        item if isinstance(item, PromptMaterial) else PromptMaterial(item.owner, item.purpose, item.payload)
+        for item in (job.get("memory") or ())
+        if isinstance(item, PromptMaterial) or getattr(item, "state", None) is ContributionState.READY
+    )
+    materials.extend(memory_materials)
+    raw_history = job.get("history", ())
+    slim_history = tuple(raw_history)[-JUDGE_HISTORY_ITEM_LIMIT:] if isinstance(raw_history, (list, tuple)) else raw_history
+    slim_dialogue = _slim_judge_dialogue(job.get("dialogue", ()))
+    materials.extend(history_materials(slim_history, dialogue=slim_dialogue,
                                        last_reply=job.get("last_reply"), dedup_active=bool(dedup_instruction),
                                        sent_cutoff=job.get("dedup_cutoff"), reply_for_dedup=bool(dedup_instruction)))
+    if expression_rules:
+        materials.extend(PromptMaterial("role.expression", "expression_style_rule", payload)
+                         for payload in expression_rules)
     trigger = BackgroundPromptTrigger(job["cause_id"], job["context"].actor.principal,
                                       job["context"].scope, job["observed_at"])
+    judge_guidance = overrides.get("proactive_judge", PROACTIVE_JUDGE_GUIDANCE).strip()
+    continuity = overrides.get("contact_continuity", TOPIC_CONTINUITY_INSTRUCTION).strip()
+    instruction = "\n".join(filter(None, (
+        judge_guidance,
+        PROACTIVE_JUDGE_FORMAT,
+        continuity,
+        DIALOGUE_INSTRUCTION,
+        CONTEXT_INSTRUCTION,
+        MEMORY_INSTRUCTION if memory_materials else "",
+        TIMING_ANCHOR_INSTRUCTION if recent_timing else "",
+        EXPRESSION_REVIEW_INSTRUCTION if expression_rules else "",
+        (dedup_instruction + "确认草稿只是重述时，给出 drop。") if dedup_instruction else "",
+    )))
     return PromptRequest(trigger, job["role_instruction"],
                          SealedForegroundContext(tuple(materials), (), ()),
-                         INSTRUCTION + "\n" + TOPIC_CONTINUITY_INSTRUCTION +
-                         "\n" + DIALOGUE_INSTRUCTION + "\n" + CONTEXT_INSTRUCTION +
-                         ("\n" + dedup_instruction + "确认草稿只是重述时，给出 drop。" if dedup_instruction else ""),
+                         instruction,
                          job["context"].role_binding, output_format=OUTPUT_FORMAT)
 
 
@@ -160,7 +315,8 @@ class PersonaJudge:
                 or previous.get("decision") not in ("send", "drop") or type(previous.get("score")) is not int):
             return None
         return JudgeVerdict(previous["decision"], previous["score"], previous.get("reason", ""), signature,
-                            previous["decision"] == "send" and previous["score"] >= threshold, cached=True,
+                            previous["decision"] == "send" and previous["score"] >= threshold
+                            and previous.get("category") != "duplicate", cached=True,
                             category=previous.get("category"))
 
     @staticmethod
@@ -188,6 +344,9 @@ class PersonaJudge:
             if data.get("decision") != "judge_pending":
                 return False
             data["decision"] = "skip"
+            data["skip_reason"] = data.get("skip_reason") or (
+                "proactive_disabled" if failure == "proactive_disabled" else "persona_review"
+            )
             data["judge"] = {**(data.get("judge") or {}), "state": "resolved", "decision": "drop",
                              "score": 0, "allowed": False, "reason": reason, "failure": failure,
                              "cached": False}

@@ -40,6 +40,7 @@ import re
 import zoneinfo
 
 from companion_v2.configuration.models import ConfigurationError
+from companion_v2.decision.turn_intent_bundle import coerce_turn_intent_bundle, has_hard_crisis_signal
 from companion_v2.execution.models import digest, encode, stamp
 from companion_v2.foundation.refs import normalize_utc
 from companion_v2.role_work.codec import activity_from_json
@@ -209,8 +210,23 @@ def local_minutes(now, timezone):
     return local.hour * 60 + local.minute
 
 
-def boundary_score(text):
-    """V1 ``_rest_reply_boundary_score``: ``(score, reason)`` on compacted text."""
+def boundary_score(text, *, turn_intent_bundle=None):
+    """V1 ``_rest_reply_boundary_score``: ``(score, reason)`` on compacted text.
+
+    Hard self-harm / crisis signals ALWAYS return ``(100, "hard_safety_crisis")``
+    regardless of bundle classification. Otherwise, when a Laya
+    ``TurnIntentBundle`` evaluated ``wake_urgency``, trust it authoritatively so
+    colloquial "急着买奶茶" / third-party "我妈叫我别说话" never mis-trigger.
+    """
+    if has_hard_crisis_signal(text):
+        return 100, "hard_safety_crisis"
+    bundle = coerce_turn_intent_bundle(turn_intent_bundle)
+    if bundle is not None and bundle.is_laya_bundle and bundle.has_head("wake_urgency"):
+        if bundle.wake_urgency == "urgent":
+            return 100, "laya_wake_urgent"
+        if bundle.wake_urgency == "quiet_respect":
+            return -100, "laya_quiet_respect"
+        return 0, "laya_normal"
     compact = re.sub(r"\s+", "", str(text or ""))
     if not compact:
         return 0, "empty"
@@ -381,6 +397,37 @@ def sleep_receipts(runtime, context, *, limit=MAX_SLEEP_RECEIPTS):
     return tuple(activities)
 
 
+def active_sleep_execution(runtime, context, *, now):
+    """Return resting state strictly from an active execution-confirmed sleep receipt.
+
+    Used by background scheduling even when ``enable_rest_reply_simulation`` is
+    off: disabling passive rest-reply deferral only means incoming user messages
+    are answered immediately, while an actively sleeping role whose background
+    state is frozen should still defer discretionary proactive outreach until
+    ``wake_at``.
+    """
+    now = normalize_utc(now, field="rest gate time")
+    try:
+        receipts = sleep_receipts(runtime, context)
+    except Exception:
+        receipts = ()
+    if not receipts:
+        return {"resting": False, "reason": "not_sleeping", "sleep": None, "wake_at": None, "until_seconds": None}
+    activity = receipts[-1]
+    wake_at = activity.work.due_at if activity.work else None
+    if activity.state is ActivityState.PAUSED:
+        return {"resting": False, "reason": "sleep_interrupted", "sleep": activity.activity_id,
+                "wake_at": wake_at, "until_seconds": 0.0}
+    if activity.state is not ActivityState.ACTIVE:
+        return {"resting": False, "reason": "not_sleeping", "sleep": None, "wake_at": None, "until_seconds": None}
+    if wake_at is not None and wake_at <= now:
+        return {"resting": False, "reason": "sleep_timer_due", "sleep": activity.activity_id,
+                "wake_at": wake_at, "until_seconds": 0.0}
+    until = None if wake_at is None else max(0.0, (wake_at - now).total_seconds())
+    return {"resting": True, "reason": "sleep_execution", "sleep": activity.activity_id,
+            "wake_at": wake_at, "until_seconds": until}
+
+
 def sleep_context(runtime, context, *, now, settings=None):
     """Is the role actually asleep inside one configured window right now?"""
     settings = settings or Settings.from_values(DEFAULTS)
@@ -468,7 +515,7 @@ def sleep_grace_key(sleep):
     return None
 
 
-def judgement(settings, *, now, sleep, text="", grace=None, judge=None):
+def judgement(settings, *, now, sleep, text="", grace=None, judge=None, turn_intent_bundle=None):
     """The whole decision as a plain mapping; no storage and no model call.
 
     ``judge`` is an optional synchronous callable
@@ -492,8 +539,11 @@ def judgement(settings, *, now, sleep, text="", grace=None, judge=None):
         # V1: a role called awake once is not re-judged for the next messages.
         result["reason"] = "awake_grace"
         return result
-    score, reason = boundary_score(text)
+    score, reason = boundary_score(text, turn_intent_bundle=turn_intent_bundle)
     result["score"], result["boundary"] = score, reason
+    if reason == "hard_safety_crisis":
+        result["reason"] = reason
+        return result
     threshold = settings.rest_reply_llm_threshold
     if score < 0:
         result.update(action="hold", reason=reason, defer=hold_defer(sleep, now=now))
@@ -616,7 +666,7 @@ def mark_awake(state, *, now, settings, sleep):
 
 
 def deferral(runtime, context, *, text="", now, event_key="", source=None, capability="",
-             settings=None, judge=None, body_clock=None):
+             settings=None, judge=None, body_clock=None, turn_intent_bundle=None):
     """The one accept-path entry: judge once, record it, return a bounded delay.
 
     The host calls this immediately before ``flow.accept`` so the delay it returns
@@ -637,7 +687,8 @@ def deferral(runtime, context, *, text="", now, event_key="", source=None, capab
         value = last.get("defer")
         return float(value) if type(value) in (int, float) else 0.0
     decision = judgement(settings, now=now, sleep=sleep, text=text,
-                         grace=awake_grace(state, now=now), judge=judge)
+                         grace=awake_grace(state, now=now), judge=judge,
+                         turn_intent_bundle=turn_intent_bundle)
     if decision["action"] == "hold":
         state = append_backlog(state, now=now, settings=settings,
                                entry=backlog_entry(now=now, reason=decision["reason"], source=source,

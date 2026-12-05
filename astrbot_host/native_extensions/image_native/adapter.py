@@ -10,7 +10,7 @@ from .output_configuration import MAX_TASK_TIMEOUT_SECONDS, task_timeout_seconds
 from .package import package_hash
 from .references import (EDIT_REFERENCE_ROLES, ReferenceSelectionError, edit_role,
                          select_edit_tickets)
-from .types import (ASPECT_RATIOS, MAX_REFERENCE_IMAGES, ImageInvocation, NativeImageError, ReferenceImage,
+from .types import (ASPECT_RATIOS, DAILY_OUTFIT_CALL_ID, MAX_REFERENCE_IMAGES, ImageInvocation, NativeImageError, ReferenceImage,
                     ReferenceOffer, document, fingerprint, require_text)
 from .waiting import deadline_timestamp, wait_for_output
 
@@ -30,6 +30,24 @@ def scope_key(context: dict) -> str:
     if isinstance(actor, dict):
         actor.pop("policy_revision", None)
     return fingerprint(identity)
+
+
+def role_scope_key(context: dict | None) -> str:
+    """Return a stable capture scope shared by all windows bound to the same role."""
+    if not isinstance(context, dict):
+        return ""
+    role_binding = context.get("role_binding")
+    if not isinstance(role_binding, dict):
+        return ""
+    role = role_binding.get("role")
+    if not isinstance(role, dict) or not role.get("subject_id"):
+        return ""
+    identity = {
+        "installation_id": str(role.get("installation_id") or ""),
+        "kind": str(role.get("kind") or ""),
+        "subject_id": str(role.get("subject_id") or ""),
+    }
+    return "role:" + fingerprint(identity)
 
 
 class NativeImageProvider:
@@ -85,6 +103,10 @@ class NativeImageProvider:
             }
             required = ["prompt"]
             if operation in ("generate", "edit"):
+                properties["use_identity_reference"] = {
+                    "type": "boolean",
+                    "description": "角色新图默认实际上传已配置基础人设图。明确不应上传人设图时设为 false；纯风景、原图保留编辑不自动加人设图。",
+                }
                 properties["aspect_ratio"] = {
                     "type": "string",
                     "enum": list(ASPECT_RATIOS),
@@ -100,7 +122,7 @@ class NativeImageProvider:
                 properties["reference_indices"] = {"type": "array", "items": {"type": "integer"},
                     "description": "可选：按 0 起始编号精确选择本轮私聊或群聊附图；省略时自动选中本轮附图/引用图，若本轮无图则自动选用当前会话最近生成的图片；仅使用 reference_ids 时才填写 []。"}
                 properties["reference_roles"] = {"type": "array",
-                    "items": {"type": "string", "enum": list(EDIT_REFERENCE_ROLES)},
+                    "items": {"type": "string", "enum": sorted(EDIT_REFERENCE_ROLES)},
                     "description": "按 reference_indices 的选择顺序、再按 reference_ids 顺序指定用途；必须属于素材声明的角色用途。"}
             elif operation == "mask_edit":
                 properties["reference_ids"] = {"type": "array", "items": {"type": "string"},
@@ -154,7 +176,9 @@ class NativeImageProvider:
             operation = value["action"].split(".", 1)[1]
             allowed = {"prompt", "negative_prompt", "subject_mode"}
             if operation in ("generate", "edit"):
-                allowed.add("aspect_ratio")
+                allowed.update(("aspect_ratio", "use_identity_reference"))
+            if "use_identity_reference" in args and type(args["use_identity_reference"]) is not bool:
+                raise NativeImageError("invalid_identity_reference_policy", unconfirmed=False)
             if operation == "edit":
                 allowed.update(("artifact_id", "reference_ids", "reference_indices", "reference_roles"))
             elif operation == "mask_edit":
@@ -217,11 +241,9 @@ class NativeImageProvider:
         code = operation.get("error") if isinstance(operation, dict) else None
         return code if isinstance(code, str) and code else None
 
-    def read_background_original(self, context, *, origin_key, task_id, invocation_id, call_id,
-                                 operation_id, receipt_ref, load_content=True):
-        """Read the first original only when the host's settled receipt matches."""
-        scope = scope_key(context)
-        operation = self.owner.store.get(scope, operation_id)
+    def _read_background_operation(self, context, *, origin_key, task_id, invocation_id, call_id,
+                                   operation_id, receipt_ref):
+        operation = self.owner.store.get(scope_key(context), operation_id)
         request, receipt = operation["request"], operation["receipt"]
         envelope = request["envelope"]
         if (operation["state"] != "succeeded" or request["operation"] not in {"generate", "edit"}
@@ -233,7 +255,18 @@ class NativeImageProvider:
         artifact = receipt["artifacts"][0]
         if artifact["ordinal"] != 0 or artifact["operation_id"] != operation_id:
             raise NativeImageError("native_artifact_binding_mismatch")
-        return self.owner.store.artifact(scope, artifact["artifact_id"], load_content=load_content)
+        return operation, artifact
+
+    def read_background_original(self, context, *, load_content=True, **binding):
+        """Read the first original only when the host's settled receipt matches."""
+        operation, artifact = self._read_background_operation(context, **binding)
+        return self.owner.store.artifact(operation["scope"], artifact["artifact_id"], load_content=load_content)
+
+    def read_outfit_prompt(self, context, *, content_hash, **binding):
+        operation, artifact = self._read_background_operation(context, call_id=DAILY_OUTFIT_CALL_ID, **binding)
+        if artifact["sha256"] != content_hash:
+            raise NativeImageError("native_artifact_binding_mismatch")
+        return operation["receipt"]["backend"].get("generation_prompt")
 
     @staticmethod
     def _same_request(request: dict, operation: dict):
@@ -411,8 +444,11 @@ class NativeImageProvider:
             envelope["image_prompt"] = image_prompt
         nai_prompt = value.get("nai_prompt")
         if nai_prompt is not None:
-            if (not isinstance(nai_prompt, dict) or set(nai_prompt) != {"positive", "negative"}
-                    or any(not isinstance(nai_prompt[key], str) for key in ("positive", "negative"))):
+            valid_keys = set(nai_prompt) in ({"positive", "negative"}, {"positive", "negative", "negative_mode"})
+            neg_mode = nai_prompt.get("negative_mode") if isinstance(nai_prompt, dict) else None
+            if (not isinstance(nai_prompt, dict) or not valid_keys
+                    or any(not isinstance(nai_prompt[key], str) for key in ("positive", "negative"))
+                    or (neg_mode is not None and neg_mode not in ("merge", "replace"))):
                 raise NativeImageError("invalid_image_prompt_preferences", unconfirmed=False)
             envelope["nai_prompt"] = nai_prompt
         parameters = {}

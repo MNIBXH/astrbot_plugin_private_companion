@@ -75,6 +75,33 @@ class DecisionTests(unittest.TestCase):
         next_day = life_publish.decide(settings(), reached, now=NOW + timedelta(days=1))
         self.assertTrue(next_day.due)
 
+    def test_midnight_quota_reset_and_due_retry_wait_for_the_default_window(self):
+        midnight_tick = datetime(2026, 11, 8, 16, 7, tzinfo=timezone.utc)
+        recent = state(publish_day="2026-11-08", publish_count=2,
+                       last_action_at={"publish": "2026-11-08T10:00:00+00:00"})
+        ready_retry = replace(recent, last_action_at={**recent.last_action_at,
+            life_publish.RETRY_KEY: "2026-11-08T16:00:00+00:00"})
+        for prior in (recent, ready_retry):
+            self.assertEqual(life_publish.decide(settings(life_publish_min_interval_hours=6),
+                                                 prior, now=midnight_tick),
+                             life_publish.Decision(False, "out_of_window", DAY))
+        opening = midnight_tick + timedelta(hours=8, minutes=53)
+        self.assertTrue(life_publish.decide(settings(life_publish_min_interval_hours=6),
+                                            recent, now=opening).due)
+        self.assertEqual(life_publish.decide(settings(life_publish_min_interval_hours=6),
+                                             recent, now=opening + timedelta(hours=14)).reason,
+                         "out_of_window")
+
+    def test_configured_windows_can_cross_midnight_or_cover_the_full_day(self):
+        midnight = datetime(2026, 11, 8, 16, tzinfo=timezone.utc)
+        night = settings(life_publish_active_hours="22:30-02:15")
+        for minutes, due in ((-91, False), (-90, True), (0, True), (134, True), (135, False)):
+            with self.subTest(minutes=minutes):
+                self.assertEqual(life_publish.decide(night, state(), now=midnight + timedelta(minutes=minutes)).due,
+                                 due)
+        self.assertTrue(life_publish.decide(settings(life_publish_active_hours="0-24"),
+                                            state(), now=midnight).due)
+
     def test_unlimited_daily_posts_still_observe_attempt_interval_and_switches(self):
         unlimited = settings(daily_limits_enabled=False)
         reached = state(publish_day=DAY, publish_count=20)
@@ -368,17 +395,17 @@ class SingleHostPublisherTests(unittest.IsolatedAsyncioTestCase):
         types = NativeAdapterTypes("4.27.2", staging_support.FakeEvent, staging_support.FakeProvider,
                                    NS, NS, staging_support.FakeReverseApi)
         transport = FakeTransport()
+        at = staging_support.NOW + timedelta(hours=1)
         with patch("astrbot_host.controller.build_qzone_transport", return_value=transport):
             controller = staging_support.AstrBotStagingController(
                 native, staging_support.host_config(), Path(temporary.name),
-                native_types=types, now=lambda: staging_support.NOW,
+                native_types=types, now=lambda: at,
             )
             self.addAsyncCleanup(controller.terminate)
             (await controller.initialize_profile()).unwrap()
             (await controller.start()).unwrap()
             self.addAsyncCleanup(controller.stop)
 
-        at = staging_support.NOW
         context = controller.session.profile.target
         _configure_qzone_role(controller, context, at, op_prefix="single")
         _save_role_profile_and_diary(
@@ -408,6 +435,81 @@ class SingleHostPublisherTests(unittest.IsolatedAsyncioTestCase):
 
 
 class MultiHostPublisherTests(MultiFixture, unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        super().setUp()
+        self.clock.advance(timedelta(hours=1))  # 09:00 Beijing time
+
+    async def test_midnight_tick_skips_draft_and_publish_until_window_opens(self):
+        transport = FakeTransport()
+        with patch("astrbot_host.multi_controller.build_qzone_transport", return_value=transport):
+            app = await self.start_host()
+        session = self.controller.session
+        context, _ = await session.synchronize(session.settings.target("first"))
+        _configure_qzone_role(self.controller, context, self.clock.now(), daily_limits_enabled=True,
+                              op_prefix="active-window")
+        self.clock.advance(timedelta(hours=9))
+        prior = self.clock.now()
+        yesterday = note_publish(app.qzone.state(context), text="黄昏在小路边看见了蒲公英。",
+                                 at=prior, day=local_day(prior))
+        app.qzone.store.write(owner_key(context), yesterday, at=prior)
+        publisher = QzoneLifePublisher(self.controller, draw=lambda: 0.0)
+        reply = NS(completion_text="翻出了很久没用的水彩盒彩笔，窗边的纸被阳光晒得暖暖的。")
+        with patch.object(self.native.provider, "text_chat", AsyncMock(return_value=reply)) as chat:
+            self.clock.advance(timedelta(hours=6, minutes=7))  # 00:07 the next day
+            self.assertEqual(await publisher.tick(), {"reason": "out_of_window"})
+            chat.assert_not_awaited()
+            self.assertEqual(transport.sent, [])
+            self.assertEqual(transport.acquired, 0)
+            self.assertEqual(app.qzone.state(context), yesterday)
+            self.clock.advance(timedelta(hours=8, minutes=53))  # 09:00
+            self.assertEqual((await publisher.tick())["reason"], "published")
+            chat.assert_awaited_once()
+        self.assertEqual([request.description for request in transport.sent].count("post.publish"), 1)
+        published = app.qzone.state(context)
+        self.assertEqual((published.publish_day, published.publish_count), (local_day(self.clock.now()), 1))
+
+    async def test_active_sleep_skips_the_life_post_without_model_spend_or_attempt(self):
+        transport = FakeTransport()
+        with patch("astrbot_host.multi_controller.build_qzone_transport", return_value=transport):
+            app = await self.start_host()
+        session = self.controller.session
+        context, _ = await session.synchronize(session.settings.target("first"))
+        _configure_qzone_role(self.controller, context, self.clock.now(), op_prefix="sleep-window")
+        publisher = QzoneLifePublisher(self.controller, draw=lambda: 0.0)
+        with patch("companion_v2.qzone.service.rest_gate.active_sleep_execution",
+                   return_value={"resting": True}), patch.object(self.native.provider, "text_chat", AsyncMock()) as chat:
+            self.assertEqual(await publisher.tick(), {"reason": "role_sleeping"})
+        chat.assert_not_awaited()
+        self.assertEqual(transport.sent, [])
+        self.assertNotIn(life_publish.ATTEMPT_KEY, app.qzone.state(context).last_action_at)
+
+    async def test_topic_cooldown_skips_drafting_and_image_generation(self):
+        transport = FakeTransport()
+        with patch("astrbot_host.multi_controller.build_qzone_transport", return_value=transport):
+            app = await self.start_host()
+        session = self.controller.session
+        context, _ = await session.synchronize(session.settings.target("first"))
+        at = self.clock.now()
+        _configure_qzone_role(self.controller, context, at, op_prefix="life-topic-cooldown")
+        operator = dashboard_operator(self.controller.runtime, "admin", at=at)
+        topic = life_publish.TOPIC
+        _patch_role_config(app, operator, qzone_target_for(context), QZONE_GROUP, QZONE_OWNER, {
+            f"{QZONE_GROUP}.life_publish_min_interval_hours": 1,
+            f"{QZONE_GROUP}.{topic.value}_cooldown_minutes": 120,
+        }, at=at, key="life-topic-cooldown-settings-override")
+        prior = at - timedelta(minutes=61)
+        state = note_publish(app.qzone.state(context), text="窗边的旧唱片",
+                             at=prior, day=local_day(prior), topic=topic)
+        app.qzone.store.write(owner_key(context), state, at=prior)
+        publisher = QzoneLifePublisher(self.controller, draw=lambda: 0.0)
+        with patch.object(publisher, "_draft_plan", AsyncMock()) as draft, \
+                patch.object(publisher, "_prepare_images", AsyncMock()) as images:
+            self.assertEqual(await publisher.tick(), {"reason": "qzone_topic_cooldown"})
+        draft.assert_not_awaited()
+        images.assert_not_awaited()
+        self.assertEqual(transport.sent, [])
+        self.assertEqual(app.qzone.state(context), state)
+
     async def test_multi_host_resolves_context_profile_and_publishes(self):
         transport = FakeTransport()
         with patch("astrbot_host.multi_controller.build_qzone_transport", return_value=transport):
@@ -499,6 +601,7 @@ class MultiHostPublisherTests(MultiFixture, unittest.IsolatedAsyncioTestCase):
             NS(platform=self.native.platforms["qq-second"]),
             event_id="wild-evt-1", sender="300", login="101", text="你好",
         )
+        wildcard_event.created_at = self.clock.now().timestamp()
         prepared = (await self.controller.prepare_core_reply(wildcard_event)).unwrap()
         await prepared["native_source_future"]
         wildcard_ctx = prepared["context"]
