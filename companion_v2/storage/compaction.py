@@ -16,6 +16,7 @@ Combines:
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 import shutil
@@ -38,6 +39,7 @@ from companion_v2.storage.telemetry_archive import (
     ARCHIVE_FILENAME,
     DEFAULT_TELEMETRY_TTL_DAYS,
     archive_cold_telemetry,
+    prune_expired_runtime_metadata,
 )
 from companion_v2.storage.tuning_config import active_telemetry_ttl_days
 
@@ -51,6 +53,7 @@ def _sqlite_database_bytes(connection) -> int:
 _SIDECAR_VACUUM_NAMES = ("semantic_catalog", "native_image", "telemetry_archive", "memory_search")
 _DB_LABELS = {
     "main": "主数据库",
+    "configuration": "配置数据库",
     "semantic_catalog": "语义与表情库",
     "native_image": "生图制品库",
     "telemetry_archive": "冷遥测归档库",
@@ -58,6 +61,46 @@ _DB_LABELS = {
 }
 FULL_VACUUM_DISK_MULTIPLIER = 2.2
 FULL_VACUUM_DISK_MARGIN_BYTES = 64 * 1024 * 1024
+INCREMENTAL_VACUUM_CHUNK_PAGES = 2048
+INCREMENTAL_VACUUM_MAX_PAGES = 65536
+_NATIVE_IMAGE_MIGRATOR: Callable[[Path, int], dict[str, Any]] | None = None
+NATIVE_IMAGE_FILE_MARKER = b"\x00PCNIMG1/"
+
+
+def register_native_image_migrator(
+    migrator: Callable[[Path, int], dict[str, Any]] | None,
+    *,
+    file_marker: bytes | None = None,
+) -> None:
+    """Register the host-provided native image store migrator without reverse imports."""
+    global _NATIVE_IMAGE_MIGRATOR, NATIVE_IMAGE_FILE_MARKER
+    _NATIVE_IMAGE_MIGRATOR = migrator
+    if isinstance(file_marker, (bytes, bytearray)) and file_marker:
+        NATIVE_IMAGE_FILE_MARKER = bytes(file_marker)
+
+
+def _incremental_vacuum_on_connection(
+    connection: sqlite3.Connection,
+    *,
+    chunk_pages: int = INCREMENTAL_VACUUM_CHUNK_PAGES,
+    max_pages: int = INCREMENTAL_VACUUM_MAX_PAGES,
+) -> int:
+    """Reclaim freelist pages in bounded chunks until empty, capped, or stalled."""
+    budget = max(1, int(max_pages))
+    step_limit = max(1, int(chunk_pages))
+    total_freed = 0
+    while total_freed < budget:
+        before = int(connection.execute("PRAGMA freelist_count").fetchone()[0] or 0)
+        if before <= 0:
+            break
+        step = min(step_limit, budget - total_freed, before)
+        connection.execute(f"PRAGMA incremental_vacuum({step})")
+        after = int(connection.execute("PRAGMA freelist_count").fetchone()[0] or 0)
+        freed = max(0, before - after)
+        total_freed += freed
+        if freed <= 0 or after <= 0:
+            break
+    return total_freed
 
 
 def full_vacuum_required_bytes(db_bytes: int) -> int:
@@ -190,6 +233,8 @@ def _discover_sidecar_paths(
         paths["native_image"] = Path(native_image_dir) / "native_image.sqlite3"
     else:
         for candidate in (
+            rt_root / "extensions" / "image" / "native_v2" / "native_image.sqlite3",
+            rt_root.parent / "extensions" / "image" / "native_v2" / "native_image.sqlite3",
             rt_root / "native_extensions" / "image_native" / "native_image.sqlite3",
             rt_root / "image_native" / "native_image.sqlite3",
             rt_root.parent / "native_extensions" / "image_native" / "native_image.sqlite3",
@@ -314,13 +359,12 @@ def database_health_report(
 
     nimg_path = paths.get("native_image")
     if nimg_path is not None and nimg_path.is_file():
-        from astrbot_host.native_extensions.image_native.store import NATIVE_IMAGE_FILE_MARKER
-
+        marker = NATIVE_IMAGE_FILE_MARKER
         opportunities["inline_native_image_blobs"] = _count_inline_sidecar_blobs(
             nimg_path,
             f"SELECT COUNT(*) FROM artifacts WHERE length(data) > 0 "
-            f"AND substr(data, 1, {len(NATIVE_IMAGE_FILE_MARKER)}) <> ?",
-            NATIVE_IMAGE_FILE_MARKER,
+            f"AND substr(data, 1, {len(marker)}) <> ?",
+            marker,
         )
 
     total_sqlite_bytes = sum(item["total_bytes"] for item in databases.values())
@@ -415,7 +459,8 @@ def _maintain_sidecar_sqlite(
     db_label: str = "副库",
     vacuum: bool = False,
     enable_incremental_vacuum: bool = False,
-    pages: int = 512,
+    pages: int = INCREMENTAL_VACUUM_MAX_PAGES,
+    chunk_pages: int = INCREMENTAL_VACUUM_CHUNK_PAGES,
 ) -> dict[str, Any]:
     if not path.is_file():
         return {"exists": False, "vacuumed": False, "freed_pages": 0}
@@ -442,11 +487,11 @@ def _maintain_sidecar_sqlite(
             conn.execute("VACUUM")
             vacuumed = True
         elif mode == 2:
-            before = int(conn.execute("PRAGMA freelist_count").fetchone()[0] or 0)
-            if before > 0:
-                conn.execute(f"PRAGMA incremental_vacuum({max(1, int(pages))})")
-                after = int(conn.execute("PRAGMA freelist_count").fetchone()[0] or 0)
-                freed_pages = max(0, before - after)
+            freed_pages = _incremental_vacuum_on_connection(
+                conn,
+                chunk_pages=chunk_pages,
+                max_pages=pages,
+            )
         conn.execute("PRAGMA wal_checkpoint(TRUNCATE)" if vacuumed else "PRAGMA wal_checkpoint(PASSIVE)")
         conn.execute("PRAGMA analysis_limit = 400")
         conn.execute("PRAGMA optimize")
@@ -466,9 +511,11 @@ def compact_and_slim_databases(
     vacuum: bool = False,
     enable_incremental_vacuum: bool = False,
     archive_telemetry: bool = True,
+    prune_metadata: bool = True,
     dedup_native: bool = True,
     offload_media: bool = True,
     now: datetime | None = None,
+    native_image_migrator: Callable[[Path, int], dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Run lossless database slimming, archiving, media offload, and vacuuming."""
     started = time.perf_counter()
@@ -507,6 +554,14 @@ def compact_and_slim_databases(
     if archive_telemetry:
         steps["archive"] = archive_cold_telemetry(runtime, ttl_days=effective_ttl_days, now=now)
 
+    # 2b. Safe TTL pruning of leaked/expired ephemeral runtime_metadata entries.
+    if prune_metadata:
+        steps["metadata_prune"] = prune_expired_runtime_metadata(
+            runtime,
+            ttl_days=effective_ttl_days,
+            now=now,
+        )
+
     # 3. Media filesystem offload (conversation images, reactions, native images).
     if offload_media:
         media_stats: dict[str, Any] = {}
@@ -522,9 +577,11 @@ def compact_and_slim_databases(
             media_stats["reactions_gc"] = sem_store.gc_unreferenced_reaction_files()
         nimg_path = paths.get("native_image")
         if nimg_path is not None and nimg_path.is_file():
-            from astrbot_host.native_extensions.image_native.store import migrate_native_image_store_at
-
-            media_stats["native_images"] = migrate_native_image_store_at(nimg_path.parent, batch_size=64)
+            migrator = native_image_migrator or _NATIVE_IMAGE_MIGRATOR
+            if callable(migrator):
+                media_stats["native_images"] = migrator(nimg_path.parent, batch_size=64)
+            else:
+                media_stats["native_images"] = {"skipped": True, "reason": "migrator_unregistered"}
         steps["media_offload"] = media_stats
 
     # 4. Reclaim freelist space, checkpoint WAL, and refresh SQLite query planner stats.
@@ -534,6 +591,7 @@ def compact_and_slim_databases(
     main_vacuumed = False
     main_freed_pages = 0
     main_error: str | None = None
+    run_chunked_incremental = False
     with runtime._lock:
         connection = runtime._connection
         if connection is not None and not connection.in_transaction:
@@ -549,15 +607,36 @@ def compact_and_slim_databases(
                     connection.execute("VACUUM")
                     main_vacuumed = True
                 elif mode == 2:
-                    before_free = int(connection.execute("PRAGMA freelist_count").fetchone()[0] or 0)
-                    if before_free > 0:
-                        connection.execute("PRAGMA incremental_vacuum(1024)")
-                        after_free = int(connection.execute("PRAGMA freelist_count").fetchone()[0] or 0)
-                        main_freed_pages = max(0, before_free - after_free)
+                    run_chunked_incremental = True
                 if main_vacuumed:
                     connection.execute("PRAGMA wal_checkpoint(TRUNCATE)")
             except sqlite3.Error as error:
                 main_error = type(error).__name__
+    if run_chunked_incremental and main_error is None:
+        # Release runtime._lock between bounded chunks so concurrent reads/writes are never starved.
+        while main_freed_pages < INCREMENTAL_VACUUM_MAX_PAGES:
+            with runtime._lock:
+                connection = runtime._connection
+                if connection is None or connection.in_transaction:
+                    break
+                try:
+                    before_free = int(connection.execute("PRAGMA freelist_count").fetchone()[0] or 0)
+                    if before_free <= 0:
+                        break
+                    step = min(
+                        INCREMENTAL_VACUUM_CHUNK_PAGES,
+                        INCREMENTAL_VACUUM_MAX_PAGES - main_freed_pages,
+                        before_free,
+                    )
+                    connection.execute(f"PRAGMA incremental_vacuum({step})")
+                    after_free = int(connection.execute("PRAGMA freelist_count").fetchone()[0] or 0)
+                    reclaimed = max(0, before_free - after_free)
+                    main_freed_pages += reclaimed
+                    if reclaimed <= 0 or after_free <= 0:
+                        break
+                except sqlite3.Error as error:
+                    main_error = type(error).__name__
+                    break
     if not main_vacuumed:
         try:
             runtime.checkpoint_passive()
@@ -567,6 +646,21 @@ def compact_and_slim_databases(
     vacuum_stats["main"] = {"vacuumed": main_vacuumed, "freed_pages": main_freed_pages}
     if main_error is not None:
         vacuum_stats["main"]["error"] = main_error
+
+    config_store = getattr(runtime, "configuration_store", None)
+    if config_store is not None and config_store is not runtime:
+        config_freed = 0
+        config_error: str | None = None
+        try:
+            config_freed = config_store.incremental_vacuum(INCREMENTAL_VACUUM_MAX_PAGES)
+            config_store.checkpoint_passive()
+            config_store.optimize(force=True)
+        except sqlite3.Error as error:
+            config_error = type(error).__name__
+        config_stat: dict[str, Any] = {"exists": True, "vacuumed": False, "freed_pages": config_freed}
+        if config_error is not None:
+            config_stat["error"] = config_error
+        vacuum_stats["configuration"] = config_stat
 
     for sidecar_name in _SIDECAR_VACUUM_NAMES:
         sidecar_path = paths.get(sidecar_name)

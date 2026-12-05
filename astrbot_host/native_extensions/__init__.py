@@ -10,6 +10,7 @@ import inspect
 import json
 import logging
 import re
+import sqlite3
 import traceback
 from types import MappingProxyType
 from typing import Callable, Mapping
@@ -23,12 +24,13 @@ from companion_v2.conversation.external_tools import ExternalToolInvocation, Ext
 from companion_v2.execution.models import TaskError, digest, encode, encode_prompt, require
 from companion_v2.foundation.outcome import Outcome
 from companion_v2.foundation.refs import SourceRef, VersionRef
+from companion_v2.references.daily_outfit import parse_daily_outfit_image_id
 from companion_v2.sources.models import GovernanceState, SourceRecord
 
 logger = logging.getLogger(__name__)
 
 from .discovery import discover
-from .image_native.types import NativeImageError
+from .image_native.types import DAILY_OUTFIT_CALL_ID, NativeImageError
 from .images import IMAGE_ACTIONS, ImageReferenceLease, image_result_handler
 from .image_settings import read_image_settings
 from .content import ACTIONS as CONTENT_ACTIONS, ContentConsumer
@@ -242,6 +244,7 @@ class NativeExtensionRegistry(AstrBotToolPort):
         self.application = self.runtime = self.role_guard = self.persona_guard = None
         self.content = None
         self.screen = None
+        self.screen_observer = None
         self.camera = None
         self._entries, discovered_issues = discover(context, excluded_extensions=managed_extensions)
         self.managed_extensions = frozenset(managed_extensions)
@@ -346,6 +349,10 @@ class NativeExtensionRegistry(AstrBotToolPort):
                 lease.begin_start()
             elif lease.state != "inactive":
                 await self._replace_service(lease)
+            if extension_id == "companion.screen.native" and self.screen_observer is not None:
+                current_lease = self._lease(extension_id)
+                active = current_lease is not None and self._should_start(current_lease)
+                self.screen_observer.invalidate(scrub=not active)
 
     async def configure_service(self, extension_id, updates, revision):
         async with self._services_lock:
@@ -369,6 +376,8 @@ class NativeExtensionRegistry(AstrBotToolPort):
             self._ensure_installation(lease)
             if self._should_start(lease):
                 lease.begin_start()
+        if not self._closed and self.screen_observer is not None:
+            self.screen_observer.start()
         # 目录/准入排查用：一次打印自带的模块、声明数量与状态。
         summary = []
         for lease in self._bundled_extensions:
@@ -419,9 +428,12 @@ class NativeExtensionRegistry(AstrBotToolPort):
                 extension_id, acquired.failure.code)
 
     async def aclose(self):
+        observer = self.screen_observer
         self.close()
         tasks = [lease._close_task for lease in self._bundled_extensions if lease._close_task is not None]
         tasks.extend(lease.aclose() for lease in self._bundled_extensions if lease._close_task is None)
+        if observer is not None:
+            tasks.append(observer.aclose())
         if self._start_task is not None:
             tasks.append(self._start_task)
         if tasks:
@@ -480,6 +492,7 @@ class NativeExtensionRegistry(AstrBotToolPort):
         generated_images = getattr(getattr(application, "messages", None), "generated_images", None)
         if generated_images is not None:
             generated_images.read_qzone_life_image = self.read_qzone_life_image
+            generated_images.read_qzone_life_image_prompt = self.read_qzone_life_image_prompt
         proactive_images = getattr(getattr(application, "proactive", None), "images", None)
         if proactive_images is not None:
             proactive_images.port = self
@@ -491,6 +504,11 @@ class NativeExtensionRegistry(AstrBotToolPort):
         if (self.screen is None and tasks is not None and getattr(tasks, "identity", None) is not None
                 and any(entry[0].descriptor.tool.action == SCREEN_ACTION for entry in self._entries.values())):
             self.screen = ScreenAdopter(self, application)
+        if (self.screen_observer is None
+                and getattr(application, "configuration", None) is not None
+                and self._lease("companion.screen.native") is not None):
+            from .screen_observer import DesktopScreenObserver
+            self.screen_observer = DesktopScreenObserver(self, application, now=self.now)
         if self.camera is None and any(entry[0].descriptor.tool.action == REALITY_CAMERA_ACTION
                                        for entry in self._entries.values()):
             self.camera = RealityCameraGuard(self, application)
@@ -626,11 +644,45 @@ class NativeExtensionRegistry(AstrBotToolPort):
     def outfit_image_route(self, context, identity=None):
         return self.role_image_route(context, identity)
 
+    def image_prompt_backend_info(self, context=None, *, operation="generate"):
+        """Read-only summary of whether the active image route is tag-based or natural-language."""
+        from companion_v2.references.prompt_authoring import (
+            _profile_from_backend_object,
+            _profile_from_output_configuration,
+        )
+
+        api = self.image_extension_api()
+        if api is not None and callable(getattr(api, "output_configuration", None)):
+            try:
+                profile = _profile_from_output_configuration(api.output_configuration(), operation=operation)
+                if profile is not None:
+                    return {
+                        "mode": profile.mode,
+                        "backend": profile.backend,
+                        "prompt_format": profile.prompt_format,
+                        "tag_based": profile.is_tag_based,
+                    }
+            except Exception:
+                pass
+        for declaration, lease in self._entries.values():
+            if declaration.descriptor.tool.action not in {"image.generate", "image.edit"}:
+                continue
+            backend = getattr(getattr(lease.port, "owner", None), "backend", None)
+            profile = _profile_from_backend_object(backend, operation=operation)
+            if profile is not None:
+                return {
+                    "mode": profile.mode,
+                    "backend": profile.backend,
+                    "prompt_format": profile.prompt_format,
+                    "tag_based": profile.is_tag_based,
+                }
+        return {"mode": "natural", "backend": "unknown", "prompt_format": "", "tag_based": False}
+
     def read_qzone_life_image(self, spec, operation_id, receipt_ref, *, load_content=True):
         from companion_v2.qzone.life_images import CALL_ID
 
         for declaration, lease in self._entries.values():
-            if declaration.descriptor.tool.action != "image.generate":
+            if declaration.descriptor.tool.action not in {"image.generate", "image.edit"}:
                 continue
             read = getattr(lease.port, "read_background_original", None)
             if callable(read):
@@ -638,6 +690,58 @@ class NativeExtensionRegistry(AstrBotToolPort):
                             task_id=spec.task_id, invocation_id=spec.request_ref, call_id=CALL_ID,
                             operation_id=operation_id, receipt_ref=receipt_ref, load_content=load_content)
         return None
+
+    @staticmethod
+    def _extract_background_prompt(operation) -> str:
+        """Read the original generation prompt from a settled background image operation."""
+        request = operation.get("request") if isinstance(operation, dict) else None
+        if isinstance(request, dict):
+            envelope = request.get("envelope")
+            if isinstance(envelope, dict):
+                arguments = envelope.get("arguments")
+                if isinstance(arguments, dict) and isinstance(arguments.get("prompt"), str):
+                    prompt = arguments["prompt"].strip()
+                    if prompt:
+                        return prompt
+            if isinstance(request.get("prompt"), str) and request["prompt"].strip():
+                return request["prompt"].strip()
+        receipt = operation.get("receipt") if isinstance(operation, dict) else None
+        backend = receipt.get("backend") if isinstance(receipt, dict) else None
+        gen_prompt = backend.get("generation_prompt") if isinstance(backend, dict) else None
+        if isinstance(gen_prompt, dict) and isinstance(gen_prompt.get("positive"), str):
+            return gen_prompt["positive"].strip()
+        return ""
+
+    def read_qzone_life_image_prompt(self, spec, operation_id, receipt_ref) -> str:
+        from companion_v2.qzone.life_images import CALL_ID
+
+        context_doc = json.loads(encode(spec.context))
+        for declaration, lease in self._entries.values():
+            if declaration.descriptor.tool.action not in {"image.generate", "image.edit"}:
+                continue
+            read = getattr(lease.port, "read_background_prompt", None)
+            if callable(read):
+                try:
+                    value = read(context_doc, origin_key=spec.context.key,
+                                 task_id=spec.task_id, invocation_id=spec.request_ref, call_id=CALL_ID,
+                                 operation_id=operation_id, receipt_ref=receipt_ref)
+                    if isinstance(value, str) and value.strip():
+                        return value
+                except (NativeImageError, sqlite3.Error, OSError, ValueError, TypeError, KeyError, IndexError):
+                    continue
+            read_op = getattr(lease.port, "_read_background_operation", None)
+            if callable(read_op):
+                try:
+                    operation, _artifact = read_op(
+                        context_doc, origin_key=spec.context.key,
+                        task_id=spec.task_id, invocation_id=spec.request_ref, call_id=CALL_ID,
+                        operation_id=operation_id, receipt_ref=receipt_ref)
+                    value = self._extract_background_prompt(operation)
+                    if value:
+                        return value
+                except (NativeImageError, sqlite3.Error, OSError, ValueError, TypeError, KeyError, IndexError):
+                    continue
+        return ""
 
     def role_image_route(self, context, identity=None):
         external = self.application.external if self.application else None
@@ -663,15 +767,34 @@ class NativeExtensionRegistry(AstrBotToolPort):
 
     async def generate_outfit_image(self, run, prompt, identity):
         return await self.generate_role_image(
-            run, prompt, identity, invocation_id=run.task.spec.request_ref, call_id="daily-outfit")
+            run, prompt, identity, invocation_id=run.task.spec.request_ref, call_id=DAILY_OUTFIT_CALL_ID)
 
-    async def generate_role_image(self, run, prompt, identity, *, invocation_id, call_id, on_dispatch=None):
+    def outfit_generation_prompt(self, spec, result, content_hash):
+        context = spec.context
+        document = json.loads(encode(context))
+        for declaration, lease in self._entries.values():
+            if declaration.descriptor.tool.action not in {"image.generate", "image.edit"}:
+                continue
+            read = getattr(lease.port, "read_outfit_prompt", None)
+            if callable(read):
+                try:
+                    return read(document, origin_key=context.key, task_id=spec.task_id,
+                                invocation_id=spec.request_ref, operation_id=result.operation_id,
+                                receipt_ref=result.receipt_ref, content_hash=content_hash)
+                except (NativeImageError, sqlite3.Error, OSError, ValueError, TypeError, KeyError, IndexError):
+                    continue
+        return None
+
+    async def generate_role_image(self, run, prompt, identity, *, invocation_id, call_id,
+                                  on_dispatch=None, subject_mode=None):
         context = run.task.spec.context
         declaration = self.role_image_route(context, identity)
         if declaration is None:
-            code = "daily_outfit_image_unavailable" if call_id == "daily-outfit" else "proactive_image_route_unavailable"
+            code = "daily_outfit_image_unavailable" if call_id == DAILY_OUTFIT_CALL_ID else "proactive_image_route_unavailable"
             raise TaskError(code, "the role has no active Image route")
         arguments = {"prompt": prompt}
+        if isinstance(subject_mode, str) and subject_mode in ("character", "scene_only", "edit_preserve"):
+            arguments["subject_mode"] = subject_mode
         if declaration.descriptor.tool.action == "image.edit":
             arguments.update(reference_ids=[identity], reference_indices=[], reference_roles=["identity"])
         if on_dispatch is None:
@@ -700,6 +823,9 @@ class NativeExtensionRegistry(AstrBotToolPort):
                 and json.loads(invocation.arguments_json).get("artifact_id", "") == ""):
             try:
                 reference_lease = ImageReferenceLease(self, invocation, role_references_only=role_references_only)
+                if (json.loads(invocation.arguments_json).get("use_identity_reference") is False
+                        and "identity" in reference_lease.selected_roles()):
+                    return self._preflight_failure(invocation, "image_identity_reference_conflict")
             except TaskError as error:
                 if error.code in _IMAGE_PREFLIGHT_LEASE_CODES:
                     return self._preflight_failure(invocation, error.code)
@@ -720,6 +846,7 @@ class NativeExtensionRegistry(AstrBotToolPort):
                 apply_prompts,
                 effective_settings,
                 resolve_image_subject_intent,
+                resolve_nai_negative_prompt,
             )
             preferences = effective_settings(self.runtime, invocation.context)
             effective_roles = ()
@@ -730,22 +857,45 @@ class NativeExtensionRegistry(AstrBotToolPort):
             intent = resolve_image_subject_intent(
                 request["arguments"], action, preferences, reference_roles=effective_roles,
             )
+            image_arguments = request["arguments"]
+            if (action == "image.edit" and "outfit" in effective_roles
+                    and any(parse_daily_outfit_image_id(value) for value in image_arguments.get("reference_ids", ()))):
+                image_arguments = {**image_arguments, "prompt": image_arguments["prompt"] + (
+                    "\nUse today's outfit reference to preserve the character's clothing, colors, layers and accessories, "
+                    "following any requested wardrobe changes. Follow the requested framing, pose and setting.")}
             prompts = apply_prompts(
-                request["arguments"], action, preferences, reference_roles=effective_roles,
+                image_arguments, action, preferences, reference_roles=effective_roles,
             )
             request["image_prompt"] = {"positive": prompts["prompt"], "negative": prompts["negative_prompt"]}
             nai_prompts = apply_prompts(
-                request["arguments"], action,
+                image_arguments, action,
                 {**preferences, "style": "custom", "style_prompt": ""},
                 reference_roles=effective_roles,
             )
-            request["nai_prompt"] = {"positive": nai_prompts["prompt"],
-                                    "negative": request["arguments"].get("negative_prompt", "")}
+            nai_negative, nai_negative_mode = resolve_nai_negative_prompt(
+                image_arguments, action, preferences,
+            )
+            request["nai_prompt"] = {
+                "positive": nai_prompts["prompt"],
+                "negative": nai_negative,
+                "negative_mode": nai_negative_mode,
+            }
             request["image_intent"] = {
                 "subject_mode": intent["subject_mode"],
                 "preserve_source_style": intent["preserve_source_style"],
                 "allow_fallback_references": intent["allow_fallback_references"],
             }
+            request["image_prompt_sources"] = {
+                "style_prompt": str(preferences.get("style_prompt") or ""),
+                "text2img_fixed_prompt": str(preferences.get("text2img_fixed_prompt") or ""),
+                "selfie_fixed_prompt": str(preferences.get("selfie_fixed_prompt") or ""),
+                "edit_fixed_prompt": str(preferences.get("edit_fixed_prompt") or ""),
+                "prompt_format": str(preferences.get("prompt_format") or ""),
+                "subject_mode": intent["subject_mode"],
+                "inject_fixed_prompt": bool(intent["inject_fixed_prompt"]),
+            }
+            from .image_enrichment import enrich_image_prompts
+            await enrich_image_prompts(self, invocation, request, reference_lease, guard=guard)
         if invocation.descriptor.tool.action == TOGETHER_CREATE_ACTION:
             if self.persona_guard is None:
                 raise TaskError("native_persona_guard_missing", "room creation requires a verified host persona")
@@ -934,7 +1084,8 @@ class NativeExtensionRegistry(AstrBotToolPort):
                 invocation.context.scope, VersionRef(invocation.invocation_id, 1), self.now())
             source = SourceRecord(reference, invocation.context.audience, digest(payload), payload,
                                   GovernanceState.REVOKED if unavailable_code else GovernanceState.ACTIVE)
-        resolved_error = _normalize_error_code(error_code, native.state) if native.state != "succeeded" else None
+        resolved_error = (_normalize_error_code(error_code, native.state) if native.state != "succeeded"
+                          else unavailable_code if unavailable_code == "host_image_limit" else None)
         return ExternalToolResponse(invocation.invocation_id, invocation.context.key, invocation.arguments_hash,
             invocation.descriptor.binding, native.state, native.effect, source=source,
             operation_id=native.operation_id, receipt_ref=native.receipt_ref, error_code=resolved_error)
@@ -945,6 +1096,8 @@ class NativeExtensionRegistry(AstrBotToolPort):
     def close(self):
         if self._start_task is not None and not self._start_task.done():
             self._start_task.cancel()
+        if self.screen_observer is not None:
+            self.screen_observer.close()
         if self.content is not None:
             self.content.close()
         for lease in self._bundled_extensions:
@@ -953,7 +1106,7 @@ class NativeExtensionRegistry(AstrBotToolPort):
             except Exception:
                 pass
         self._closed = True
-        self.application = self.runtime = self.role_guard = self.persona_guard = self.screen = None
+        self.application = self.runtime = self.role_guard = self.persona_guard = self.screen = self.screen_observer = None
 
 
 __all__ = ["NativeExtensionRegistry"]

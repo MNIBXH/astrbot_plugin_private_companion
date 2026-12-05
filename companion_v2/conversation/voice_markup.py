@@ -3,9 +3,16 @@
 import re
 
 
-VOICE_TAG_NAME_PATTERN = r"(?:p[\s._-]*c{1,2}[\s._-]*tts|tts)"
+VOICE_TAG_NAME_PATTERN = r"(?:p[\s._-]*c{1,2}[\s._-]*(?:tts|voice)|tts)"
 VOICE_PROTOCOL_LT = r"(?:<|＜|&lt;|&#0*60;|&#x0*3c;)"
 VOICE_PROTOCOL_GT = r"(?:>|＞|&gt;|&#0*62;|&#x0*3e;)"
+VOICE_LANGUAGES = frozenset(("zh", "ja", "en"))
+_VOICE_LANGUAGE_ALIASES = {
+    "zh": "zh", "zh-cn": "zh", "zh-tw": "zh", "zh-hans": "zh", "zh-hant": "zh", "cn": "zh", "chinese": "zh",
+    "ja": "ja", "ja-jp": "ja", "jp": "ja", "japanese": "ja",
+    "en": "en", "en-us": "en", "en-gb": "en", "english": "en",
+}
+_VOICE_LANG_ATTR = re.compile(r"""(?:^|\s)lang\s*=\s*(?:"([^"]*)"|'([^']*)'|([A-Za-z_-]+))""", re.I)
 SINGING_PROVIDER_CUE = "[singsing]"
 _SINGING_PROVIDER_CUE = re.compile(re.escape(SINGING_PROVIDER_CUE), re.I)
 _SINGING_BODY_CUE = re.compile(r"(?<!\[)\[singsing\](?!\]|\s*\()", re.I)
@@ -18,7 +25,18 @@ def strip_singing_provider_cue(text):
 def canonical_voice_tag(name):
     """Normalize common separator and doubled-letter slips in voice tags."""
     normalized = re.sub(r"[\s._-]+", "", str(name).casefold())
-    return "pc_tts" if normalized in {"pctts", "pcctts"} else normalized
+    return "pc_tts" if normalized in {"pctts", "pcctts", "pcvoice", "pccvoice"} else normalized
+
+
+def extract_voice_language(attrs):
+    """Parse an optional lang='ja|en|zh' attribute from a voice tag, or '' if absent/invalid."""
+    if not isinstance(attrs, str) or not attrs.strip():
+        return ""
+    match = _VOICE_LANG_ATTR.search(attrs)
+    if match is None:
+        return ""
+    raw = (match.group(1) or match.group(2) or match.group(3) or "").strip().lower()
+    return _VOICE_LANGUAGE_ALIASES.get(raw, "")
 
 
 _TAG_NAMES = ("whisper", "emphasis", "soft", "fast", "slow", "stress", "forceful",
@@ -28,6 +46,7 @@ _TAG_NAMES = ("whisper", "emphasis", "soft", "fast", "slow", "stress", "forceful
 _PAUSE_NAMES = ("pause", "breath", "inhale", "exhale", "sigh", "silence")
 _LT = VOICE_PROTOCOL_LT
 _GT = VOICE_PROTOCOL_GT
+_SELF_CLOSING = re.compile(rf"/\s*{_GT}\Z", re.I)
 # A control is "a known name, then up to the last closing angle on its line". The
 # attribute tail is deliberately not parsed as XML, so a value holding either
 # quote -- or an angle -- cannot defeat it. Three constraints keep that from
@@ -39,7 +58,7 @@ _KNOWN = "|".join(sorted(_TAG_NAMES + _PAUSE_NAMES, key=len, reverse=True))
 _CONTROL_TAIL = rf"(?:(?!{_LT}\s*/?\s*(?:{_KNOWN}){_CONTROL_BOUNDARY})[^<\r\n])*"
 _CONTROLS = re.compile(
     rf"{_LT}\s*(?P<close>/?)\s*(?P<tag>{'|'.join(_TAG_NAMES)}){_CONTROL_BOUNDARY}{_CONTROL_TAIL}{_GT}"
-    rf"|{_LT}\s*(?P<pause>/?)\s*(?:{'|'.join(_PAUSE_NAMES)}){_CONTROL_BOUNDARY}{_CONTROL_TAIL}{_GT}"
+    rf"|{_LT}\s*(?P<pause>/?)\s*(?P<pause_name>{'|'.join(_PAUSE_NAMES)}){_CONTROL_BOUNDARY}{_CONTROL_TAIL}{_GT}"
     r"|(?P<cue>(?<!\[)\[[^\[\]\r\n]+\](?!\]|\s*\()|［[^［］\r\n]+］)", re.I)
 # FishAudio / TTS parenthetical performance cues stripped only when comparing
 # whether spoken speech covers visible text (never removed from ordinary prose).
@@ -104,6 +123,7 @@ def slice_speech(text, start, end):
     if end <= start:
         return ""
     output, active, pending = [], [], []
+    visible_length = len(visible_speech(text))
     position = cursor = 0
     begun = False
 
@@ -117,25 +137,30 @@ def slice_speech(text, start, end):
     def plain(run):
         nonlocal position
         left, right = max(start - position, 0), min(end - position, len(run))
+        if left and run[:left].strip():
+            pending.clear()
         if right > left:
             begin()
             output.append(run[left:right])
-        elif run.strip():
-            pending.clear()
         position += len(run)
 
     for match in _CONTROLS.finditer(text):
         plain(text[cursor:match.start()])
-        if position >= end:
+        # An interior cut leaves the next cue for the next slice. Keep a
+        # final cue, such as a laugh after the last word, with the last slice.
+        if position > end or position == end < visible_length:
             break
         tag = match.group("tag")
-        closing = bool(match.group("close"))
-        if start <= position:
+        closing = bool(match.group("close") or match.group("pause"))
+        if tag and not closing and _SELF_CLOSING.search(match[0]):
+            cursor = match.end()
+            continue
+        if start <= position and not closing:
             begin()
-        if match.group("pause") is not None:
-            # A pause mark is not a span, so it is written as an empty element:
-            # it then crosses chunks paired while hiding no visible character.
-            emitted = "</pause>" if closing else "<pause></pause>"
+        if pause := match.group("pause_name"):
+            # Pauses and breaths are zero-width controls, even across chunks.
+            pause = pause.lower()
+            emitted = "" if match.group("pause") else f"<{pause}></{pause}>"
             if begun:
                 output.append(emitted)
             else:
@@ -166,3 +191,18 @@ def slice_speech(text, start, end):
     if begun:
         output.extend(f"</{tag}>" for tag in reversed(active))
     return "".join(output)
+
+
+def prepare_s3_pro_speech(text):
+    """Normalize common control spelling and balance scoped tags for Fish Audio."""
+    def normalize(match):
+        if cue := match.group("cue"):
+            if cue.startswith("［"):
+                return "[" + cue[1:-1] + "]"
+        if pause := match.group("pause_name"):
+            return "" if match.group("pause") else f"[{pause.lower()}]"
+        return match[0]
+
+    speech = _CONTROLS.sub(normalize, text)
+    visible = visible_speech(speech)
+    return slice_speech(speech, 0, len(visible)).strip() if visible.strip() else ""

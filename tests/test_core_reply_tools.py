@@ -37,6 +37,7 @@ from companion_v2.foundation.refs import ScopeKind
 from companion_v2.model_gateway.models import MAX_TOOL_CATALOG, ToolCall as ExternalToolCall
 from companion_v2.qzone.capability import CAPABILITIES, EXTENSION, PUBLISH_ACTION, package_descriptor
 from companion_v2.qzone.service import QzoneService
+from companion_v2.role_work.state.maintenance import StateMaintenance
 from tests.test_astrbot_core_reply import FakeEvent
 from tests.test_external_tools import ExternalFixture, tool_call as external_tool_call
 from tests.test_management_access import SCOPE
@@ -145,18 +146,43 @@ class CoreReplyToolsTests(CoreReplyToolFixture, unittest.IsolatedAsyncioTestCase
         self.assertIsNone(event.get_extra(CORE_TOOL_DISPATCH_EXTRA))
 
     async def test_native_agenda_command_replays_owner_receipt_without_reply_batch(self):
-        created = await self.call_native("memo.create", {"title": "散步", "body": "傍晚一起出去"})
+        created = await self.call_native("agenda.memo", {"action": "create", "title": "散步", "body": "傍晚一起出去"})
         self.assertEqual(created["state"], "succeeded")
         payload = created["payload"]
-        same = await self.call_native("memo.create", {"title": "散步", "body": "傍晚一起出去"})
+        same = await self.call_native("agenda.memo", {"action": "create", "title": "散步", "body": "傍晚一起出去"})
         self.assertEqual(same["operation_id"], created["operation_id"])
         self.assertTrue(same["replayed"])
-        read = await self.call_native("memo.read", {"memo_id": payload["object_id"]}, "read-memo")
+        read = await self.call_native("agenda.memo", {"action": "read", "memo_id": payload["object_id"]}, "read-memo")
         self.assertEqual(read["payload"]["body"], "傍晚一起出去")
-        changed = await self.call_native("memo.edit", {"memo_id": payload["object_id"], "expected_revision": 1,
-                                                   "changes": {"body": "饭后出去"}}, "edit-memo")
+        changed = await self.call_native("agenda.memo", {"action": "edit", "memo_id": payload["object_id"], "expected_revision": 1,
+                                                         "changes": {"body": "饭后出去"}}, "edit-memo")
         self.assertEqual(changed["payload"]["revision"], 2)
         self.assertEqual(self.runtime.read_one("SELECT COUNT(*) n FROM conversation_batches", ())["n"], 0)
+
+    async def test_native_state_review_set_replays_and_status_reads_latest_appointment(self):
+        service = StateMaintenance(self.runtime)
+        service.app = self.app
+        service.tasks = self.tasks
+        service.service = NS(access=Mock(), settings=lambda _: (
+            {"enabled": True, "planning_timezone": "Asia/Shanghai"}, "token"))
+        self.app.state_maintenance = service
+        self.app.notify = Mock()
+        event, request = self.prepare()
+
+        async def call(arguments, call_id):
+            return await self.call_native("schedule_state_review", arguments, call_id, request, event)
+
+        arguments = {"action": "set", "after_minutes": 30}
+        created = await call(arguments, "set")
+        self.assertEqual(created["state"], "succeeded")
+        self.assertTrue(created["payload"]["local_due_at"].endswith("+08:00"))
+        replayed = await call(arguments, "set")
+        self.assertTrue(replayed["replayed"])
+        self.assertEqual(service.review_status(self.context)["revision"], 1)
+        self.assertEqual((await call({"action": "status"}, "status"))["payload"]["due_at"],
+                         created["payload"]["due_at"])
+        self.assertEqual((await call({"action": "cancel"}, "cancel"))["effect"], "committed")
+        self.assertIsNone((await call({"action": "status"}, "status"))["payload"]["due_at"])
         self.assertEqual(self.runtime.read_one("SELECT COUNT(*) n FROM model_rounds", ())["n"], 0)
         self.assertEqual(self.native_event.sent, [])
 
@@ -228,8 +254,8 @@ class CoreReplyToolsTests(CoreReplyToolFixture, unittest.IsolatedAsyncioTestCase
         self.extension_behavior = unknown
         result = await self.call_native("device.play", {"query": "music"})
         self.assertEqual(result["state"], "unknown")
-        lookup = await self.call_native("operation.lookup", {"operation_id": result["operation_id"]}, "wrong-owner-lookup")
-        self.assertEqual(lookup["code"], "invalid_agenda_id")
+        lookup = await self.call_native("agenda.memo", {"action": "lookup", "operation_id": result["operation_id"]}, "wrong-owner-lookup")
+        self.assertEqual(lookup["code"], "invalid_tool_arguments")
         self.assertEqual(lookup["state"], "failed")
         original = self.tools.external._row(result["invocation_id"])
         receipt, _ = self.tools.external.snapshot(original, self.context, self.clock.now())
@@ -628,8 +654,8 @@ class PrivateCatalogProviderSchemaTests(ExternalFixture, unittest.IsolatedAsynci
     def test_private_catalog_declarations_construct_in_the_google_genai_client(self):
         declarations = self.declarations()
         names = {declaration["name"] for declaration in declarations}
-        # 修复前正是这两个声明携带 schedule.fold 的整数 enum。
-        self.assertTrue({"companion_v2_memo_create", "companion_v2_reminder_reschedule"} <= names, names)
+        # 修复前正是议程声明携带 schedule.fold 的整数 enum（现合并为 agenda.memo / agenda.reminder）。
+        self.assertTrue({"companion_v2_agenda_memo", "companion_v2_agenda_reminder"} <= names, names)
         # gemini_source builds exactly this object before sending, so a schema a
         # provider client cannot construct fails the turn before any request.
         genai_types.Tool(function_declarations=declarations)

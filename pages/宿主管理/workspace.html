@@ -32,11 +32,15 @@
 
     <section class="status-panel shared-model-panel" id="shared-model-panel" aria-labelledby="shared-model-heading">
       <div class="panel-heading">
-        <div><h2 id="shared-model-heading">陪伴通用模型（全局默认）</h2><p class="shared-model-intro">原称「共享启动模型」· 插件内部后台任务默认使用的主/备模型。主模型默认自动跟随 AstrBot 当前文本模型，也可在此固定并配置全局备用模型。</p></div>
+        <div><h2 id="shared-model-heading">陪伴通用模型（全局默认）</h2><p class="shared-model-intro">原称「共享启动模型」· 插件内部后台任务默认使用的主/备模型。主模型默认始终跟随上级（AstrBot 当前模型），也可在此固定并配置全局备用模型；如需按任务自由勾选哪些默认跟随上级，请前往「模型与连接 → 任务模型」。</p></div>
       </div>
       <div class="shared-model-controls">
         <label class="shared-model-select"><span>陪伴通用模型（主模型）</span><select id="shared-model-provider" aria-label="陪伴通用模型（全局默认）"></select></label>
-        <label class="shared-model-select"><span>全局备用模型（可选）</span><select id="shared-model-fallback" aria-label="全局备用模型（回退 Provider）"></select></label>
+        <div class="shared-model-select">
+          <label for="shared-model-fallback">全局备用模型（可选）</label>
+          <div id="shared-model-fallback-chain" class="shared-model-fallback-chain"></div>
+          <select id="shared-model-fallback" aria-label="全局备用模型"></select>
+        </div>
         <button id="save-shared-model" class="button button-primary" type="button" disabled>保存陪伴通用模型</button>
       </div>
       <p id="shared-model-note" class="shared-model-note" role="status" aria-live="polite">正在读取已加载的模型连接…</p>
@@ -58,12 +62,13 @@
       <div class="topology-toolbar"><span id="directory-state" role="status"></span></div>
       <section class="binding-editor" aria-labelledby="binding-editor-heading">
         <div class="binding-editor-heading">
-          <div><h3 id="binding-editor-heading">账号下的角色与人格</h3><p>读取 AstrBot 的账号和人格。一个 Bot 可以添加多个伴侣角色，多个 Bot 也可以分别配置角色；将私聊、群聊人格归入同一角色后，插件会自动处理这些人格对应的会话窗口。</p></div>
+          <div><h3 id="binding-editor-heading">账号下的角色与人格</h3><p>读取 AstrBot 的账号和人格。一个 Bot 可以添加多个伴侣角色，多个 Bot 也可以分别配置角色；将私聊、群聊人格归入同一角色后，插件会自动处理这些人格对应的会话窗口。</p><p class="binding-shared-hint">跨平台共用同一角色小屋：保持相同角色名与人设即可共享（不同平台账号填相同角色名并勾选对应人格，保存后自动共享同一小屋与记忆）。</p></div>
           <label class="binding-filter"><input id="hide-unlinked-personas" type="checkbox" checked><span>隐藏未关联窗口的人格</span></label>
         </div>
         <div class="binding-editor-columns role-binding-layout">
           <div class="binding-editor-column"><div class="editor-column-head"><strong>Bot 账号</strong></div><div id="edit-accounts" class="account-binding-list"></div></div>
         </div>
+        <datalist id="existing-role-names"></datalist>
         <div class="binding-footer"><span id="binding-check" role="status">读取配置中</span><button id="save-bindings" class="button button-primary" type="button" disabled>保存角色映射</button></div>
       </section>
       <div id="topology-empty" class="topology-empty" role="status" hidden>

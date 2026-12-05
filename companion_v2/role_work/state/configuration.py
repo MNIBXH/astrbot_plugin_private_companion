@@ -11,6 +11,17 @@ from .cycle import DEFAULTS as CYCLE_DEFAULTS, validate_settings
 from .humanized import DEFAULTS as HUMANIZED_DEFAULTS, LIMITS as HUMANIZED_LIMITS
 from .humanized import validate_settings as validate_humanized
 from .settings_scope import PRESENCE_FIELDS, PhysicalSettingsOwner, role_preference
+from ..background_gate import (
+    DEFAULT_BACKGROUND_GATE_ENGINE,
+    validate_gate_engine as validate_background_gate_engine,
+)
+
+DEFAULT_DIALOGUE_LOOKBACK_DAYS = 3
+MAX_DIALOGUE_LOOKBACK_DAYS = 14
+DEFAULT_DIALOGUE_LIMIT = 32
+MAX_DIALOGUE_LIMIT = 64
+DEFAULT_DIALOGUE_MAX_CHARS = 10000
+MAX_DIALOGUE_MAX_CHARS = 20000
 from companion_v2.agenda.planning_config import DEFAULTS as PLANNING_DEFAULTS, MAXIMUMS as PLANNING_MAXIMUMS
 from companion_v2.agenda.planning_config import WEATHER_MAX_AGE_MINIMUM
 from companion_v2.agenda.planning_config import validate_settings as validate_planning
@@ -25,10 +36,18 @@ DEFAULT_GRANT_SCOPE = "role"
 GRANT_SCOPES = frozenset({"window", "role"})
 DEFAULT_PRESENCE_PRIORITY = "custom_first"
 PRESENCE_PRIORITIES = frozenset({"custom_first", "online_first"})
+DEFAULT_STATE_INJECTION_MODE = "full"
+STATE_INJECTION_MODES = frozenset({"full", "feeling_only"})
+DEFAULT_REPLY_CYCLE_HINT_MODE = "default"
+REPLY_CYCLE_HINT_MODES = frozenset({"default", "phase_preference", "off"})
 DEFAULTS = {"enabled": False, "maintenance_grant_scope": DEFAULT_GRANT_SCOPE,
+    "background_gate_engine": DEFAULT_BACKGROUND_GATE_ENGINE,
     "maintenance_minutes": 30, "hunger_enabled": True,
     "health_enabled": True, "cycle_enabled": False, "calendar_enabled": True,
     "energy_enabled": True, "sleep_enabled": True, "busy_enabled": True, "location_enabled": True,
+    "reply_state_injection_mode": DEFAULT_STATE_INJECTION_MODE,
+    "proactive_state_injection_mode": DEFAULT_STATE_INJECTION_MODE,
+    "reply_cycle_hint_mode": DEFAULT_REPLY_CYCLE_HINT_MODE,
     "energy_expression_prompt": "", "hunger_expression_prompt": "", "health_expression_prompt": "",
     "home_show_energy": True, "home_show_health": True, "home_show_hunger": True,
     "home_show_sleep": True, "home_show_cycle": True, "home_show_busy": True,
@@ -45,9 +64,17 @@ DEFAULTS = {"enabled": False, "maintenance_grant_scope": DEFAULT_GRANT_SCOPE,
     "mood_interest_window_minutes": 120, "mood_update_max_delta": 2,
     "mood_decay_half_life_minutes": 90, "mood_neutral_band": 3,
     # Bounded humanised expression plus the V1 daily-review cadence/retention.
+    "maintenance_dialogue_lookback_days": DEFAULT_DIALOGUE_LOOKBACK_DAYS,
+    "maintenance_dialogue_limit": DEFAULT_DIALOGUE_LIMIT,
+    "maintenance_dialogue_max_chars": DEFAULT_DIALOGUE_MAX_CHARS,
     **HUMANIZED_DEFAULTS, **CYCLE_DEFAULTS, **PLANNING_DEFAULTS}
 MOOD_LIMITS = {"mood_interest_window_minutes": (5, 1440), "mood_update_max_delta": (1, 4),
     "mood_decay_half_life_minutes": (5, 1440), "mood_neutral_band": (1, 4)}
+MAINTENANCE_CONTEXT_LIMITS = {
+    "maintenance_dialogue_lookback_days": (1, MAX_DIALOGUE_LOOKBACK_DAYS),
+    "maintenance_dialogue_limit": (0, MAX_DIALOGUE_LIMIT),
+    "maintenance_dialogue_max_chars": (0, MAX_DIALOGUE_MAX_CHARS),
+}
 PERMISSIONS = {"enabled": ("role.state.read", "role.state.maintain"),
     "typing_enabled": ("platform.typing",), "presence_enabled": ("platform.presence",),
     "online_status_enabled": ("platform.presence",)}
@@ -73,6 +100,35 @@ def validate_presence_priority(values):
     if priority not in PRESENCE_PRIORITIES:
         raise ConfigurationError("state_presence_priority_invalid",
             "presence_priority must be 'custom_first' or 'online_first'")
+
+
+def validate_injection_modes(values):
+    for name in ("reply_state_injection_mode", "proactive_state_injection_mode"):
+        mode = values.get(name, DEFAULT_STATE_INJECTION_MODE)
+        if type(mode) is not str or mode not in STATE_INJECTION_MODES:
+            raise ConfigurationError(
+                "state_injection_mode_invalid",
+                f"{name} must be 'full' or 'feeling_only'",
+            )
+
+
+def validate_reply_cycle_hint_mode(values):
+    mode = values.get("reply_cycle_hint_mode", DEFAULT_REPLY_CYCLE_HINT_MODE)
+    if type(mode) is not str or mode not in REPLY_CYCLE_HINT_MODES:
+        raise ConfigurationError(
+            "state_cycle_hint_mode_invalid",
+            "reply_cycle_hint_mode must be 'default', 'phase_preference', or 'off'",
+        )
+
+
+def validate_maintenance_context(values):
+    for name, (low, high) in MAINTENANCE_CONTEXT_LIMITS.items():
+        value = values.get(name, DEFAULTS[name])
+        if type(value) is not int or not low <= value <= high:
+            raise ConfigurationError(
+                "state_maintenance_context_invalid",
+                f"{name} must be an integer from {low} to {high}",
+            )
 
 
 def validate_mood_settings(values):
@@ -198,6 +254,9 @@ def configuration_fields():
         bounds = {}
         if name in MOOD_LIMITS:
             bounds = {"minimum": MOOD_LIMITS[name][0], "maximum": MOOD_LIMITS[name][1]}
+        elif name in MAINTENANCE_CONTEXT_LIMITS:
+            bounds = {"minimum": MAINTENANCE_CONTEXT_LIMITS[name][0],
+                      "maximum": MAINTENANCE_CONTEXT_LIMITS[name][1]}
         elif name in HUMANIZED_LIMITS:
             bounds = {"minimum": HUMANIZED_LIMITS[name][0], "maximum": HUMANIZED_LIMITS[name][1]}
         elif name == "planning_weather_max_age_minutes":
@@ -229,7 +288,11 @@ class StateConfigurationOwner(PhysicalSettingsOwner):
         validate_mood_settings(values)
         validate_humanized(values)
         validate_grant_scope(values)
+        validate_background_gate_engine(values)
         validate_presence_priority(values)
+        validate_injection_modes(values)
+        validate_reply_cycle_hint_mode(values)
+        validate_maintenance_context(values)
         return result
 
     def write(self, target, fields, *, changes, reset, expected_revision, observed_at):
@@ -254,7 +317,11 @@ class StateConfigurationOwner(PhysicalSettingsOwner):
             validate_mood_settings(proposed)
             validate_humanized(proposed)
             validate_grant_scope(proposed)
+            validate_background_gate_engine(proposed)
             validate_presence_priority(proposed)
+            validate_injection_modes(proposed)
+            validate_reply_cycle_hint_mode(proposed)
+            validate_maintenance_context(proposed)
             saved = super().write(target, fields, changes=changes, reset=reset,
                                   expected_revision=expected_revision, observed_at=observed_at)
             changed = {key.rsplit(".", 1)[-1] for key in (*changes, *reset)}
