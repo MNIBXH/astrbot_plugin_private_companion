@@ -119,13 +119,15 @@ class RoleLifeRuntime:
             source, "role.journal.write", digest(text), at)
 
     def activities(self, *, state=None):
-        if self.context is None:
+        context = self.context
+        if context is None:
             return ()
+        scope, context_key = context.scope, context.key
         result, cursor = [], None
         while True:
             page = self.app.role_life.activities_for_role(self.owner, state=state, limit=100, after_id=cursor)
-            result.extend(a for a in page if a.scope == self.context.scope and a.work is not None
-                          and a.work.context_key == self.context.key)
+            result.extend(a for a in page if a.scope == scope and a.work is not None
+                          and a.work.context_key == context_key)
             if len(page) < 100:
                 return tuple(result)
             cursor = page[-1].activity_id
@@ -369,11 +371,12 @@ class RoleLifeRuntime:
                     observed_at=self.app.now(), checkpoint=code)
 
     async def derive(self, target, event, *, automatic=True):
+        """Extract journal derivatives only when inline derivation did not already persist them."""
         if automatic and (not self.settings or not self.settings["derive_enabled"]):
             return None
         await self.preflight()
         entry = self.app.role_journal.get(target.key)
-        existing = self.app.role_journal.derivatives(target.key)
+        existing = self.app.role_journal.derivatives(target.key, _validated_entry=entry)
         if existing:
             return None
         event = self.event("derive-" + digest(entry.reference), "独立提取已保存的私人书写索引。", at=entry.updated_at)

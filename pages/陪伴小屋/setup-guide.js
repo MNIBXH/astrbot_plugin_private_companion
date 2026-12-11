@@ -2,6 +2,7 @@
 "use strict";
 window.CompanionSetup = (() => {
   const PREFIX = "setup";
+  const SETUP_CONFIG_ENDPOINT = "/astrbot_plugin_private_companion/setup/config";
   /* 八步对齐旧版引导：基础连通 → 模型 → 人格与世界知识 → 关系教学 →
      主动功能（含私聊强度） → 日程与观察 → 群聊配置 → 主动消息测试。 */
   const ORDER = ["binding", "model", "knowledge", "relationships", "proactive", "life", "group",
@@ -85,21 +86,36 @@ window.CompanionSetup = (() => {
       note: "被叫到时怎么接、平时是否观察、要不要主动插话。"}}},
   };
   let stepEditor = null;
+  let stepEditorHost = null;
+  let stepEditorKey = "";
   function stopStepEditor() {
-    stepEditor?.stop?.();
+    if (stepEditor?.unmount) stepEditor.unmount();
+    else stepEditor?.stop?.();
     stepEditor = null;
+    stepEditorHost = null;
+    stepEditorKey = "";
   }
   function mountStepEditor(step) {
     const block = STEP_EDITORS[step];
     const host = root?.querySelector("#setupStepEditor");
     if (!block || !host) return;
-    stepEditor = window.CompanionConfigEditors?.create?.(block.kinds, () => host, block.views || {});
+    const binding = state?.binding || {};
+    const scopeKey = JSON.stringify([binding.platform_id, binding.account_id, binding.participant_id, binding.role_id]);
+    const key = step + scopeKey;
+    if (stepEditor && stepEditorKey === key) {
+      if (host !== stepEditorHost) host.replaceWith(stepEditorHost);
+      return;
+    }
+    stopStepEditor();
+    const views = Object.fromEntries(block.kinds.map(kind => [kind, {...block.views[kind], scopeKey}]));
+    stepEditor = window.CompanionConfigEditors?.create?.(block.kinds, () => host, views, SETUP_CONFIG_ENDPOINT);
     if (stepEditor) {
+      stepEditorHost = host;
+      stepEditorKey = key;
       stepEditor.restore?.();
       stepEditor.paint?.();
-      void stepEditor.read?.();
     } else {
-      host.innerHTML = `<p class="setup-inline-unavailable">当前角色的设置工作台暂不可用，请重新读取后再试。</p>`;
+      host.innerHTML = `<p class="setup-inline-unavailable" role="status">暂时无法加载设置工作台。</p>${button("retry-step-editor", "重新读取")}`;
     }
   }
   function nextStepPreview(step) {
@@ -158,22 +174,34 @@ window.CompanionSetup = (() => {
   const $ = (selector, root = document) => root.querySelector(selector);
   const escape = value => String(value ?? "").replace(/[&<>"']/g, c =>
     ({"&":"&amp;", "<":"&lt;", ">":"&gt;", '"':"&quot;", "'":"&#39;"}[c]));
+  const progressErrors = {
+    setup_progress_invalid_encoding: "setup/progress.json 的编码无效。可用 UTF-8 重新保存，或备份原文件后重置引导。",
+    setup_progress_invalid_json: "setup/progress.json 的 JSON 格式有误。可修正文件后重新读取，也可备份原文件后重置引导。",
+    setup_progress_invalid_shape: "setup/progress.json 的版本或步骤字段有误。可核对文件内容，或备份原文件后重置引导。",
+    setup_progress_invalid_receipt: "setup/progress.json 里的主动联系测试记录有误。可核对 proactive_test 字段，或备份原文件后重置引导。",
+  };
   const errorText = (error, fallback) => {
     const code = typeof error?.code === "string" ? error.code : typeof error?.message === "string" ? error.message : "";
     const messages = {
       dashboard_identity_required: "请从已登录的 AstrBot 管理页面打开。",
       core_access_required: "当前账号没有管理权限。",
       staging_not_initialized: "角色数据尚未就绪，请先在账号与会话中初始化。",
+      host_context_unavailable: "角色私聊尚未就绪。请确认 Bot 在线，用已绑定的管理员账号发一条私聊消息，再重新读取。",
+      host_native_session_unavailable: "AstrBot 尚未发现这个私聊窗口。请用已绑定的管理员账号给 Bot 发一条消息，再重新读取。",
       staging_host_terminated: "插件已停止，请重新打开插件页面。",
       supervisor_fenced: "宿主刚刚重启或重载，刚才的保存没有生效；已重新读取档案，请再保存一次。",
       supervisor_generation_conflict: "宿主状态已更新，刚才的保存没有生效；已重新读取档案，请再保存一次。",
       bridge_timeout: "连接超时，请重新读取；原操作结果需要核对。",
       invalid_response: "服务返回的数据不完整，请重新读取。",
       setup_progress_unavailable: "读取设置进度失败（已保留上次结果）；点「重新读取」再试一次，仍失败请查看 AstrBot 日志。",
+      ...progressErrors,
+      setup_progress_reset_test_running: "主动联系测试正在运行，结束后再重置进度。",
+      setup_progress_reset_failed: "重置未完成。请检查插件数据目录的写入权限，再重新读取进度。",
       setup_model_invalid: "请选择当前已加载的文本模型后再试。",
       setup_model_apply_failed: "模型已通过校验，但保存或初始化没有完成。请查看 AstrBot 日志并重新读取状态。",
       setup_model_required: "请先选择一个可用的插件通用模型。",
       setup_binding_confirmation_required: "请先确认核心管理员私聊窗口。",
+      setup_steps_incomplete: "请完成或跳过前面的配置步骤，再运行主动联系测试。",
       setup_finish_failed: "完成引导检查未通过，请核对上方缺项后重试。",
       model_route_unavailable: "当前小屋角色没有可编辑的模型路由，请切换到已关联私聊的人格。",
       model_route_scope_changed: "小屋角色已经切换，请重新读取当前角色的模型路由后再保存。",
@@ -213,6 +241,7 @@ window.CompanionSetup = (() => {
   let legacyDataRequestId = 0;
   let legacyDataRefreshing = false;
   let notice = "";
+  let progressError = "";
   let migrationProgress = "";
   let modelDraft = "";
   let modelTouched = false;
@@ -460,28 +489,67 @@ window.CompanionSetup = (() => {
     </div>`;
   }
 
+  function configuredModelIdOf(model) {
+    const info = model && typeof model === "object" ? model : {};
+    if (Object.hasOwn(info, "configured_provider_id")) return String(info.configured_provider_id ?? "");
+    return info.provider_source === "auto" ? "" : String(info.provider_id || "");
+  }
+
+  function currentModelProviderChoice() {
+    return modelTouched ? modelDraft : configuredModelIdOf(state?.model);
+  }
+
+  function canFollowAutoModel(model = state?.model) {
+    const info = model && typeof model === "object" ? model : {};
+    const providers = Array.isArray(info.providers) ? info.providers : [];
+    return Boolean(providers.length && (info.provider_id || info.provider_source === "auto" || configuredModelIdOf(info)));
+  }
+
+  function taskFieldInherited(task, field) {
+    const meta = task?.fields?.[field];
+    return Boolean(meta && !meta.explicit && !meta.cleared && !meta.replaced);
+  }
+
+  function taskFieldChoice(task, draft, field) {
+    if (draft && Object.hasOwn(draft, field)) return draft[field];
+    if (field === "provider" && taskFieldInherited(task, field)) return "__inherit__";
+    return String(task?.fields?.[field]?.value ?? "");
+  }
+
   function renderQuickModels() {
     syncModelTasksScope();
-    const providers = Array.isArray(state?.model?.providers) ? state.model.providers : [];
-    const providerId = modelDraft || state?.model?.provider_id || "";
-    const savedFallback = state?.model?.fallback_provider_id || "";
+    const model = state?.model || {};
+    const providers = Array.isArray(model.providers) ? model.providers : [];
+    const providerId = currentModelProviderChoice();
+    const effectivePrimary = providerId || String(model.provider_id || "");
+    const canFollow = canFollowAutoModel(model);
+    const savedFallback = model.fallback_provider_id || "";
     const rawFallback = fallbackModelTouched ? fallbackModelDraft : savedFallback;
-    const fallbackId = rawFallback && rawFallback !== providerId ? rawFallback : "";
-    const fallbackChoices = providers.filter(item => item.id !== providerId);
+    const fallbackId = rawFallback && rawFallback !== effectivePrimary ? rawFallback : "";
+    const fallbackChoices = providers.filter(item => item.id !== effectivePrimary);
     const isInitialStep = state?.step === "model" && !state?.ready;
     const tasks = (modelTasks?.tasks || []).filter(task =>
       ["proactive.compose", "calendar.plan", "role.state.maintain", "role.self_review"].includes(task.kind));
     const taskProviders = Array.isArray(modelTasks?.providers) ? modelTasks.providers : [];
     const taskMarkup = tasks.map(task => {
       const draft = modelTaskDrafts[task.kind] || {};
-      const provider = draft.provider ?? task.fields.provider.value;
-      const fallback = draft.fallback ?? task.fields.fallback.value;
+      const providerChoice = taskFieldChoice(task, draft, "provider");
+      const fallbackChoice = taskFieldChoice(task, draft, "fallback");
+      const effectiveTaskPrimary = providerChoice === "__inherit__"
+        ? String(task.fields.provider.inherited_value || task.fields.provider.value || "")
+        : providerChoice;
+      const inheritedPrimaryLabel = task.fields.provider.inherited_value
+        ? `跟随陪伴通用模型（${escape(task.fields.provider.inherited_value)}）`
+        : "跟随陪伴通用模型";
       const choices = taskProviders.filter(item => task.capabilities.every(capability => item.capabilities.includes(capability)));
-      return `<details class="setup-task-route"><summary><strong>${escape(taskLabel(task.kind))}</strong><small>${escape(task.kind)}</small></summary><div class="setup-task-route-fields"><label><span>主模型</span><select data-setup-model-task="${escape(task.kind)}" data-setup-model-field="provider" ${busy || !choices.length ? "disabled" : ""}>${choices.map(item => `<option value="${escape(item.id)}" ${provider === item.id ? "selected" : ""}>${escape(item.name || item.id)}</option>`).join("")}</select></label><label><span>备用模型</span><select data-setup-model-task="${escape(task.kind)}" data-setup-model-field="fallback" ${busy || !choices.length ? "disabled" : ""}><option value="">不设置</option>${choices.filter(item => item.id !== provider).map(item => `<option value="${escape(item.id)}" ${fallback === item.id ? "selected" : ""}>${escape(item.name || item.id)}</option>`).join("")}</select></label>${button(`save-task:${task.kind}`, "保存", {disabled: !choices.length})}</div></details>`;
+      return `<details class="setup-task-route"><summary><strong>${escape(taskLabel(task.kind))}</strong><small>${escape(task.kind)}</small></summary><div class="setup-task-route-fields"><label><span>主模型</span><select data-setup-model-task="${escape(task.kind)}" data-setup-model-field="provider" ${busy || !choices.length ? "disabled" : ""}><option value="__inherit__" ${providerChoice === "__inherit__" ? "selected" : ""}>${inheritedPrimaryLabel}</option>${choices.map(item => `<option value="${escape(item.id)}" ${providerChoice === item.id ? "selected" : ""}>${escape(item.name || item.id)}</option>`).join("")}</select></label><label><span>备用模型</span><select data-setup-model-task="${escape(task.kind)}" data-setup-model-field="fallback" ${busy || !choices.length ? "disabled" : ""}><option value="">不设置</option><option value="__inherit__" ${fallbackChoice === "__inherit__" ? "selected" : ""}>跟随陪伴通用模型</option>${choices.filter(item => item.id !== effectiveTaskPrimary).map(item => `<option value="${escape(item.id)}" ${fallbackChoice === item.id ? "selected" : ""}>${escape(item.name || item.id)}</option>`).join("")}</select></label>${button(`save-task:${task.kind}`, "保存", {disabled: !choices.length})}</div></details>`;
     }).join("");
+    const emptyPrimaryLabel = canFollow
+      ? (model.provider_id ? `始终跟随上级（AstrBot 当前模型：${escape(model.provider_id)}）` : "始终跟随上级（AstrBot 当前模型）")
+      : "选择模型";
     const providerMarkup = providers.length
-      ? `<div class="setup-model-default-editor"><label class="setup-model-field"><span>陪伴通用模型（全局默认）</span><select name="setup-provider" ${busy ? "disabled" : ""}><option value="">选择模型</option>${providers.map(item => `<option value="${escape(item.id)}" ${providerId === item.id ? "selected" : ""}>${escape(item.name)} · ${escape(item.id)}</option>`).join("")}</select></label><label class="setup-model-field"><span>全局备用模型（可选）</span><select name="setup-fallback-provider" ${busy ? "disabled" : ""}><option value="">不使用备用模型</option>${fallbackChoices.map(item => `<option value="${escape(item.id)}" ${fallbackId === item.id ? "selected" : ""}>${escape(item.name)} · ${escape(item.id)}</option>`).join("")}</select></label><div class="setup-model-default-actions">${button("save-model", isInitialStep && !state?.prepared ? "初始化并载入模型" : "保存陪伴通用模型", {primary: true, disabled: !providerId})}</div></div>`
-      : `<div class="setup-model-default"><span>陪伴通用模型（全局默认）</span><strong>${escape(providerId || "未设置")}</strong><p class="setup-inline-error">没有可用的文本模型，请先在 AstrBot 中加载 Provider 后刷新本页。</p></div>`;
+      ? `<div class="setup-model-default-editor"><label class="setup-model-field"><span>陪伴通用模型（全局默认）</span><select name="setup-provider" ${busy ? "disabled" : ""}><option value="" ${providerId === "" ? "selected" : ""}>${emptyPrimaryLabel}</option>${providers.map(item => `<option value="${escape(item.id)}" ${providerId === item.id ? "selected" : ""}>${escape(item.name)} · ${escape(item.id)}</option>`).join("")}</select></label><label class="setup-model-field"><span>全局备用模型（可选）</span><select name="setup-fallback-provider" ${busy ? "disabled" : ""}><option value="">不使用备用模型</option>${fallbackChoices.map(item => `<option value="${escape(item.id)}" ${fallbackId === item.id ? "selected" : ""}>${escape(item.name)} · ${escape(item.id)}</option>`).join("")}</select></label><div class="setup-model-default-actions">${button("save-model", isInitialStep && !state?.prepared ? "初始化并载入模型" : "保存陪伴通用模型", {primary: true, disabled: !providerId && !canFollow})}</div></div>`
+      : `<div class="setup-model-default"><span>陪伴通用模型（全局默认）</span><strong>${escape(effectivePrimary || "未设置")}</strong><p class="setup-inline-error">没有可用的文本模型，请先在 AstrBot 中加载 Provider 后刷新本页。</p></div>`;
     const routesMarkup = modelTasksStatus === "loading"
       ? `<p class="setup-inline-loading" role="status">正在读取后台模型路由…</p>`
       : modelTasksStatus === "error"
@@ -805,7 +873,7 @@ window.CompanionSetup = (() => {
     "role.growth.progress":"成长进展", "role.self_review":"自我复盘", "role.expression.learn":"表达学习",
     "role.expression.review":"回复表达复核", "role.expression.contact_review":"主动表达复核",
     "role.reading.consume":"阅读理解", "image.review":"图片审核", "context.caption":"图片描述",
-    "screen.interpret":"识屏理解", "content.authoring":"内容创作", "role.journal":"日记与梦境",
+    "screen.interpret":"识屏理解", "content.authoring":"内容创作", "image.prompt_authoring":"文生图文案与提示词润色", "role.journal":"日记与梦境",
   };
 
   function operationKey(prefix) {
@@ -2973,12 +3041,12 @@ window.CompanionSetup = (() => {
 
   function isModelDirty() {
     const model = state?.model || {};
-    const savedPrimary = model.provider_id || "";
+    const savedPrimary = configuredModelIdOf(model);
     const savedFallback = model.fallback_provider_id || "";
-    const primaryChanged = Boolean(modelDraft && modelDraft !== savedPrimary);
+    const primaryChanged = Boolean(modelTouched && modelDraft !== savedPrimary);
     const fallbackChanged = Boolean(fallbackModelTouched && fallbackModelDraft !== savedFallback);
     const visionChanged = Boolean(visionModelTouched && visionModelDraft);
-    return modelTouched || primaryChanged || fallbackChanged || visionChanged;
+    return primaryChanged || fallbackChanged || visionChanged;
   }
 
   function capabilityTags(item) {
@@ -3199,26 +3267,37 @@ window.CompanionSetup = (() => {
   function renderModel() {
     const model = state?.model || {};
     const providers = Array.isArray(model.providers) ? model.providers : [];
-    const providerId = modelDraft || model.provider_id || "";
+    const providerId = currentModelProviderChoice();
+    const effectivePrimary = providerId || String(model.provider_id || "");
+    const canFollow = canFollowAutoModel(model);
     const savedFallback = model.fallback_provider_id || "";
     const rawFallback = fallbackModelTouched ? fallbackModelDraft : savedFallback;
-    const fallbackId = rawFallback && rawFallback !== providerId ? rawFallback : "";
-    const fallbackChoices = providers.filter(item => item.id !== providerId);
+    const fallbackId = rawFallback && rawFallback !== effectivePrimary ? rawFallback : "";
+    const fallbackChoices = providers.filter(item => item.id !== effectivePrimary);
     const taskProviders = Array.isArray(modelTasks?.providers) ? modelTasks.providers : [];
     const tasks = Array.isArray(modelTasks?.tasks) ? modelTasks.tasks : [];
-    const selectedProvider = providers.find(item => item.id === providerId);
+    const selectedProvider = providers.find(item => item.id === effectivePrimary);
     const effectiveChat = model.effective_chat_model || null;
     const selectedCaps = Array.isArray(selectedProvider?.capabilities) ? selectedProvider.capabilities : null;
     const primaryLacksVision = Boolean(selectedProvider && selectedCaps && !selectedCaps.includes("image"));
     const visionChoices = providers.filter(item => Array.isArray(item.capabilities) && item.capabilities.includes("image"));
     const dirty = isModelDirty();
-    const probeForCurrent = modelProbeState && modelProbeState.provider_id === providerId ? modelProbeState : null;
+    const probeForCurrent = modelProbeState && modelProbeState.provider_id === effectivePrimary ? modelProbeState : null;
+    const emptyPrimaryLabel = canFollow
+      ? (model.provider_id ? `始终跟随上级（AstrBot 当前模型：${escape(model.provider_id)}）` : "始终跟随上级（AstrBot 当前模型）")
+      : "选择 Provider";
     const taskMarkup = tasks.map(task => {
       const draft = modelTaskDrafts[task.kind] || {};
-      const provider = draft.provider ?? task.fields.provider.value;
-      const fallback = draft.fallback ?? task.fields.fallback.value;
+      const providerChoice = taskFieldChoice(task, draft, "provider");
+      const fallbackChoice = taskFieldChoice(task, draft, "fallback");
+      const effectiveTaskPrimary = providerChoice === "__inherit__"
+        ? String(task.fields.provider.inherited_value || task.fields.provider.value || "")
+        : providerChoice;
+      const inheritedPrimaryLabel = task.fields.provider.inherited_value
+        ? `跟随陪伴通用模型（${escape(task.fields.provider.inherited_value)}）`
+        : "跟随陪伴通用模型";
       const choices = taskProviders.filter(item => task.capabilities.every(capability => item.capabilities.includes(capability)));
-      return `<details class="setup-task-route"><summary><strong>${escape(taskLabel(task.kind))}</strong><small>${escape(task.kind)} · ${escape(task.lane)}</small></summary><div class="setup-task-route-fields"><label><span>主 Provider</span><select data-setup-model-task="${escape(task.kind)}" data-setup-model-field="provider" ${busy || !choices.length ? "disabled" : ""}>${choices.map(item => `<option value="${escape(item.id)}" ${provider === item.id ? "selected" : ""}>${escape(item.name || item.id)}</option>`).join("")}</select></label><label><span>备用 Provider</span><select data-setup-model-task="${escape(task.kind)}" data-setup-model-field="fallback" ${busy || !choices.length ? "disabled" : ""}><option value="">不设置</option>${choices.filter(item => item.id !== provider).map(item => `<option value="${escape(item.id)}" ${fallback === item.id ? "selected" : ""}>${escape(item.name || item.id)}</option>`).join("")}</select></label>${button(`save-task:${task.kind}`, "保存路由", {disabled: !choices.length})}</div></details>`;
+      return `<details class="setup-task-route"><summary><strong>${escape(taskLabel(task.kind))}</strong><small>${escape(task.kind)} · ${escape(task.lane)}</small></summary><div class="setup-task-route-fields"><label><span>主 Provider</span><select data-setup-model-task="${escape(task.kind)}" data-setup-model-field="provider" ${busy || !choices.length ? "disabled" : ""}><option value="__inherit__" ${providerChoice === "__inherit__" ? "selected" : ""}>${inheritedPrimaryLabel}</option>${choices.map(item => `<option value="${escape(item.id)}" ${providerChoice === item.id ? "selected" : ""}>${escape(item.name || item.id)}</option>`).join("")}</select></label><label><span>备用 Provider</span><select data-setup-model-task="${escape(task.kind)}" data-setup-model-field="fallback" ${busy || !choices.length ? "disabled" : ""}><option value="">不设置</option><option value="__inherit__" ${fallbackChoice === "__inherit__" ? "selected" : ""}>跟随陪伴通用模型</option>${choices.filter(item => item.id !== effectiveTaskPrimary).map(item => `<option value="${escape(item.id)}" ${fallbackChoice === item.id ? "selected" : ""}>${escape(item.name || item.id)}</option>`).join("")}</select></label>${button(`save-task:${task.kind}`, "保存路由", {disabled: !choices.length})}</div></details>`;
     }).join("");
     return `<section class="setup-stage setup-question-stage">
       ${connectionDiagnostic()}
@@ -3228,17 +3307,17 @@ window.CompanionSetup = (() => {
         <p>日常聊天仍然使用 AstrBot 当前人格和主模型；这里只决定主动联系、日程、状态和事实整理这些后台任务默认使用哪个模型（原称「共享启动模型」）。</p>
         ${effectiveChat ? `<p class="setup-chat-model-pill"><strong>日常对话主模型（只读）：</strong>${escape(effectiveChat.name || effectiveChat.id)}${effectiveChat.model ? ` · ${escape(effectiveChat.model)}` : ""}（由 AstrBot 主链管理，无需在此修改）</p>` : ""}
         <ul class="setup-question-points">
-          <li>选择陪伴通用模型（全局默认）：先选一个能稳定调用的文本模型即可，不必一开始就分得很细</li>
+          <li>选择陪伴通用模型（全局默认）：默认始终跟随上级（AstrBot 当前模型），也可单独固定一个稳定的文本模型</li>
           <li>保存后会沿用为后台任务的默认模型，仍可随时修改或逐项覆盖</li>
-          <li>任务路由可以稍后在「模型与连接」中调整，不影响角色设定</li>
+          <li>任务路由可以稍后在「模型与连接」中按任务自由勾选哪些跟随上级，不影响角色设定</li>
         </ul>
         ${providers.length ? `<label class="setup-model-field"><span>陪伴通用模型（全局默认 · 初始主 Provider） <span class="setup-recommendation">推荐只选这里</span></span>
           <div class="setup-model-select-row">
             <select name="setup-provider" ${busy ? "disabled" : ""}>
-              <option value="">选择 Provider</option>
+              <option value="" ${providerId === "" ? "selected" : ""}>${emptyPrimaryLabel}</option>
               ${providers.map(item => `<option value="${escape(item.id)}" ${providerId === item.id ? "selected" : ""}>${escape(providerOptionLabel(item))}</option>`).join("")}
             </select>
-            <button type="button" class="button small" data-setup-action="probe-model" ${busy || modelProbeBusy || !providerId ? "disabled" : ""}>${modelProbeBusy ? "测试中…" : "测一下"}</button>
+            <button type="button" class="button small" data-setup-action="probe-model" ${busy || modelProbeBusy || !effectivePrimary ? "disabled" : ""}>${modelProbeBusy ? "测试中…" : "测一下"}</button>
           </div></label>
           <div class="setup-probe-slot" data-setup-probe-slot>${renderProbeResultMarkup(probeForCurrent)}</div>
           <label class="setup-model-field"><span>全局备用模型（可选，主模型波动时自动回退）</span>
@@ -3256,13 +3335,13 @@ window.CompanionSetup = (() => {
               </select></label>`
               : `<p class="setup-question-note">当前 AstrBot 里暂未检测到带「识图」能力的 Provider；如果暂不使用看图或识屏可直接继续。</p>`}
           </div>` : ""}
-          ${selectedProvider ? `<p class="setup-question-note">当前选择：${escape(selectedProvider.name || selectedProvider.id)}${dirty ? "（有未保存的改动，点下方按钮立即保存生效）" : "。保存后先作为插件后台任务的默认入口。"}</p>` : ""}`
+          ${selectedProvider ? `<p class="setup-question-note">当前选择：${providerId ? escape(selectedProvider.name || selectedProvider.id) : `始终跟随上级（当前：${escape(selectedProvider.name || selectedProvider.id)}）`}${dirty ? "（有未保存的改动，点下方按钮立即保存生效）" : "。保存后先作为插件后台任务的默认入口。"}</p>` : ""}`
           : `<p class="setup-inline-error">AstrBot 当前没有已加载的文本 Provider。请先在 AstrBot 的提供商管理中添加模型，再回来刷新。</p>`}
         ${state?.settings_error ? `<p class="setup-inline-error">${escape(state.settings_error)}</p>` : ""}
         ${noticeMarkup()}
         <div class="setup-actions">${state?.prepared && !dirty
-          ? `${button("complete-step", "继续到角色设定", {primary: true})}${button("save-model", "重新应用模型", {disabled: !providers.length || !providerId})}`
-          : button("save-model", state?.prepared ? "保存并应用模型" : "保存并继续", {primary: true, disabled: !providers.length || !providerId})}
+          ? `${button("complete-step", "继续到角色设定", {primary: true})}${button("save-model", "重新应用模型", {disabled: !providers.length || (!providerId && !canFollow)})}`
+          : button("save-model", state?.prepared ? "保存并应用模型" : "保存并继续", {primary: true, disabled: !providers.length || (!providerId && !canFollow)})}
           ${providers.length ? button("refresh", "刷新 Provider") : ""}
           ${stepNavActions("model")}
         </div>
@@ -3347,13 +3426,13 @@ window.CompanionSetup = (() => {
         ? `平台已确认发送测试消息 · ${escape(test?.finished_at || "")}`
         : state?.finished_at
         ? `已通过体检确认就绪 · ${escape(state.finished_at)}`
-        : "平台已确认发送测试消息";
+        : "首次设置进度已保留";
       return `<section class="setup-stage setup-finished">
         <p class="setup-kicker">首次连接</p><h3>首次设置已完成</h3>
         <p>核心管理员窗口、模型与初始资料已记录。之后直接使用陪伴小屋和聊天窗口，不需要重新走向导。</p>
         <p class="setup-test-receipt setup-connection-state ${accepting ? "" : "is-stopped"}">${accepting ? "当前版本正在接收消息" : "首次设置已保留，当前运行实例尚未接收消息"}</p>
         <p class="setup-test-receipt">${receiptText}</p>
-        <div class="setup-actions">${accepting ? "" : button("reconnect-host", "重新连接", {primary: true})}${homeButton("进入陪伴小屋", !accepting)}</div>
+        <div class="setup-actions">${accepting ? button("open-proactive-diagnostic", "测试主动消息") : button("reconnect-host", "重新连接", {primary: true})}${homeButton("进入陪伴小屋", !accepting)}</div>
       </section>`;
     }
     const canFinishDirectly = Boolean(setupHealth ? setupHealth.can_finish : (state?.binding_confirmed && state?.model?.provider_id));
@@ -3380,7 +3459,7 @@ window.CompanionSetup = (() => {
     return `<section class="setup-stage">
       <p class="setup-kicker">第 8 步 · 约 1 分钟</p><h3>测试主动消息</h3>
       ${healthChecklistMarkup()}
-      <p>当前版本会为当前角色发起一次主动联系，完整经过主动联系模型、策略检查与真实投递。只有勾选同意后才会发送；若平台回执未知，不会重复补发。如果暂时不想发送测试消息，也可以直接完成并启动。</p>
+      <p>测试经过当前角色的模型、策略检查和真实投递。首次还没有私聊历史时，会使用一条测试情境。你可以直接完成并启动，也可以勾选同意后发送测试。</p>
       <label class="setup-opt-in"><input type="checkbox" data-setup-proactive-opt-in ${proactiveOptIn ? "checked" : ""} ${busy ? "disabled" : ""}><span>我同意当前版本向已绑定的管理员私聊发送一次主动联系测试</span></label>
       ${noticeMarkup()}
       <div class="setup-actions">${button("proactive-test", "运行主动联系测试", {primary: true, disabled: !proactiveOptIn})}${canFinishDirectly ? button("finish-setup", "跳过测试，直接完成并启动") : ""}${stepNavActions("proactive_test")}</div>
@@ -3389,9 +3468,10 @@ window.CompanionSetup = (() => {
 
   function renderUnavailable() {
     return `<section class="setup-stage">
-      <p class="setup-kicker">连接状态</p><h3>暂时读不到设置进度</h3>
-      <p>${escape(notice || "Dashboard 与当前版本管理接口暂时没有连通。")}</p>
-      <div class="setup-actions">${button("refresh", "重新读取", {primary: true})}</div>
+      <h3>${progressError ? "设置进度文件需要修复" : "暂时读不到设置进度"}</h3>
+      <p>${escape(notice || progressErrors[progressError] || "Dashboard 与当前版本管理接口暂时没有连通。")}</p>
+      <div class="setup-actions">${button("refresh", "重新读取", {primary: true})}
+        ${progressError ? button("reset-progress", "备份并重置引导进度") : ""}</div>
     </section>`;
   }
 
@@ -3528,6 +3608,8 @@ window.CompanionSetup = (() => {
 
   function render() {
     if (!root) return;
+    if (migrationOnly || progressError || !state?.prepared || advancedOpen || (state.ready && !wizardReopened)
+        || (state.upgrade?.present && !state.upgrade?.configured) || !STEP_EDITORS[currentStep()]) stopStepEditor();
     for (const details of root.querySelectorAll?.("[data-migration-detail]") || []) {
       if (details.open) legacyOpenDetails.add(details.dataset.migrationDetail);
       else legacyOpenDetails.delete(details.dataset.migrationDetail);
@@ -3549,8 +3631,8 @@ window.CompanionSetup = (() => {
       if (entering || pendingMigrationFocus) legacyCommitStep(entering);
       return;
     }
-    if (!state) {
-      root.innerHTML = `<div class="setup-shell setup-complete-shell">${notice ? renderUnavailable()
+    if (progressError || !state) {
+      root.innerHTML = `<div class="setup-shell setup-complete-shell">${notice || progressError ? renderUnavailable()
         : `<p class="setup-loading" role="status">正在读取设置进度…</p>`}</div>`;
       return;
     }
@@ -3688,13 +3770,14 @@ window.CompanionSetup = (() => {
       const result = await api("GET", "/status");
       if (ticket !== generation) return;
       state = result;
+      progressError = "";
       if (result?.memory_companion) {
         window.CompanionMemoryCompanionHint?.seed?.(result.memory_companion);
       }
       /* 成功读到新状态后，上一轮网络失败提示必须消失；子步骤若读失败，
          loadStepData() 会再写入更具体的提示。 */
       notice = "";
-      modelDraft = result?.model?.provider_id || "";
+      modelDraft = configuredModelIdOf(result?.model);
       modelTouched = false;
       fallbackModelDraft = result?.model?.fallback_provider_id || "";
       fallbackModelTouched = false;
@@ -3719,7 +3802,8 @@ window.CompanionSetup = (() => {
       if (result?.proactive_test?.state === "started") void watchProactive();
     } catch (error) {
       if (ticket !== generation) return;
-      state = null;
+      const code = error?.code || error?.message;
+      progressError = Object.hasOwn(progressErrors, code) ? code : "";
       notice = errorText(error, "当前版本管理接口暂时没有连通。");
       render();
     }
@@ -3791,11 +3875,29 @@ window.CompanionSetup = (() => {
     const task = modelTasks?.tasks?.find(item => item.kind === kind);
     if (!task) throw new Error("没有读到这项模型任务，请刷新后重试。");
     const draft = modelTaskDrafts[kind] || {};
-    const provider = draft.provider ?? task.fields.provider.value;
-    const fallback = draft.fallback ?? task.fields.fallback.value;
+    const providerChoice = taskFieldChoice(task, draft, "provider");
+    const fallbackChoice = taskFieldChoice(task, draft, "fallback");
+    const changes = {};
+    const reset = [];
+    if (providerChoice === "__inherit__") {
+      if (!taskFieldInherited(task, "provider") || draft.provider === "__inherit__") reset.push("provider");
+    } else {
+      changes.provider = providerChoice;
+    }
+    if (fallbackChoice === "__inherit__") {
+      if (!taskFieldInherited(task, "fallback") || draft.fallback === "__inherit__") reset.push("fallback");
+    } else if (providerChoice !== "__inherit__" || Object.hasOwn(draft, "fallback")) {
+      const effectivePrimary = providerChoice === "__inherit__"
+        ? String(task.fields.provider.inherited_value || task.fields.provider.value || "")
+        : providerChoice;
+      changes.fallback = fallbackChoice === effectivePrimary ? "" : fallbackChoice;
+    }
+    if (!Object.keys(changes).length && !reset.length) {
+      reset.push("provider");
+    }
     const saved = await product().request("POST", route.configurePath || (route.path + "/configure"), {
       kind, operation_key: operationKey("setup-model-route"), edit_token: task.edit_token,
-      changes: {provider, fallback}, reset: [],
+      changes, reset,
     });
     if (saved?.task?.kind !== kind || typeof saved.replayed !== "boolean") {
       throw Object.assign(new Error("invalid_response"), {code: "invalid_response"});
@@ -4291,7 +4393,7 @@ window.CompanionSetup = (() => {
   }
 
   function syncProbeSlotInPlace() {
-    const providerId = modelDraft || state?.model?.provider_id || "";
+    const providerId = currentModelProviderChoice() || state?.model?.provider_id || "";
     const probeForCurrent = modelProbeState && modelProbeState.provider_id === providerId ? modelProbeState : null;
     const btn = root?.querySelector?.('[data-setup-action="probe-model"]');
     const slot = root?.querySelector?.("[data-setup-probe-slot]");
@@ -4311,7 +4413,7 @@ window.CompanionSetup = (() => {
 
   async function probeSelectedModel() {
     if (busy || modelProbeBusy) return;
-    const providerId = modelDraft || state?.model?.provider_id || "";
+    const providerId = currentModelProviderChoice() || state?.model?.provider_id || "";
     if (!providerId) {
       notice = "请先选择一个 Provider 再测试连通性。";
       render();
@@ -4342,10 +4444,11 @@ window.CompanionSetup = (() => {
   }
 
   async function saveSelectedModel({silentNotice = false} = {}) {
-    const providerId = modelDraft || state?.model?.provider_id || "";
+    const providerId = currentModelProviderChoice();
+    const effectivePrimary = providerId || String(state?.model?.provider_id || "");
     const payload = {provider_id: providerId};
     if (fallbackModelTouched) {
-      payload.fallback_provider_id = fallbackModelDraft === providerId ? "" : fallbackModelDraft;
+      payload.fallback_provider_id = fallbackModelDraft === effectivePrimary ? "" : fallbackModelDraft;
     }
     if (visionModelTouched && visionModelDraft) {
       payload.vision_provider_id = visionModelDraft;
@@ -4363,7 +4466,7 @@ window.CompanionSetup = (() => {
       const deferred = saved?.init_deferred === true || saved?.data?.init_deferred === true;
       const visionApplied = Array.isArray(saved?.vision_applied) ? saved.vision_applied : [];
       notice = deferred
-        ? `陪伴通用模型（全局默认）已保存。${(saved?.init_reason || saved?.data?.init_reason) || "配置的 Bot 账号当前未连接 AstrBot。"}账号连上后回到这一步再点一次即可完成初始化。`
+        ? `陪伴通用模型已保存。${(saved?.init_reason || saved?.data?.init_reason) || "Bot 上线后，请重新应用模型以完成初始化。"}`
         : saved?.restart_required || saved?.data?.restart_required
         ? "陪伴通用模型（全局默认）已保存；当前宿主仍在运行，重载插件后生效。"
         : visionApplied.length
@@ -4408,6 +4511,22 @@ window.CompanionSetup = (() => {
         await api("POST", "/binding/reset", {confirm: true});
         setupHealth = null;
         notice = "已解除确认。核对下面的窗口信息后，点「确认此窗口」重新绑定。";
+      } else if (action === "reset-progress") {
+        const accepted = typeof window.CompanionConfirm === "function"
+          && await window.CompanionConfirm({
+            title: "备份并重置引导进度？",
+            message: "原进度文件会备份到插件的 setup 目录。确认后，引导从初始进度重新开始。",
+            confirmText: "备份并重置", cancelText: "取消", danger: true});
+        if (!accepted || mountGeneration !== activeGeneration) return;
+        const result = await api("POST", "/progress/reset", {confirm: true});
+        if (mountGeneration !== activeGeneration) return;
+        activeStep = "";
+        wizardReopened = false;
+        advancedOpen = false;
+        setupHealth = null;
+        await refresh();
+        if (result?.backup && !progressError) notice = `进度已重置，原文件已备份到 setup/${result.backup}。`;
+        return;
       } else if (action === "prepare-upgrade") {
         const result = await api("POST", "/upgrade", {confirmed: true, plan_token: state?.upgrade?.plan_token});
         if (!result.started) throw new Error(result.startup_error || "旧版连接已保存，请核对运行状态。");
@@ -4428,9 +4547,28 @@ window.CompanionSetup = (() => {
       } else if (action === "complete-step" || action === "skip-step") {
         const step = currentStep();
         if (step === "model" && action === "complete-step" && isModelDirty()) {
-          await saveSelectedModel({silentNotice: true});
+          const saved = await saveSelectedModel({silentNotice: true});
+          if (saved?.init_deferred) {
+            notice = `陪伴通用模型已保存。${saved.init_reason || "Bot 上线后，请重新应用模型。"}`;
+            return;
+          }
         }
-        await api("POST", "/complete", {step, skipped: action === "skip-step"});
+        if (action === "complete-step" && STEP_EDITORS[step]) {
+          if (!stepEditor?.state?.instances?.length) throw new Error("请先读取这一步的设置，或选择暂时跳过。");
+          for (const instance of stepEditor.state.instances) {
+            if (instance.dirty() || instance.state.pending) {
+              const saved = await instance.saveBeforeLeave();
+              if (saved !== true) throw new Error(saved?.error || "这一步的设置尚未保存。");
+            } else if (instance.state.loading || !instance.state.status) {
+              throw new Error("请先读取这一步的设置，或选择暂时跳过。");
+            }
+          }
+        }
+        const completed = await api("POST", "/complete", {step, skipped: action === "skip-step"});
+        if (completed?.init_deferred) {
+          notice = `陪伴通用模型已保存。${completed.init_reason || "Bot 上线后，请重新应用模型。"}`;
+          return;
+        }
         setupHealth = null;
         if (wizardReopened) {
           const nextIdx = stepIndex(step) + 1;
@@ -4442,7 +4580,7 @@ window.CompanionSetup = (() => {
         const result = await api("POST", "/finish", {start_host: true});
         if (result?.health && Array.isArray(result.health.checks)) setupHealth = result.health;
         if (result?.init_deferred) {
-          notice = `核心配置已保存，但 Bot 账号暂未上线：${result.init_reason || "等待连接"}。连上后点这里即可完成启动。`;
+          notice = `核心配置已保存。${result.init_reason || "Bot 上线后，请重试启动。"}`;
         } else {
           wizardReopened = false;
           activeStep = "";
@@ -4492,10 +4630,11 @@ window.CompanionSetup = (() => {
       } else {
         const result = await api("GET", "/status");
         state = result;
+        progressError = "";
         if (result?.memory_companion) {
           window.CompanionMemoryCompanionHint?.seed?.(result.memory_companion);
         }
-        modelDraft = result?.model?.provider_id || "";
+        modelDraft = configuredModelIdOf(result?.model);
         modelTouched = false;
         fallbackModelDraft = result?.model?.fallback_provider_id || "";
         fallbackModelTouched = false;
@@ -4529,7 +4668,16 @@ window.CompanionSetup = (() => {
         ? legacyDisplayText(errorText(error, "操作未完成，请重新读取状态。"))
         : errorText(error, "操作未完成，请重新读取状态。");
       if (!migrationOnly) {
-        try { state = await api("GET", "/status"); } catch { state = null; }
+        try {
+          state = await api("GET", "/status");
+          progressError = "";
+        } catch (error) {
+          const code = error?.code || error?.message;
+          if (Object.hasOwn(progressErrors, code)) {
+            progressError = code;
+            if (action !== "reset-progress") notice = progressErrors[code];
+          }
+        }
       }
       render();
     } finally {
@@ -4816,6 +4964,11 @@ window.CompanionSetup = (() => {
       return;
     }
     const action = event.target.closest?.("[data-setup-action]")?.dataset.setupAction;
+    if (action === "retry-step-editor") { mountStepEditor(currentStep()); return; }
+    if (action === "open-proactive-diagnostic") {
+      window.navigate?.("manage", "maintenance", "diagnostics");
+      return;
+    }
     if (action === "retry-model-routes") { void retryQuickModels(); return; }
     if (action === "reopen-wizard") {
       wizardReopened = true;
@@ -5364,7 +5517,8 @@ window.CompanionSetup = (() => {
       modelDraft = input.value;
       modelTouched = true;
       modelProbeState = null;
-      if (fallbackModelTouched && fallbackModelDraft === modelDraft) fallbackModelDraft = "";
+      const effectivePrimary = modelDraft || String(state?.model?.provider_id || "");
+      if (fallbackModelTouched && fallbackModelDraft && fallbackModelDraft === effectivePrimary) fallbackModelDraft = "";
       render();
     }
     if (input?.name === "setup-fallback-provider") {
@@ -5380,7 +5534,7 @@ window.CompanionSetup = (() => {
     if (input?.dataset?.setupModelTask && input?.dataset?.setupModelField) {
       const {setupModelTask: kind, setupModelField: field} = input.dataset;
       modelTaskDrafts[kind] = {...(modelTaskDrafts[kind] || {}), [field]: input.value};
-      if (field === "provider" && modelTaskDrafts[kind].fallback === input.value) {
+      if (field === "provider" && input.value !== "__inherit__" && modelTaskDrafts[kind].fallback === input.value) {
         modelTaskDrafts[kind].fallback = "";
       }
       render();
@@ -5408,6 +5562,10 @@ window.CompanionSetup = (() => {
   }
 
   function mount(node, {migration = false, onState: stateListener = null} = {}) {
+    if (root && root === node && !migration && !migrationOnly) {
+      onState = typeof stateListener === "function" ? stateListener : onState;
+      return;
+    }
     unmount();
     root = node;
     busy = false;
@@ -5421,6 +5579,7 @@ window.CompanionSetup = (() => {
     root.addEventListener("input", onInput);
     state = null;
     notice = "";
+    progressError = "";
     modelDraft = "";
     modelTouched = false;
     fallbackModelDraft = "";
@@ -5579,13 +5738,16 @@ window.CompanionSetup = (() => {
   function changedFields() {
     if(!root)return [];
     const changed=[];
-    if(modelDraft && modelDraft !== (state?.model?.provider_id || ''))changed.push('陪伴通用模型（全局默认）');
+    if(modelTouched && modelDraft !== configuredModelIdOf(state?.model))changed.push('陪伴通用模型（全局默认）');
     if(fallbackModelTouched && fallbackModelDraft !== (state?.model?.fallback_provider_id || ''))changed.push('全局备用模型');
     if(visionModelTouched && visionModelDraft)changed.push('识图专用模型');
     for(const [kind,values] of Object.entries(modelTaskDrafts || {})){
       const task=modelTasks?.tasks?.find(item=>item.kind===kind);
-      for(const [name,value] of Object.entries(values))if(value !== task?.fields?.[name]?.value)
-        changed.push(`${taskLabel(kind)} · ${name==='provider'?'主模型':'备用模型'}`);
+      for(const [name,value] of Object.entries(values)){
+        const baseline = task ? taskFieldChoice(task, null, name) : '';
+        if(value !== baseline)
+          changed.push(`${taskLabel(kind)} · ${name==='provider'?'主模型':'备用模型'}`);
+      }
     }
     const target=currentStep()==='relationships'?'relationship_profile':'role_profile';
     const labels=window.CompanionConfigEditors?.spec?.[target]?.labels || {};
@@ -5602,15 +5764,15 @@ window.CompanionSetup = (() => {
     try{
       for(const [kind,values] of Object.entries(modelTaskDrafts || {})){
         const task=modelTasks?.tasks?.find(item=>item.kind===kind);
-        if(Object.entries(values).some(([name,value])=>value !== task?.fields?.[name]?.value))await saveModelTask(kind);
+        if(Object.entries(values).some(([name,value])=>value !== (task ? taskFieldChoice(task, null, name) : '')))await saveModelTask(kind);
       }
-      const primaryChanged = modelDraft && modelDraft !== (state?.model?.provider_id || '');
+      const primaryChanged = modelTouched && modelDraft !== configuredModelIdOf(state?.model);
       const fallbackChanged = fallbackModelTouched && fallbackModelDraft !== (state?.model?.fallback_provider_id || '');
       const visionChanged = visionModelTouched && visionModelDraft;
       if(primaryChanged || fallbackChanged || visionChanged){
         await saveSelectedModel({silentNotice: true});
         state=await api('GET','/status');
-        modelDraft = state?.model?.provider_id || '';
+        modelDraft = configuredModelIdOf(state?.model);
         modelTouched = false;
         fallbackModelDraft = state?.model?.fallback_provider_id || '';
         fallbackModelTouched = false;
@@ -5623,7 +5785,7 @@ window.CompanionSetup = (() => {
   }
   function discardChanges() {
     if(busy)return {error:'设置正在处理，请稍后切换。'};
-    modelDraft=state?.model?.provider_id || '';
+    modelDraft=configuredModelIdOf(state?.model);
     modelTouched=false;
     fallbackModelDraft=state?.model?.fallback_provider_id || '';
     fallbackModelTouched=false;

@@ -11,19 +11,36 @@ from companion_v2.conversation.foreground import BackgroundPromptTrigger, Prompt
 from companion_v2.execution.models import (Lane, ProviderBinding, SideEffect, TaskContext, TaskDefinition,
     TaskError, TaskRegistration, TaskResult, TaskSpec, digest, encode, require, stamp)
 from companion_v2.execution.runner import ExactTaskRunner
+from companion_v2.execution.sap_json_repair import validate_against_schema_hint
 from companion_v2.execution.service import outcome
 from companion_v2.foundation.refs import OperationRef, ScopeKind, VersionRef
 from companion_v2.identity_policy.interventions import (CALENDAR_INTERVENTION,
     REST_WAKE_INTERVENTION, require_capability)
 from companion_v2.model_gateway.models import ModelTaskProfile
+from companion_v2.model_gateway.service import (
+    BackgroundValidationError,
+    MAX_BACKGROUND_VALIDATION_RETRIES,
+)
 from companion_v2.role_work.state.ownership import role_schedule_key
 from companion_v2.storage.models import OperationState
 from companion_v2.storage.repositories import OperationRepository
 from companion_v2.storage.versioned_records import owner_key
-from .planning_config import SCHEDULE_MODE_ORCHESTRATED, configured_weather_location, planning_values
+from .planning_config import (
+    PLANNING_DENSITY_SPARSE,
+    SCHEDULE_MODE_ORCHESTRATED,
+    configured_weather_location,
+    planning_values,
+)
 from .planning_inputs import capture, validate
 from . import planning_observation
-from .planning_output import INSTRUCTION, INTERVENTION_INSTRUCTION, MODE_INSTRUCTIONS, parse_output
+from .planning_output import (
+    INSTRUCTION,
+    INTERVENTION_INSTRUCTION,
+    decode as decode_planning_output,
+    mode_instruction,
+    parse_output,
+    planning_schema_hint,
+)
 from .models import AgendaError
 logger = logging.getLogger(__name__)
 
@@ -46,7 +63,7 @@ def planning_deadline(job):
     return min(job["end"], job["at"] + SUBMISSION_HORIZON)
 
 
-def planning_profile(provider, *, max_output_tokens=2048):
+def planning_profile(provider, *, max_output_tokens=4096):
     return ModelTaskProfile(KIND, Lane.BACKGROUND, provider,
         "沿原人格安排自己的生活；保留长期目标、当天小步和未完成事项，计划不是完成记录。",
         max_output_tokens=max_output_tokens)
@@ -376,7 +393,8 @@ class CalendarPlanning:
         await self.guard(context, job["instruction"])
         run.validate()
         trigger = BackgroundPromptTrigger(job["slot"], context.actor.principal, context.scope, at)
-        mode_note = MODE_INSTRUCTIONS.get(job["mode"], "")
+        density = job["settings"].get("planning_density", PLANNING_DENSITY_SPARSE)
+        mode_note = mode_instruction(job["mode"], density=density)
         prompt_instruction = (INTERVENTION_INSTRUCTION if job.get("intervention")
                               else INSTRUCTION + ("\n" + mode_note if mode_note else ""))
         outfit = None
@@ -388,9 +406,17 @@ class CalendarPlanning:
                 '用一小段可直接给绘画模型使用的中文写一套衣着，包含颜色、衣料和必要配件。'
                 '写一套能在今天复用的穿搭，限服装与配件。信息不足时按角色平常的风格搭配。'
             )
+        planned_queries = [] if (job["mode"] in ("daily", "horizon") and context.scope.kind is ScopeKind.PRIVATE) else None
+        if planned_queries is not None:
+            prompt_instruction += (
+                '\n若临近重要日期或兴趣需要做背景功课，可在顶层可选提供 exploration_queries（最多 2 条简短去敏搜索词，不含姓名/电话/邮箱/私密信息）；不需要时省略。'
+            )
         if ":review:" in job["slot"]:
             prompt_instruction += ("\n当前是新时段对剩余一天的重新观察：按 now 之后的最新日历与角色状态重新考虑，"
                 "跳过已经过去的时段和已存在安排，不补写旧请求、不补造完成记录。")
+        if job["refresh_plans"]:
+            prompt_instruction += ("\n这份新计划将接替尚未开始的旧自动当天规划。只安排本地当天余下的时段，"
+                                   "保留已开始的安排，并避开日历里已有的事项。")
         materials = [PromptMaterial(OWNER, "planning_material", encode_prompt(job["material"]))]
         if job.get("intervention"):
             materials.append(PromptMaterial("conversation.native", "intervention_dialogue", encode_prompt({
@@ -402,17 +428,58 @@ class CalendarPlanning:
         request = PromptRequest(trigger, job["instruction"], SealedForegroundContext(
             tuple(materials), (), ()),
             prompt_instruction, context.role_binding, output_format="calendar_planning", response_format="json_object")
-        completion = await self.gateway.generate(run, request)
+        schema_hint = planning_schema_hint(job["mode"], include_outfit=outfit is not None)
+
+        def _validate_planning_attempt(attempt_completion):
+            if attempt_completion.draft is None:
+                err = TaskError("planning_output_invalid", "planning needs a complete result")
+                raise BackgroundValidationError(err, "empty model draft", parsed_json=False)
+            attempt_outfit = {} if outfit is not None else None
+            attempt_queries = [] if planned_queries is not None else None
+            try:
+                parsed_items, parsed_rejected = parse_output(
+                    attempt_completion.draft.text,
+                    job,
+                    outfit=attempt_outfit,
+                    exploration_queries=attempt_queries,
+                )
+            except TaskError as error:
+                if error.code != "planning_output_invalid":
+                    raise
+                parsed_json = False
+                details = [str(error)]
+                try:
+                    decoded = decode_planning_output(attempt_completion.draft.text, schema_hint=schema_hint)
+                    parsed_json = True
+                    schema_errors = validate_against_schema_hint(decoded, schema_hint)
+                    if schema_errors:
+                        details.extend(schema_errors[:3])
+                except TaskError:
+                    pass
+                raise BackgroundValidationError(error, "; ".join(details), parsed_json=parsed_json) from error
+            return parsed_items, parsed_rejected, attempt_outfit, attempt_queries
+
+        async def _before_retry():
+            await self.guard(context, job["instruction"])
+            run.validate()
+
+        completion, (items, rejected, outfit, planned_queries) = await self.gateway.generate_with_validation_retry(
+            run,
+            request,
+            _validate_planning_attempt,
+            max_validation_retries=MAX_BACKGROUND_VALIDATION_RETRIES,
+            before_retry=_before_retry,
+        )
         try:
-            if completion.draft is None:
-                raise TaskError("planning_output_invalid", "planning needs a complete result")
-            items, rejected = parse_output(completion.draft.text, job, outfit=outfit)
             await self.guard(context, job["instruction"])
             receipts = []
             replaced = 0
             with self.runtime.transaction() as connection:
                 run.validate()
                 run.begin_effect()
+                if planned_queries:
+                    from companion_v2.proactive.exploration import store_planned_queries
+                    store_planned_queries(connection, context, planned_queries, at=job["at"])
                 if outfit:
                     day = job["at"].astimezone(ZoneInfo(job["settings"]["planning_timezone"])).date().isoformat()
                     connection.execute(
@@ -429,10 +496,13 @@ class CalendarPlanning:
                     for index, change in enumerate(items):
                         if change["action"] == "create":
                             identifier = "planned-intervention-" + digest([run.task.task_id, index])
+                            planning_meta = {"mode": "intervention", "slot": job["slot"]}
+                            if change.get("interruptibility"):
+                                planning_meta["interruptibility"] = change["interruptibility"]
                             self.app.calendar.command(context, identifier=identifier, action="create",
                                 expected_revision=0, operation_key=run.task.task_id + ":" + str(index),
                                 data=change["data"], sources=job["sources"],
-                                planning={"mode": "intervention", "slot": job["slot"]})
+                                planning=planning_meta)
                         else:
                             self.app.calendar.command(context, identifier=change["id"],
                                 action={"move": "exception", "refine": "refine", "cancel": "cancel"}[change["action"]],
@@ -445,8 +515,14 @@ class CalendarPlanning:
                         expected_revision=selected["revision"], operation_key=run.task.task_id + ":detail",
                         data={"sequence": selected["sequence"], "detail": items}, sources=job["sources"]))
                 else:
+                    if job["refresh_plans"]:
+                        cutover = self.tasks.now()
+                        items = [(event, basis) for event, basis in items
+                                 if datetime.fromisoformat(event["schedule"]["anchor"]) >= cutover]
                     if job["refresh_plans"] and items:
                         for selected in job["refresh_plans"]:
+                            if datetime.fromisoformat(selected["start"]) < cutover:
+                                continue
                             receipts.append(self.app.calendar.command(context, identifier=selected["id"],
                                 action="cancel", expected_revision=selected["revision"],
                                 operation_key=run.task.task_id + ":replace:" + selected["id"],
@@ -595,6 +671,7 @@ class CalendarPlanning:
             next_review = None
         return {"enabled": settings["planning_enabled"], "calendar_enabled": settings["calendar_enabled"],
             "schedule_simulation_mode": settings["schedule_simulation_mode"],
+            "planning_density": settings["planning_density"],
             "running": role_key in self.workers,
             "last_result": last_result,
             "daily_result": daily_result, "next_review_at": next_review.isoformat() if next_review else None,
