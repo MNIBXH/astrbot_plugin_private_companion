@@ -7,6 +7,7 @@ import logging
 from companion_v2.adapters.astrbot.memory_providers import (
     PROVIDER_API_VERSION, memory_context_document, memory_provider_registry,
 )
+from companion_v2.decision.turn_intent_bundle import coerce_turn_intent_bundle
 from companion_v2.execution.models import TaskError
 from companion_v2.foundation.refs import ScopeKind
 
@@ -15,15 +16,19 @@ logger = logging.getLogger(__name__)
 SOURCE_PLUGIN = "astrbot_plugin_private_companion"
 
 
-def memory_read_request(context, *, purpose, query="", limit=8, max_chars=2400):
+def memory_read_request(context, *, purpose, query="", limit=8, max_chars=2400, turn_intent_bundle=None):
     if (context.scope.kind is not ScopeKind.PRIVATE
             or context.audience.recipients != (context.actor.subject,)):
         raise TaskError("memory_private_context_required", "external recall requires the original private audience")
     # Use the same serialized identities as the core; native user, bot, account,
     # persona and window identifiers must never be inferred from a query string.
-    return {"schema": PROVIDER_API_VERSION, "source_plugin": SOURCE_PLUGIN,
-            "purpose": purpose, "query": query, "limit": limit, "max_chars": max_chars,
-            "context": memory_context_document(context)}
+    payload = {"schema": PROVIDER_API_VERSION, "source_plugin": SOURCE_PLUGIN,
+               "purpose": purpose, "query": query, "limit": limit, "max_chars": max_chars,
+               "context": memory_context_document(context)}
+    bundle = coerce_turn_intent_bundle(turn_intent_bundle)
+    if bundle is not None and bundle.is_laya_bundle:
+        payload["laya_turn_bundle"] = bundle.memory_bridge_payload()
+    return payload
 
 
 def authorize_memory_request(application, context, registry, entry, request):
@@ -44,33 +49,56 @@ def validate_memory_request(registry, request):
         registry.authorize_memory_read(request)
 
 
-async def prepare_external_memory(native_context, application, context, native_input):
+async def _read_external_memory(native_context, application, context, *, query="", purpose="recall",
+                                respect_model_memory_owner=True, limit=None, max_chars=None,
+                                turn_intent_bundle=None):
     registry = memory_provider_registry(native_context)
     if registry is None or context.scope.kind is not ScopeKind.PRIVATE:
         return None
-    entry = registry.select("read", handles_model_memory=False)
+    if respect_model_memory_owner:
+        # When an active external memory plugin declares handles_model_memory=True
+        # (e.g. Memory Companion injecting via its own on_llm_request hook),
+        # foreground core replies defer completely to avoid duplicate recall
+        # and duplicate context injection.
+        if registry.select(handles_model_memory=True) is not None:
+            return None
+        entry = registry.select("read", handles_model_memory=False)
+    else:
+        entry = registry.select("read")
     if entry is None:
         return None
     try:
         access = application.memory.writer.access
         access.check(context)
         policy = access.policy_for(context)
-        if not policy.automatic_context or not policy.context_items or not policy.context_chars:
+        if respect_model_memory_owner and (
+                not policy.automatic_context or not policy.context_items or not policy.context_chars):
             return None
-        request = memory_read_request(context, purpose="recall",
-            query=str(getattr(native_input, "text", "") or "")[-policy.query_chars:],
-            limit=policy.context_items, max_chars=policy.context_chars)
+        effective_limit = policy.context_items if limit is None else int(limit)
+        effective_chars = policy.context_chars if max_chars is None else int(max_chars)
+        if effective_limit <= 0 or effective_chars <= 0:
+            return None
+        raw_query = str(query or "")
+        if policy.query_chars <= 0:
+            bounded_query = ""
+        elif respect_model_memory_owner:
+            bounded_query = raw_query[-policy.query_chars:]
+        else:
+            bounded_query = raw_query[:policy.query_chars]
+        request = memory_read_request(context, purpose=purpose,
+            query=bounded_query,
+            limit=effective_limit, max_chars=effective_chars, turn_intent_bundle=turn_intent_bundle)
         request = authorize_memory_request(application, context, registry, entry, request)
         result = await registry.invoke(entry, "read", request)
         validate_memory_request(registry, request)
         access.check(context)
         policy = access.policy_for(context)
-        if not policy.automatic_context:
+        if respect_model_memory_owner and not policy.automatic_context:
             return None
         if not isinstance(result, Mapping) or not isinstance(result.get("items"), (list, tuple)):
             raise ValueError("memory reader must return an items list")
-        items, remaining = [], policy.context_chars
-        for value in result["items"][:policy.context_items]:
+        items, remaining = [], effective_chars
+        for value in result["items"][:effective_limit]:
             if not isinstance(value, Mapping) or not isinstance(value.get("content"), str):
                 continue
             item = {key: value[key] for key in ("id", "content", "occurred_at", "source",
@@ -92,6 +120,55 @@ async def prepare_external_memory(native_context, application, context, native_i
         return None
 
 
+async def prepare_external_memory(native_context, application, context, native_input, *, turn_intent_bundle=None):
+    """Foreground core-reply external memory recall (defers to handles_model_memory=True)."""
+    return await _read_external_memory(
+        native_context, application, context,
+        query=str(getattr(native_input, "text", "") or ""),
+        purpose="recall",
+        respect_model_memory_owner=True,
+        turn_intent_bundle=turn_intent_bundle,
+    )
+
+
+async def prepare_background_external_memory(native_context, application, context, *,
+                                             query="", purpose="recall", limit=8, max_chars=2400):
+    """Background task (proactive/diary/reflect) read bridge, kept intact even when handles_model_memory=True."""
+    return await _read_external_memory(
+        native_context, application, context,
+        query=query,
+        purpose=purpose,
+        respect_model_memory_owner=False,
+        limit=limit,
+        max_chars=max_chars,
+    )
+
+
+def background_external_memory_reader(native_context, application):
+    """Narrow async read port for background tasks (e.g. proactive compose/judge).
+
+    Keeps ``companion_v2`` decoupled from ``astrbot_host`` while delegating
+    authorization, lease checks, active-provider checks, and fail-open bounds
+    to :func:`prepare_background_external_memory`.
+    """
+
+    async def _read(context, *, query="", purpose="recall", limit=8, max_chars=2400):
+        material = await prepare_background_external_memory(
+            native_context,
+            application,
+            context,
+            query=query,
+            purpose=purpose,
+            limit=limit,
+            max_chars=max_chars,
+        )
+        if not material or not material.get("items"):
+            return None
+        return {"provider_id": material["provider_id"], "items": material["items"]}
+
+    return _read
+
+
 def external_memory_section(material, application, context):
     from .core_reply_context import MEMORY_INSTRUCTION
 
@@ -99,7 +176,7 @@ def external_memory_section(material, application, context):
             or material["_context_key"] != context.key):
         return ""
     registry, entry = material["_registry"], material["_registration"]
-    if not registry.active(entry):
+    if not registry.active(entry) or registry.select(handles_model_memory=True) is not None:
         return ""
     try:
         validate_memory_request(registry, material.get("_request", {}))

@@ -86,7 +86,7 @@ window.CompanionWorkbench = (() => {
     operation_scope_mismatch: "操作与当前作用范围不一致，请重新读取后再试。",
     scope_installation_mismatch: "当前页面对应的安装实例已变化，请刷新页面后重试。",
     role_binding_changed: "当前角色绑定已变化，请重新读取后再保存。",
-    supervisor_fenced: "插件运行代际已切换，请重新读取页面后再试。",
+    supervisor_fenced: "插件已重载，请读取最新设置后再保存。",
     dashboard_identity_required: "请从已登录的 AstrBot 管理界面打开陪伴小屋。",
     core_access_required: "当前账号没有管理权限。",
     staging_not_initialized: "角色数据尚未加载，请重新读取。",
@@ -167,7 +167,7 @@ window.CompanionWorkbench = (() => {
     recall_configuration_invalid: "请核对转写条数、字数与时间窗的取值范围。",
     screen_scope_invalid: "屏幕解读按会话生效，请选择一个已初始化的私聊对象。",
     screen_target_changed: "当前对象或角色绑定已变化，请重新读取。",
-    screen_configuration_invalid: "请核对开关与素材字数上限。",
+    screen_configuration_invalid: "请核对屏幕开关、字数上限以及轮询与冷却时长范围。",
     device_phone_scope_invalid: "手机感知设置按会话生效，请选择一个已初始化的私聊对象。",
     device_phone_target_changed: "当前对象或角色绑定已变化，请重新读取。",
     device_phone_configuration_invalid: "请核对手机感知开关与隐私配置参数。",
@@ -1127,10 +1127,27 @@ window.CompanionWorkbench = (() => {
       ? ` title="允许范围：${e(exactRange)}"` : "";
     const bounds = item.hasBounds
       ? `<span class="wb-range"${rangeTitle}>${e(minShown)} – ${e(maxShown)}${percent ? "%" : ""}</span>` : "";
-    const unit = percent ? " %" : "";
+    const unit = percent ? "%" : (item.unit || "");
+    if (item.kind === "int" && item.minimum === -1 && !item.choices && item.quotaChips !== false) {
+      const numericVal = Number(value);
+      const isUnlimited = numericVal === -1;
+      const allowZero = item.quotaAllowZero !== false;
+      const isDisabledVal = allowZero && numericVal === 0;
+      const isCustom = !isUnlimited && !isDisabledVal;
+      return `<div class="wb-quota-control" data-wb-quota-control="${e(item.name)}">`
+        + `<div class="wb-quota-chips" role="group" aria-label="${e(item.label || item.name)}快捷预设">`
+        + `<button type="button" class="wb-quota-chip${isUnlimited ? " is-active" : ""}" data-wb-quota-preset="-1" data-wb-quota-field="${e(item.name)}" aria-pressed="${isUnlimited}"${dis}>∞ 不限</button>`
+        + (allowZero ? `<button type="button" class="wb-quota-chip${isDisabledVal ? " is-active" : ""}" data-wb-quota-preset="0" data-wb-quota-field="${e(item.name)}" aria-pressed="${isDisabledVal}"${dis}>禁止</button>` : "")
+        + `<button type="button" class="wb-quota-chip${isCustom ? " is-active" : ""}" data-wb-quota-preset="custom" data-wb-quota-field="${e(item.name)}" aria-pressed="${isCustom}"${dis}>自定义</button>`
+        + `</div>`
+        + `<span class="wb-number wb-quota-input${isCustom ? " is-custom" : " is-preset"}">`
+        + `<input type="number" data-wb-field="${e(item.name)}" min="${e(minRaw)}" max="${e(maxRaw)}" step="${e(step)}" value="${shown}"${isCustom ? "" : ' tabindex="-1" aria-hidden="true"'} aria-label="${e(item.label || item.name)}自定义数值"${dis}>`
+        + (unit && isCustom ? `<span class="wb-unit">${e(unit)}</span>` : "")
+        + `${isCustom ? bounds : ""}</span></div>`;
+    }
     return `<span class="wb-number"><input type="number" data-wb-field="${e(item.name)}"`
       + ` min="${e(minRaw)}" max="${e(maxRaw)}"`
-      + ` step="${e(step)}" value="${shown}"${dis}>${unit ? `<span class="wb-unit">${unit.trim()}</span>` : ""}${bounds}</span>`;
+      + ` step="${e(step)}" value="${shown}"${dis}>${unit ? `<span class="wb-unit">${e(unit)}</span>` : ""}${bounds}</span>`;
   }
 
   function isWideFieldItem(item) {
@@ -1177,19 +1194,84 @@ window.CompanionWorkbench = (() => {
     return {spans, gridMode: ""};
   }
 
+  function provenanceBadgeMarkup(state, name, item, provenance, container) {
+    if (container.presentation === "journal") return "";
+    const entry = provenance?.[name];
+    const writeLayer = item.writeLayer || container.writeLayer;
+    if (writeLayer === "window" && container.layers.length > 1 && entry) {
+      if (entry.explicit === true && entry.layer === "window") {
+        return `<span class="wb-prov-badge is-override" data-wb-provenance="override">本会话覆盖</span>`;
+      }
+      if (entry.explicit === false && entry.layer === "role") {
+        return `<span class="wb-prov-badge is-inherit" data-wb-provenance="role">跟随角色</span>`;
+      }
+    }
+    if (writeLayer === "role" && Array.isArray(state.status?.shadowed_window_fields)
+        && state.status.shadowed_window_fields.includes(name)) {
+      return `<span class="wb-prov-badge is-shadowed" data-wb-provenance="shadowed"`
+        + ` title="已有具体会话单独覆盖了此项，角色默认值在该会话不生效">已被会话覆盖</span>`;
+    }
+    return "";
+  }
+
+  function layerBannerMarkup(state, container) {
+    if (!state.status || container.presentation === "journal") return "";
+    if (container.writeLayer === "role") {
+      const shadowed = Array.isArray(state.status.shadowed_window_fields)
+        ? state.status.shadowed_window_fields : [];
+      if (!shadowed.length) return "";
+      const windows = Array.isArray(state.status.shadowed_windows) ? state.status.shadowed_windows : [];
+      const preview = shadowed.slice(0, 3)
+        .map(name => container.fields[name]?.label || name).join("、");
+      const more = shadowed.length > 3 ? ` 等 ${shadowed.length} 项` : "";
+      const winLabel = windows.length ? `有 ${windows.length} 个具体会话` : "有具体会话";
+      const canResetCurrent = Boolean(container.resetWindowPath)
+        && windows.some(item => item && item.is_current_window);
+      return `<div class="wb-layer-banner is-shadowed" role="status" data-wb-layer-banner="shadowed">`
+        + `${icon("layers")}<span>${e(winLabel)}覆盖了 ${e(preview)}${e(more)}；这些会话运行时会优先使用会话覆盖值。</span>`
+        + (canResetCurrent
+          ? `<button type="button" class="button small" data-wb-action="reset-window-all"${state.locked() ? " disabled" : ""}>清除当前会话覆盖</button>`
+          : "")
+        + `</div>`;
+    }
+    if (container.writeLayer === "window" && container.resetWindowPath) {
+      const overrides = Array.isArray(state.status.window_override_fields)
+        ? state.status.window_override_fields
+        : Object.entries(state.status.provenance || {})
+            .filter(([, prov]) => prov?.explicit === true && prov.layer === "window")
+            .map(([name]) => name);
+      if (!overrides.length) return "";
+      return `<div class="wb-layer-banner is-window" role="status" data-wb-layer-banner="window">`
+        + `${icon("layers")}<span>当前会话已单独覆盖 ${overrides.length} 项设置，其余项跟随角色通用默认。</span>`
+        + `<button type="button" class="button small" data-wb-action="reset-window-all"${state.locked() ? " disabled" : ""}>全部恢复跟随角色</button>`
+        + `</div>`;
+    }
+    return "";
+  }
+
   function fieldMarkup(state, container, name, spanClass = "") {
     const item = container.fields[name];
     if (!item) return "";
     const value = state.draft[name];
     const provenance = state.status?.provenance?.[name] || {};
     const inherited = provenance.explicit === false && provenance.layer !== null;
-    const layerEditable = !item.editable.length || item.editable.includes(item.writeLayer || container.writeLayer);
+    const writeLayer = item.writeLayer || container.writeLayer;
+    const windowOverridden = provenance.explicit === true && provenance.layer === "window"
+      && writeLayer === "window" && container.layers.length > 1;
+    const layerEditable = !item.editable.length || item.editable.includes(writeLayer);
     const locked = state.locked() || !layerEditable;
     const label = e(item.label || name);
-    const reset = inherited && !locked
-      ? `<button type="button" class="wb-reset" data-wb-reset="${e(name)}">${icon("undo-2")}恢复继承</button>` : "";
+    const provBadge = provenanceBadgeMarkup(state, name, item, state.status?.provenance, container);
+    const reset = windowOverridden && !locked && container.resetWindowPath
+      ? `<button type="button" class="wb-reset wb-reset-window" data-wb-reset-window="${e(name)}"`
+        + ` title="清除本会话覆盖，立即恢复跟随角色默认">${icon("undo-2")}恢复跟随角色</button>`
+      : windowOverridden && !locked && container.resettable
+        ? `<button type="button" class="wb-reset" data-wb-reset="${e(name)}">${icon("undo-2")}恢复跟随角色</button>`
+        : inherited && !locked
+          ? `<button type="button" class="wb-reset" data-wb-reset="${e(name)}">${icon("undo-2")}恢复继承</button>` : "";
     const dirty = state.base && value !== state.base[name] ? " is-dirty" : "";
     const inheritClass = inherited ? " is-inherited" : "";
+    const overrideClass = windowOverridden ? " is-window-override" : "";
     const visible = !item.visibleWhen || Object.entries(item.visibleWhen)
       .every(([field, expected]) => state.draft?.[field] === expected);
     /* 说明与错误各自有个 id：控件的 aria-describedby 在 paint() 之后统一挂
@@ -1202,22 +1284,21 @@ window.CompanionWorkbench = (() => {
       return `<div class="wb-field-note" data-wb-field-note="${e(item.name)}">${html}</div>`;
     };
     if (container.presentation === "policy") {
-      const writeLayer = item.writeLayer || container.writeLayer;
       const overridden = provenance.explicit === true && provenance.layer === writeLayer
         && container.layers.length > 1;
       const pendingReset = Array.isArray(state.resetFields) && state.resetFields.includes(name);
       const policyReset = !locked && (overridden || pendingReset)
         ? `<button type="button" class="wb-reset wb-policy-reset${pendingReset ? " is-pending" : ""}" data-wb-reset="${e(name)}">${icon("undo-2")}<span>${pendingReset ? "已标记恢复继承" : "恢复继承"}</span></button>` : "";
       return `<div class="wb-field${dirty}${inheritClass}${overridden ? " is-overridden" : ""}${pendingReset ? " is-reset-pending" : ""}${layerEditable ? "" : " is-layer-locked"}" data-wb-row="${e(name)}"${visible ? "" : " hidden"}>`
-        + `<div class="wb-field-main"><div class="wb-field-head"><span class="wb-label">${label}${fieldScopeMarkup(state, name, item, state.status?.provenance, container)}</span>${policyReset}</div>`
+        + `<div class="wb-field-main"><div class="wb-field-head"><span class="wb-label">${label}${provBadge}${fieldScopeMarkup(state, name, item, state.status?.provenance, container)}</span>${policyReset}</div>`
         + (item.help ? `<p class="wb-help" id="${e(helpId)}" title="${e(item.help)}">${e(item.help)}</p>` : "")
         + `<div class="wb-control">${controlMarkup(item, value, locked, state, container)}</div>`
         + fieldNoteMarkup(item, value, state)
         + `<p class="wb-field-error" id="${e(errorId)}" data-wb-field-error></p></div></div>`;
     }
-    return `<div class="wb-field${dirty}${inheritClass}${layerEditable ? "" : " is-layer-locked"}${spanClass}" data-wb-row="${e(name)}"${visible ? "" : " hidden"}>`
+    return `<div class="wb-field${dirty}${inheritClass}${overrideClass}${layerEditable ? "" : " is-layer-locked"}${spanClass}" data-wb-row="${e(name)}"${visible ? "" : " hidden"}>`
       + (container.presentation === "journal" ? "" : railMarkup(state, name, item, state.status?.provenance, container))
-      + `<div class="wb-field-main"><span class="wb-label">${label}${fieldScopeMarkup(state, name, item, state.status?.provenance, container)}</span>`
+      + `<div class="wb-field-main"><span class="wb-label">${label}${provBadge}${fieldScopeMarkup(state, name, item, state.status?.provenance, container)}</span>`
       + (item.help && container.presentation !== "journal" ? `<p class="wb-help" id="${e(helpId)}" title="${e(item.help)}">${e(item.help)}</p>` : "")
       + `<div class="wb-control">${controlMarkup(item, value, locked, state, container)}</div>`
       + fieldNoteMarkup(item, value, state)
@@ -1357,7 +1438,10 @@ window.CompanionWorkbench = (() => {
       + `${titleAbove === container.title ? "" : `<h3>${e(container.title)}</h3>`}${container.note ? `<p>${e(container.note)}</p>` : ""}</div>`
       + `${policyMeta}</header>`;
     const actionsDirty = s.dirty() || s.stale || Object.keys(s.conflicts).length > 0 || s.busy;
-    return `<section class="wb-card${journal ? " wb-journal" : policy ? " wb-policy" : ""}" data-wb-card="${e(container.group)}">`
+    const reviewCollapsed = container.group === "image_review" && s.draft?.enable_group_nsfw_private_fallback === false;
+    const reviewHint = reviewCollapsed
+      ? `<p class="wb-review-collapsed-hint" role="status">已关闭：群聊生成图片将直接发送，不经视觉模型审核。</p>` : "";
+    return `<section class="wb-card${container.embedded ? " wb-card--embedded" : ""}${journal ? " wb-journal" : policy ? " wb-policy" : ""}" data-wb-card="${e(container.group)}"${reviewCollapsed ? ' data-review-collapsed="true"' : ""}>`
       + heading + `<div class="wb-card-body">`
        + (s.pending ? `<div class="wb-pending"><p>${e(pendingText)}</p>`
            + `<div class="wb-pending-actions">`
@@ -1365,7 +1449,8 @@ window.CompanionWorkbench = (() => {
            + `<button type="button" class="button small" data-wb-action="abandon"${s.busy ? " disabled" : ""}`
            + ` title="不再核对这次请求，读取服务端当前值；草稿会保留">放弃核对并重新读取</button>`
            + `</div></div>` : "")
-      + legend + body
+      + layerBannerMarkup(s, container)
+      + legend + body + reviewHint
       + `<div class="wb-actions${actionsDirty ? " is-dirty" : ""}">`
       + `<span class="wb-save-context"><button type="button" class="wb-save${s.busy ? " is-busy" : ""}${s.savedState || ""}"`
       + ` data-wb-action="save"${s.locked() || Object.keys(s.conflicts).length ? " disabled" : ""}>`
@@ -1402,7 +1487,8 @@ window.CompanionWorkbench = (() => {
       group, title, note = "", labels = {}, helps = {}, choices = {}, sections = null,
       catalogs = {}, fieldNotes = {}, rows = {}, inputs = {}, suggestions = {}, segmentedChoices = [],
       visibility = {}, listFields = {}, chipOptions = {}, navigationLimit = 8,
-      presentation = "", sectionTabPrefix = "", initialSection = null,
+      presentation = "", embedded = false, sectionTabPrefix = "", initialSection = null,
+      quotaNoZero = [], quotaUnits = {},
       mount: mountPoint, endpoint, order = null, pollMs = 0, query = null,
       prefetch = null, unavailable = "", statusRestriction = null,
       audit = null, onStatus = null, scopeKey: scopeKeyOverride = null,
@@ -1414,6 +1500,7 @@ window.CompanionWorkbench = (() => {
          否则多带一个字段会被严格校验的分区直接拒掉。 */
       valuesKey = "settings", savePath = "/configure", requestSection = null,
       tokenKey = "edit_token", sendTokenKey = null, resetKey = null,
+      resetWindowPath = "", saveLayer = null,
       /* 字段名在读取侧与写入侧可以不同：记忆分区读短名 `enabled`、
          写长名 `memory.enabled`（后端 `_normalize_patch` 按 field_id 查表，
          而它自己的测试就断言长名）。声明的函数把草稿名翻成网线上的名字。 */
@@ -1579,6 +1666,8 @@ window.CompanionWorkbench = (() => {
         if (listFields[name]) fields[name].listPolicy = {...listFields[name]};
         /* 词条快选的候选与模式（single/multi）：候选只是往 data-wb-field 里填值。 */
         if (chipOptions[name]) fields[name].chipOptions = {...chipOptions[name]};
+        if (Array.isArray(quotaNoZero) && quotaNoZero.includes(name)) fields[name].quotaAllowZero = false;
+        if (quotaUnits && quotaUnits[name]) fields[name].unit = quotaUnits[name];
       }
       /* 段落：spec.sections 声明 [{id, title, help, fields}]。
          没声明时退化成一段，标题留空——单段不强加小标题。
@@ -1605,11 +1694,12 @@ window.CompanionWorkbench = (() => {
         group, title, note, order: names, fields, layers, groups, scopeNote,
         navigationLimit: state.navigationLimit,
         scopeObject: typeof scopeObject === "function" ? scopeObject() : scopeObject || scopeObjectForEndpoint(endpoint),
-        presentation, sectionTabPrefix,
+        presentation, embedded: Boolean(embedded), sectionTabPrefix,
         writeLayer: status.scope || layers[layers.length - 1],
         /* 只有声明了 resetKey 的分区才提供「全部恢复继承」：
            没有这条协议的分区点了会写出错误请求。 */
         resettable: Boolean(resetKey),
+        resetWindowPath: resetWindowPath || "",
         drawRails: state.drawRails,
       };
     }
@@ -2191,6 +2281,30 @@ window.CompanionWorkbench = (() => {
       }
       const toggle = el.closest(".wb-switch")?.querySelector(".wb-switch-state");
       if (toggle) toggle.textContent = raw ? "已开启" : "已关闭";
+      if (group === "image_review" && name === "enable_group_nsfw_private_fallback") {
+        paint();
+        return;
+      }
+      if (item.kind === "int" && item.minimum === -1 && !item.choices && item.quotaChips !== false && row) {
+        const ctrl = row.querySelector("[data-wb-quota-control]");
+        if (ctrl) {
+          const n = Number(raw);
+          const isUnl = n === -1;
+          const isDis = item.quotaAllowZero !== false && n === 0;
+          const isCust = !isUnl && !isDis;
+          ctrl.querySelectorAll("[data-wb-quota-preset]").forEach(btn => {
+            const mode = btn.dataset.wbQuotaPreset;
+            const active = (mode === "-1" && isUnl) || (mode === "0" && isDis) || (mode === "custom" && isCust);
+            btn.classList.toggle("is-active", active);
+            btn.setAttribute("aria-pressed", String(active));
+          });
+          const numWrap = ctrl.querySelector(".wb-quota-input");
+          if (numWrap) {
+            numWrap.classList.toggle("is-custom", isCust);
+            numWrap.classList.toggle("is-preset", !isCust);
+          }
+        }
+      }
       if (row && typeof item.note === "function") {
         const noteSlot = row.querySelector?.("[data-wb-field-note]");
         if (noteSlot) {
@@ -2255,6 +2369,32 @@ window.CompanionWorkbench = (() => {
       }
       const chipOption = event.target.closest("[data-wb-chip]");
       if (chipOption) { applyChipOption(chipOption.dataset.wbChip, chipOption.dataset.wbChipValue); return; }
+      const quotaPreset = event.target.closest("[data-wb-quota-preset]");
+      if (quotaPreset && state.draft && !locked()) {
+        const fieldName = quotaPreset.dataset.wbQuotaField;
+        const preset = quotaPreset.dataset.wbQuotaPreset;
+        const item = state.container?.fields?.[fieldName];
+        if (item) {
+          let nextVal;
+          if (preset === "-1") nextVal = -1;
+          else if (preset === "0") nextVal = 0;
+          else {
+            const currentVal = Number(state.draft[fieldName]);
+            const fallbackDefault = fieldName === "max_calls_per_turn" ? 3 : 10;
+            nextVal = currentVal > 0 ? currentVal : Math.min(item.maximum ?? fallbackDefault, Math.max(1, fallbackDefault));
+          }
+          state.draft[fieldName] = nextVal;
+          resets_ = resets_.filter(f => f !== fieldName);
+          state.bad = false; state.ok = false; state.savedState = "";
+          paint();
+          if (preset === "custom") {
+            const inp = mountPoint()?.querySelector?.(`[data-wb-field="${fieldName}"]`);
+            inp?.focus?.();
+            inp?.select?.();
+          }
+        }
+        return;
+      }
       const tagAdd = event.target.closest("[data-wb-tag-add]");
       if (tagAdd) {
         const input = tagAdd.closest(".wb-tag-form")?.querySelector("[data-wb-tag-input]");
@@ -2299,6 +2439,8 @@ window.CompanionWorkbench = (() => {
         updateOrder(orderNatural.dataset.wbOrderNatural, [], "已恢复自然顺序。", null);
         return;
       }
+      const resetWindow = event.target.closest("[data-wb-reset-window]");
+      if (resetWindow) { void resetWindowOverrides([resetWindow.dataset.wbResetWindow]); return; }
       const reset = event.target.closest("[data-wb-reset]");
       if (reset) { revertField(reset.dataset.wbReset); return; }
       const action = event.target.closest("[data-wb-action]")?.dataset.wbAction;
@@ -2306,6 +2448,7 @@ window.CompanionWorkbench = (() => {
       if (action === "save") { void save(false); return; }
       if (action === "retry") { void save(true); return; }
       if (action === "abandon") { void abandonPending(); return; }
+      if (action === "reset-window-all") { void resetWindowOverrides(null); return; }
       if (action === "pick-window") {
         const picker = document.querySelector("[data-role-window]");
         if (picker) {
@@ -2794,8 +2937,8 @@ window.CompanionWorkbench = (() => {
       const previousConflicts = state.conflicts;
       const keepDraft = !options?.discardDraft && dirty();
       const cacheKey = JSON.stringify([endpoint, group, query || null,
-        window.CompanionProduct?.scopeKey?.() || "",
-        window.CompanionProduct?.selection?.() || null]);
+        scopeKeyOverride || window.CompanionProduct?.scopeKey?.() || "",
+        scopeKeyOverride ? null : window.CompanionProduct?.selection?.() || null]);
       const prefetched = options?.prefetched && typeof options.prefetched === "object" ? options.prefetched : null;
       const cached = prefetched || (options?.allowCache && !options?.force && !keepDraft && !state.pending
         ? readCache(cacheKey) : null);
@@ -3013,6 +3156,7 @@ window.CompanionWorkbench = (() => {
           [writeTokenKey]: request.edit_token,
           changes: request.changes,
           ...(resetKey ? {[resetKey]: request.reset_to_inherit || []} : {}),
+          ...(saveLayer ? {layer: saveLayer} : {}),
         };
         /* /config/configure multiplexes groups and requires `section`; the
            reply/expression/memory routes identify their group in the path and
@@ -3093,6 +3237,7 @@ window.CompanionWorkbench = (() => {
         state.bad = true;
         const problemCode = problem?.code || (isCode(problem?.message) ? problem.message : "");
         const conflict = problemCode === "configuration_revision_conflict";
+        const fenced = ["supervisor_fenced", "supervisor_generation_conflict"].includes(problemCode);
         /* 明确回绝：服务端已答复「没有写入」，待核对请求到此为止；草稿保留，
            用户改完可以重新保存。只有连接层/宿主内部错误才继续等待核对——
            那两种情况写入可能已经落库，重发会变成第二次写。 */
@@ -3101,7 +3246,7 @@ window.CompanionWorkbench = (() => {
         if (refused) {
            state.pending = null; state.pendingReason = ""; savePending();
            clearAutoRecovery(request.operation_key);
-           state.stale = conflict;
+           state.stale = conflict || fenced;
            state.notice = conflict
              ? localized(problem, "配置已经更新。草稿已保留，读取新版本后再核对。")
              : refusalNotice(problem, problemCode);
@@ -3116,6 +3261,7 @@ window.CompanionWorkbench = (() => {
            state.bad = false;
          }
         paint();
+        if (fenced && refused && dirty()) await refresh({force: true});
       }
     }
 
@@ -3266,8 +3412,66 @@ window.CompanionWorkbench = (() => {
       return true;
     }
 
+    async function resetWindowOverrides(fields = null) {
+      if (!resetWindowPath || state.busy || state.loading || state.denied || state.pending || !state.status) return;
+      const targetFields = Array.isArray(fields) && fields.length ? fields : null;
+      const ticket = state.ticket;
+      state.busy = true;
+      state.bad = false;
+      state.ok = false;
+      state.notice = targetFields ? "正在恢复跟随角色默认…" : "正在清除当前会话覆盖…";
+      paint();
+      try {
+        const body = {
+          operation_key: crypto.randomUUID(),
+          ...(requestSection ? {section: requestSection} : {}),
+          ...(targetFields ? {fields: targetFields.map(wireName)} : {}),
+          ...(saveLayer ? {layer: saveLayer} : {}),
+        };
+        const result = await api("POST", endpoint + resetWindowPath, body);
+        if (ticket !== state.ticket) return;
+        const fresh = result.status?.sections ? result.status.sections[group] : result.status;
+        const freshValues = fresh && fresh[valuesKey];
+        if (freshValues && typeof freshValues === "object") {
+          if (valuesKey !== "settings") fresh.settings = freshValues;
+          if (tokenKey !== "edit_token" && typeof fresh[tokenKey] === "string") {
+            fresh.edit_token = fresh[tokenKey];
+          }
+          const nextContainer = buildContainer(fresh);
+          normalizeWordLists(fresh.settings, nextContainer.fields);
+          state.status = fresh;
+          state.container = nextContainer;
+          state.base = {...fresh.settings};
+          state.draft = draftFrom(fresh.settings, fresh);
+          state.conflicts = {};
+          state.stale = false;
+          resets_ = targetFields ? resets_.filter(name => !targetFields.includes(name)) : [];
+          if (onStatus) onStatus(fresh);
+        }
+        state.busy = false;
+        state.ok = true;
+        const resetCount = Array.isArray(result.reset_fields) ? result.reset_fields.length : 0;
+        if (targetFields && targetFields.length === 1) {
+          const fieldLabel = labels[targetFields[0]] || targetFields[0];
+          state.notice = `「${fieldLabel}」已恢复跟随角色默认。`;
+        } else {
+          state.notice = resetCount
+            ? `已清除 ${resetCount} 项会话覆盖并恢复跟随角色默认。`
+            : "当前会话已与角色通用默认一致。";
+        }
+        paint();
+        if (!freshValues) void refresh({quiet: true, force: true});
+      } catch (problem) {
+        if (ticket !== state.ticket) return;
+        state.busy = false;
+        state.bad = true;
+        state.notice = localized(problem, "恢复跟随角色失败，请刷新核对后重试。");
+        paint();
+      }
+    }
+
     /* 句柄不能叫 api：同一作用域里已有一个 async function api（桥调用）。 */
-    const handle = {group, title, mount, attach, unmount, refresh, state, save, saveField, stop,
+    const handle = {group, title, mount, attach, unmount, refresh, state, save, saveField, resetWindowOverrides, stop,
       start: schedule, selectSection, setVisibleGroups, dirty, changedFields, saveBeforeLeave, discard,
       connected: () => { const root = mountPoint(); return !!root && root.isConnected !== false; }};
     return handle;

@@ -5,14 +5,20 @@ This bridge only reads the domain owners' authorized background. It never
 admits a V2 reply batch, invokes a model or starts a worker.
 """
 
+import asyncio
+from collections.abc import Mapping
 from dataclasses import dataclass, replace
-from datetime import timedelta
+from datetime import datetime, timedelta
 import json
 import logging
+import threading
 import time
+from typing import Any
+from zoneinfo import ZoneInfo
 
 from companion_v2.conversation.foreground import ContextContribution, ContributionState
 from companion_v2.conversation.awareness_context import INSTRUCTION as CROSS_WINDOW_INSTRUCTION
+from companion_v2.conversation.desktop_presence import DESKTOP_PRESENCE_INSTRUCTION
 from companion_v2.conversation.device_context import DEVICE_CONTEXT_INSTRUCTION
 from companion_v2.conversation.growth_context import ROLE_GROWTH_INSTRUCTION
 from companion_v2.conversation.health_context import HEALTH_INSTRUCTION
@@ -21,7 +27,15 @@ from companion_v2.conversation.location_context import LOCATION_CONTEXT_INSTRUCT
 from companion_v2.conversation.open_items_context import INSTRUCTION as OPEN_ITEMS_INSTRUCTION
 from companion_v2.conversation.phone_context import PHONE_CONTEXT_INSTRUCTION
 from companion_v2.conversation.perception_settings import (
-    DEFAULTS as PERCEPTION_DEFAULTS, life_context_options, sent_history_options,
+    DEFAULTS as PERCEPTION_DEFAULTS,
+    awareness_context_options,
+    growth_context_options,
+    inspirations_context_options,
+    life_context_options,
+    open_items_context_options,
+    relationship_context_options,
+    self_review_context_options,
+    sent_history_options,
 )
 from companion_v2.conversation.relationship_context import RELATIONSHIP_INSTRUCTION
 from companion_v2.conversation.screen_context import SCREEN_CONTEXT_INSTRUCTION
@@ -37,8 +51,11 @@ from companion_v2.system_prompts.catalog import (
     BACKGROUND_INSTRUCTION, CORE_REPLY_TIME_STYLE, KNOWLEDGE_INSTRUCTION, MEMORY_INSTRUCTION,
 )
 from companion_v2.system_prompts.context import SystemPromptContext
-from .core_reply_health import health_perception_snapshot
+from .core_reply_health import health_perception_snapshot, reality_mobile_window_capable
 from .core_reply_mobile import (
+    desktop_live_capture_window_capable,
+    desktop_presence_snapshot,
+    desktop_presence_window_capable,
     device_scene_snapshot,
     location_scene_snapshot,
     phone_scene_snapshot,
@@ -47,6 +64,27 @@ from .core_reply_mobile import (
 
 
 logger = logging.getLogger(__name__)
+_DAILY_PIN_CACHE_LOCK = threading.Lock()
+
+
+def _ensure_daily_pin_cache(application):
+    """Lazily initialize a per-application DailyPinnedHoistCache for production hoisting."""
+    if application is None:
+        return None
+    existing = getattr(application, "_daily_pin_cache", None)
+    if existing is not None:
+        return existing
+    with _DAILY_PIN_CACHE_LOCK:
+        existing = getattr(application, "_daily_pin_cache", None)
+        if existing is not None:
+            return existing
+        from .core_reply_extra_slimmer import DailyPinnedHoistCache
+        cache = DailyPinnedHoistCache()
+        try:
+            setattr(application, "_daily_pin_cache", cache)
+        except (AttributeError, TypeError):
+            return None
+        return cache
 GROUP_INSTRUCTION = (
     "当前是群聊，回复面向本群。当前发言者只代表本人，群公共记忆中的旧话保留各自账号和时间，"
     "不当作当前成员的新发言或全群共识。熟人卡、已归属的成员资料和近期互动可帮助延续本群的相处方式，"
@@ -76,8 +114,10 @@ SENT_CONTINUATION_INSTRUCTION = (
     "不要把上一条尚未被逐字回应的用户消息补答进来或拼成一次回复；只有最新消息明确追问上一条时，才回看它。"
     "承接旧话头时只能引用真实出现过的原话：历史或本条材料里没有的句子，不能说成“你之前那句”，"
     "也不能替对方补出一句被打断、说了一半的话；拿不准就不提这层承接。"
-    "用户接受共同活动邀请时，接住那项具体活动，按当前已开放的游戏、一起活动或通话工具继续；"
-    "执行依照工具的实际能力、结果与授权，不在工具成功前声称已开局、建房或拨通。"
+    "本轮确实在回应一项邀请时，顺着对方的选择。答应就接住原活动，只确认下一步真正需要的细节；"
+    "婉拒或在忙就一笔带过，跟着对方的话题走。说改天或还没想好就把时间留着，有明确约定再记到日程；"
+    "对方提了别的安排就先回应那个。没有回应时让邀约停在原处，保留对方下一次开口的空间。"
+    "聊天中的共同想象可以自然接着聊；开局、建房、拨号或安排提醒要有明确意愿，按实际能力、授权和工具结果回应。"
     "管理员知情的合成演练所产生的正文仍确实已发送，但其中情境不证明现实经历或约定；"
     "可承接用户此刻明确表达的意愿，不能据此补造事实、已有授权或安排。"
 )
@@ -106,7 +146,270 @@ class CoreReplyPrompt:
     context_instruction: str = ""
     context_blocks: tuple[dict, ...] = ()
     perception_style: str | None = None
+    perception_policy: str | None = None
     native_contact_parts: tuple[tuple[str, int], ...] = ()
+    static_contract_features: dict[str, bool] | None = None
+
+
+_VOLATILE_PERSON_CARD_KEYS = frozenset({"msg_count", "last_seen", "active_days", "contexts"})
+
+
+def _compact_calendar_payload(payload):
+    """Strip disabled calendar sub-blocks so dynamic JSON carries only active signals."""
+    if not isinstance(payload, dict):
+        return payload
+    cleaned = {}
+    lunar_disabled = payload.get("lunar_status") == "disabled"
+    for key, value in payload.items():
+        if isinstance(value, dict) and value.get("status") == "disabled":
+            continue
+        if key == "lunar_status" and value == "disabled":
+            continue
+        if key == "lunar_date" and value is None and lunar_disabled:
+            continue
+        if key == "fixed_gregorian_holiday" and value is None:
+            continue
+        cleaned[key] = value
+    return cleaned
+
+
+def _person_card_is_turn_invariant(material) -> bool:
+    """Return True only when a private person_card carries zero per-turn volatile counters."""
+    payload_text = getattr(material, "payload", None)
+    if not isinstance(payload_text, str) or not payload_text.strip():
+        return False
+    try:
+        decoded = json.loads(payload_text)
+    except (TypeError, ValueError):
+        return False
+    if not isinstance(decoded, dict):
+        return False
+    return not any(key in decoded for key in _VOLATILE_PERSON_CARD_KEYS)
+
+
+def _window_static_contract_features(application, context, settings, at) -> dict[str, bool]:
+    """Compute window/role-level static feature switches for system-prompt rule gating.
+
+    Every boolean here MUST depend strictly on window/role configuration or
+    installed service capabilities (never on per-turn text, per-speaker identity
+    in groups, or transient DB row presence), so ``system_hash`` stays 100%
+    invariant across turns while omitting rules for disabled subsystems.
+    """
+    messages = getattr(application, "messages", None)
+    runtime = getattr(application, "runtime", None)
+    is_private = getattr(getattr(context, "scope", None), "kind", None) is ScopeKind.PRIVATE
+    calendar_on = bool(settings.get("calendar_enabled", True))
+    features = {
+        "current_time": bool(settings.get("current_time_enabled", True)),
+        "calendar": calendar_on,
+        "almanac": bool(calendar_on and settings.get("almanac_enabled", False)),
+        "personal_date": True,
+        "emoji": True,
+        "trailing_meta": True,
+        "cross_window": getattr(messages, "cross_window_context", None) is not None,
+        "knowledge": getattr(messages, "knowledge", None) is not None,
+        "knowledge_member": getattr(messages, "knowledge", None) is not None,
+        "memory": True,
+    }
+    role_state_owner = getattr(messages, "role_state_context", None)
+    if role_state_owner is None:
+        features.update(role_state=False, role_state_feeling_only=False, state_band=False,
+                        mood=False, cycle=False, schedule=False)
+    else:
+        state_service = getattr(role_state_owner, "service", None)
+        if state_service is not None and callable(getattr(state_service, "settings", None)):
+            try:
+                state_values, _ = state_service.settings(context)
+                state_on = bool(state_values.get("enabled", False))
+                zero_intensity = state_values.get("humanized_state_intensity") == 0
+                feeling_only = (
+                    state_values.get("reply_state_injection_mode", "full") == "feeling_only"
+                    or zero_intensity
+                )
+                features["role_state"] = bool(state_on and not feeling_only)
+                features["role_state_feeling_only"] = bool(state_on and feeling_only)
+                features["state_band"] = bool(state_on and not zero_intensity)
+                features["mood"] = bool(state_on and not feeling_only and state_values.get("mood_enabled", False))
+                cycle_hint_mode = state_values.get("reply_cycle_hint_mode", "default")
+                features["cycle"] = bool(
+                    state_on
+                    and not feeling_only
+                    and state_values.get("cycle_enabled", False)
+                    and cycle_hint_mode != "off"
+                )
+                features["schedule"] = bool(state_on and state_values.get("calendar_enabled", True))
+            except Exception:
+                features.update(role_state=True, role_state_feeling_only=False, state_band=True,
+                                mood=True, cycle=True, schedule=True)
+        else:
+            features.update(role_state=True, role_state_feeling_only=False, state_band=True,
+                            mood=True, cycle=True, schedule=True)
+
+    expr_owner = getattr(messages, "expression_style_context", None)
+    if expr_owner is None:
+        features["expression_style"] = False
+    elif runtime is not None:
+        try:
+            from companion_v2.expression.configuration import read_settings as read_expr_settings
+            expr_policy = read_expr_settings(runtime, context)
+            if isinstance(expr_policy, Mapping):
+                features["expression_style"] = bool(expr_policy.get("enabled", True))
+            else:
+                features["expression_style"] = bool(
+                    expr_policy.applies_to(context) and getattr(expr_policy, "rules_per_turn", 1) > 0
+                )
+        except Exception:
+            features["expression_style"] = True
+    else:
+        features["expression_style"] = True
+
+    if is_private:
+        features["sent_messages"] = bool(
+            getattr(application, "background_history", None) is not None
+            and int(settings.get("sent_history_round_limit", 8) or 0) > 0
+        )
+        features["inspirations"] = getattr(messages, "proactive_inspirations", None) is not None
+        features["relationship"] = getattr(messages, "relationship_context", None) is not None
+        features["growth"] = getattr(messages, "role_growth_context", None) is not None
+        features["self_review"] = getattr(messages, "role_self_review_context", None) is not None
+        features["open_items"] = getattr(messages, "open_items_context", None) is not None
+
+        life_owner = getattr(messages, "life_context", None)
+        if life_owner is None:
+            features["life"] = False
+        elif runtime is not None:
+            try:
+                from companion_v2.role_work.life.configuration import (
+                    GROUP as LIFE_GROUP, LifeConfigurationOwner, configuration_fields as life_fields,
+                    target_for as life_target_for,
+                )
+                life_snap = LifeConfigurationOwner(runtime).read(life_target_for(context), life_fields())
+                features["life"] = bool(life_snap.fields[LIFE_GROUP + ".enabled"].value)
+            except Exception:
+                features["life"] = True
+        else:
+            features["life"] = True
+
+        mobile_capable = reality_mobile_window_capable(application, context)
+        features["health"] = bool(settings.get("health_enabled") is True and mobile_capable)
+        features["phone"] = mobile_capable
+        features["location"] = mobile_capable
+        features["device"] = mobile_capable
+        features["desktop_presence"] = desktop_presence_window_capable(application, context, at)
+        features["desktop_live_capture"] = desktop_live_capture_window_capable(application, context, at)
+
+        memory_owner = getattr(application, "memory", None)
+        legacy_owner = getattr(getattr(memory_owner, "query", None), "legacy", None)
+        if legacy_owner is None:
+            features["legacy_memory"] = False
+        else:
+            try:
+                policy = memory_owner.writer.access.policy_for(context)
+                features["legacy_memory"] = bool(policy.automatic_context and policy.context_items)
+            except Exception:
+                features["legacy_memory"] = True
+    else:
+        features["group_core"] = True
+        features["private_group_context"] = True
+        from .core_reply_decision import group_admission_pre_gate_active
+        features["group_admission_pre_settled"] = group_admission_pre_gate_active(application, context)
+
+    return features
+
+
+def has_narrow_expression_style_candidates(application, context, at) -> bool:
+    """Return True when this turn has adopted style rules gated on a non-``any`` intent."""
+    if application is None or context is None:
+        return False
+    messages = getattr(application, "messages", None)
+    owner = getattr(messages, "expression_style_context", None)
+    runtime = getattr(application, "runtime", None)
+    if owner is None or runtime is None:
+        return False
+    try:
+        from companion_v2.expression.configuration import read_settings
+        from companion_v2.expression import learning as style_learning
+
+        policy = read_settings(runtime, context)
+        if not policy.applies_to(context):
+            return False
+        snapshot = owner.capture(context, at, policy=policy)
+        if not isinstance(snapshot, Mapping) or snapshot.get("state") != "ready":
+            return False
+        refs = snapshot.get("references") or ()
+        signal_ids = [ref["signal_id"] for ref in refs if isinstance(ref, Mapping) and ref.get("signal_id")]
+        if not signal_ids:
+            return False
+        placeholders = ",".join("?" * len(signal_ids))
+        rows = runtime.read_all(
+            f"SELECT applicability_json FROM expression_style_signals "
+            f"WHERE state = 'adopted' AND signal_id IN ({placeholders})",
+            tuple(signal_ids),
+        )
+        for row in rows:
+            try:
+                applicability = style_learning.normalize_applicability(json.loads(row["applicability_json"]))
+            except (TypeError, ValueError, KeyError):
+                continue
+            if applicability.get("intent", "any") != "any":
+                return True
+        return False
+    except Exception:
+        return False
+
+
+def _narrow_expression_style_contributions(contributions, style_decision, *, max_rules):
+    """Narrow candidate-pool expression style rules by Laya reply_intent/reply_style."""
+    if not contributions:
+        return (), ()
+    from companion_v2.expression import learning as style_learning
+
+    summary = None
+    non_rule = []
+    selected_rules = []
+    selected_ids = []
+    for item in contributions:
+        if item.purpose == "expression_style_context":
+            summary = item
+            continue
+        if item.purpose != "expression_style_rule":
+            non_rule.append(item)
+            continue
+        if max_rules is not None and len(selected_rules) >= max_rules:
+            continue
+        if item.state is not ContributionState.READY or not item.payload:
+            continue
+        try:
+            payload = json.loads(item.payload)
+            applicability = style_learning.normalize_applicability(payload.get("applicability"))
+        except (TypeError, ValueError, AttributeError):
+            continue
+        if style_learning.laya_intent_matches(applicability, style_decision):
+            selected_rules.append(item)
+            signal_id = payload.get("signal_id")
+            if isinstance(signal_id, str) and signal_id:
+                selected_ids.append(signal_id)
+    if not selected_rules:
+        if summary is not None and summary.state is not ContributionState.READY:
+            return (summary, *non_rule), ()
+        return tuple(non_rule), ()
+    narrowed = []
+    if summary is not None:
+        if summary.state is ContributionState.READY and summary.payload:
+            try:
+                details = json.loads(summary.payload)
+                details["rules_injected"] = len(selected_rules)
+                details["selection_partial"] = len(selected_rules) < details.get("rules_available", len(selected_rules))
+                summary = replace(
+                    summary,
+                    payload=json.dumps(details, ensure_ascii=False, sort_keys=True, separators=(",", ":")),
+                )
+            except (TypeError, ValueError):
+                pass
+        narrowed.append(summary)
+    narrowed.extend(non_rule)
+    narrowed.extend(selected_rules)
+    return tuple(narrowed), tuple(selected_ids)
 
 
 @dataclass(frozen=True)
@@ -137,7 +440,8 @@ def _ready(materials):
                  if item is not None and item.state is ContributionState.READY and item.payload)
 
 
-def _material_section(title, instruction, materials):
+def _material_section(title, instruction, materials, *, slim_shells=True, preserve_keys=frozenset(), transform=None):
+    from .core_reply_extra_slimmer import strip_metadata_shells
     materials = _ready(materials)
     if not materials:
         return ""
@@ -147,6 +451,10 @@ def _material_section(title, instruction, materials):
             payload = json.loads(item.payload)
         except (TypeError, ValueError):
             payload = item.payload
+        if slim_shells and isinstance(payload, (dict, list)):
+            payload = strip_metadata_shells(payload, preserve_keys=preserve_keys)
+        if callable(transform):
+            payload = transform(payload)
         visible.append({"kind": item.purpose, "content": payload})
     return _MaterialSection(title, instruction, tuple(visible))
 
@@ -301,11 +609,11 @@ def _legacy_memory_materials(memory, context, native_input, at, timezone_name):
     return tuple(materials)
 
 
-def _cross_window_section(messages, context, at, current_text="", *, input_at=None):
+def _cross_window_section(messages, context, at, current_text="", *, input_at=None, **options):
     owner = getattr(messages, "cross_window_context", None)
     if owner is None:
         return ""
-    material = owner.contribution(context, at, current_text=current_text, input_at=input_at)
+    material = owner.contribution(context, at, current_text=current_text, input_at=input_at, **options)
     if material is None:
         return ""
     return _material_section("跨窗口在场", CROSS_WINDOW_INSTRUCTION, (material,))
@@ -318,7 +626,8 @@ def _input_received_at(native_input, fallback):
 
 def build_core_reply_prompt(application, context, native_input, *, at, keyword_materials=(), health_material=None,
                             external_memory=None, private_group_context="", group_trigger=None,
-                            official_knowledge_hits=None, include_official_knowledge=None):
+                            official_knowledge_hits=None, include_official_knowledge=None,
+                            laya_decision=None):
     """Build optional background independently; no failed section blocks reply."""
     blocks, stable_blocks, context_blocks, sections, expression_signal_ids = [], [], [], [], []
     sent_rounds, sent_round_refs, native_contact_parts = {}, {}, []
@@ -373,15 +682,38 @@ def build_core_reply_prompt(application, context, native_input, *, at, keyword_m
         optional(name, lambda: owner.instruction(owner.capture(context, at), context)
                  if owner is not None else "", stable=stable)
 
-    def captured(name, title, instruction, owner):
-        optional(name, lambda: _material_section(title, instruction,
-                                                 _capture_materials(owner, context, at, runtime=runtime)))
+    def captured(name, title, instruction, owner, options=None):
+        def load():
+            if callable(options):
+                try:
+                    extra = options()
+                except Exception:
+                    extra = {}
+            else:
+                extra = options or {}
+            return _material_section(title, instruction,
+                                     _capture_materials(owner, context, at, runtime=runtime, **extra))
+        optional(name, load)
 
     def role_state():
+        from companion_v2.conversation.state_context import ConversationStateContext
+        from .core_reply_extra_slimmer import window_role_state_schedule
         owner = getattr(messages, "role_state_context", None)
         materials = _ready(_capture_materials(owner, context, at, runtime=runtime))
-        return (_material_section("角色当前状态", STATE_INSTRUCTION + owner.instruction(materials),
-                                  materials) if materials else "")
+        if not materials:
+            return ""
+        base_instruction = (
+            owner.base_instruction(materials)
+            if callable(getattr(owner, "base_instruction", None))
+            else ConversationStateContext.base_instruction(materials)
+        )
+        guidance = {"cycle_guidance": prompt_overrides["reply_cycle"]} if "reply_cycle" in prompt_overrides else {}
+        return _material_section(
+            "角色当前状态",
+            base_instruction + owner.instruction(materials, **guidance),
+            materials,
+            transform=lambda p: window_role_state_schedule(p, now=at),
+        )
 
     def expression_preferences():
         from companion_v2.conversation.reply_settings import GROUP
@@ -422,11 +754,39 @@ def build_core_reply_prompt(application, context, native_input, *, at, keyword_m
         return section
 
     optional("task_prompt", task_prompt, stable=True)
-    optional("person_card", lambda: (
-        _group_material_section("当前相识资料", (messages.acquaintance.card_contribution(context, at),))
-        if context.scope.kind is ScopeKind.GROUP
-        else _material_section("当前相识资料", system_text("memory", MEMORY_INSTRUCTION),
-                               (messages.acquaintance.card_contribution(context, at),))))
+
+    if context.scope.kind is ScopeKind.GROUP:
+        optional("person_card", lambda: _group_material_section(
+            "当前相识资料", (messages.acquaintance.card_contribution(context, at),)))
+    else:
+        private_card = None
+        card_error = None
+        try:
+            private_card = messages.acquaintance.card_contribution(context, at)
+        except Exception as error:
+            card_error = error
+        if card_error is not None:
+            def _raise_person_card(err=card_error):
+                raise err
+            optional("person_card", _raise_person_card)
+        elif private_card is None:
+            optional("person_card", lambda: "")
+        else:
+            from .core_reply_extra_slimmer import split_person_card_static_and_dynamic
+            static_card, dynamic_card = split_person_card_static_and_dynamic(private_card)
+            if dynamic_card is None and static_card is not None:
+                optional("person_card", lambda card=static_card: _material_section(
+                    "当前相识资料", system_text("memory", MEMORY_INSTRUCTION), (card,)),
+                    stable=True)
+            else:
+                if static_card is not None:
+                    optional("person_card_static", lambda card=static_card: _material_section(
+                        "当前相识静态档案", system_text("memory", MEMORY_INSTRUCTION), (card,)),
+                        stable=True)
+                if dynamic_card is not None:
+                    optional("person_card", lambda card=dynamic_card: _material_section(
+                        "当前相识资料", "", (card,)),
+                        stable=False)
     if context.scope.kind is ScopeKind.GROUP and isinstance(private_group_context, str) and private_group_context.strip():
         optional("private_group_context", lambda: "\n\n【当前发言者的私聊上下文摘要】\n"
                  + PRIVATE_GROUP_CONTEXT_INSTRUCTION + "\n"
@@ -437,8 +797,18 @@ def build_core_reply_prompt(application, context, native_input, *, at, keyword_m
                               before=_input_received_at(native_input, at))
 
     optional("account_links", account_link_context)
-    optional("cross_window", lambda: _cross_window_section(
-        messages, context, at, getattr(native_input, "text", ""), input_at=_input_received_at(native_input, at)))
+    def cross_window_context_section():
+        try:
+            settings = perception_settings() if context.scope.kind is ScopeKind.PRIVATE else PERCEPTION_DEFAULTS
+        except Exception:
+            settings = PERCEPTION_DEFAULTS
+        return _cross_window_section(
+            messages, context, at, getattr(native_input, "text", ""),
+            input_at=_input_received_at(native_input, at),
+            **awareness_context_options(settings, non_default_only=True),
+        )
+
+    optional("cross_window", cross_window_context_section)
     optional("knowledge_reference", lambda: _material_section("角色知识资料", system_text("knowledge", KNOWLEDGE_INSTRUCTION),
         _knowledge_materials(messages, context, native_input, at,
                              official_hits=official_knowledge_hits,
@@ -455,12 +825,6 @@ def build_core_reply_prompt(application, context, native_input, *, at, keyword_m
 
         settings = perception_settings()
         perception_data, instructions = {}, []
-        if settings["current_time_enabled"]:
-            perception_data["current_local_time"] = project_local_date(at, settings["calendar_timezone"],
-                holiday_enabled=False, lunar_enabled=False, automatic_solar_terms_enabled=False,
-                almanac_enabled=False)
-            time_style = prompt_overrides.get("reply_time_style", CORE_REPLY_TIME_STYLE)
-            instructions.append("\n".join(filter(None, (CURRENT_TIME_MEANING, time_style))))
         if settings["calendar_enabled"]:
             annual_calendars = None
             owner = getattr(messages, "role_state_context", None)
@@ -470,15 +834,29 @@ def build_core_reply_prompt(application, context, native_input, *, at, keyword_m
                     annual_calendars = configured_annual_calendars(values["planning_annual_calendars"])
                 except Exception as error:
                     logger.warning("[CompanionV2] 核心回复年度日历降级 error_type=%s", type(error).__name__)
+            # Single project_local_date() call when calendar is enabled:
+            # local_calendar_context already carries timezone, local_date,
+            # weekday, local_time and period, eliminating the duplicate
+            # current_local_time projection and disabled stub noise.
             payload = project_local_date(at, settings["calendar_timezone"], annual_calendars,
                 holiday_enabled=settings["holiday_enabled"], holiday_country=settings["holiday_country"],
                 lunar_enabled=settings["lunar_enabled"], almanac_enabled=settings["almanac_enabled"],
                 automatic_solar_terms_enabled=settings["automatic_solar_terms_enabled"],
                 solar_term_port=getattr(messages, "solar_term_port", None))
-            perception_data["local_calendar_context"] = payload
+            perception_data["local_calendar_context"] = _compact_calendar_payload(payload)
+            if settings["current_time_enabled"]:
+                time_style = prompt_overrides.get("reply_time_style", CORE_REPLY_TIME_STYLE)
+                instructions.append("\n".join(filter(None, (CURRENT_TIME_MEANING, time_style))))
             instructions.append(CALENDAR_INSTRUCTION)
             if settings["almanac_enabled"]:
                 instructions.append(ALMANAC_INSTRUCTION)
+        elif settings["current_time_enabled"]:
+            payload = project_local_date(at, settings["calendar_timezone"],
+                holiday_enabled=False, lunar_enabled=False, automatic_solar_terms_enabled=False,
+                almanac_enabled=False)
+            perception_data["current_local_time"] = _compact_calendar_payload(payload)
+            time_style = prompt_overrides.get("reply_time_style", CORE_REPLY_TIME_STYLE)
+            instructions.append("\n".join(filter(None, (CURRENT_TIME_MEANING, time_style))))
         # Health material is private by construction: mobile telemetry is keyed
         # to the current recipient and the Reality consent is checked again in
         # the host adapter before any reading reaches this prompt.  This is the
@@ -521,6 +899,10 @@ def build_core_reply_prompt(application, context, native_input, *, at, keyword_m
                 if screen:
                     perception_data["screen_context"] = screen
                     instructions.append(SCREEN_CONTEXT_INSTRUCTION)
+            desktop_presence = desktop_presence_snapshot(application, context, at)
+            if desktop_presence:
+                perception_data["desktop_presence"] = desktop_presence
+                instructions.append(DESKTOP_PRESENCE_INSTRUCTION)
         # Personal birthdays are explicit profile data, so they remain available
         # even when generic calendar labels are disabled. User data is included
         # only for the identified private recipient; role data is safe to share
@@ -574,14 +956,27 @@ def build_core_reply_prompt(application, context, native_input, *, at, keyword_m
             if owner is None:
                 return ""
             settings = perception_settings()
-            cutoff = min(_input_received_at(native_input, at), at)
+            received_at = _input_received_at(native_input, at)
+            cutoff = min(received_at, at)
+            if (isinstance(received_at, datetime) and isinstance(at, datetime)
+                    and received_at < at and received_at.microsecond == 0
+                    and (at - received_at) < timedelta(seconds=1)):
+                cutoff = at
             snapshot = owner.capture(context, cutoff, action="conversation.reply",
                                      **sent_history_options(settings, cutoff))
             with validation_batch(runtime, at):
                 items = owner.read(snapshot, context, at, action="conversation.reply", round_metadata=True)
+            from .core_reply_extra_slimmer import slim_sent_messages_after_last_user
+
             materials = []
             for item in items:
                 visible = {key: value for key, value in item.items() if not key.startswith("_")}
+                slimmed_list = slim_sent_messages_after_last_user([visible])
+                if slimmed_list:
+                    visible = slimmed_list[0]
+                image_count = item.get("_history_image_count")
+                if type(image_count) is int and image_count > 0:
+                    visible["image_count"] = image_count
                 round_key = item.get("_history_round")
                 if isinstance(round_key, str) and round_key:
                     ref = sent_round_refs.setdefault(round_key, "sent_" + str(len(sent_round_refs) + 1))
@@ -593,28 +988,53 @@ def build_core_reply_prompt(application, context, native_input, *, at, keyword_m
                     sent_rounds.setdefault(round_key, []).append(visible)
                 materials.append(ContextContribution("core-sent-" + digest(item), "delivery.history",
                     "confirmed_background_message", ContributionState.READY, encode(visible)))
-            return _material_section("本窗口已发送的主动消息与提醒", SENT_CONTINUATION_INSTRUCTION, materials)
+            return _material_section(
+                "本窗口已发送的主动消息与提醒",
+                SENT_CONTINUATION_INSTRUCTION,
+                materials,
+                preserve_keys=frozenset({"owner"}),
+            )
 
         optional("sent_messages", sent_messages)
 
         def inspirations():
             from companion_v2.proactive.inspirations import INSTRUCTION
+            from .core_reply_extra_slimmer import slim_proactive_inspirations_material
 
             owner = getattr(messages, "proactive_inspirations", None)
             if owner is None:
                 return ""
-            material = owner.capture_contribution(context, at)
+            try:
+                settings = perception_settings()
+            except Exception:
+                settings = PERCEPTION_DEFAULTS
+            material = owner.capture_contribution(
+                context, at, **inspirations_context_options(settings, non_default_only=True))
             if material is None:
                 return ""
-            return _material_section("本窗口主动灵感清单", INSTRUCTION,
-                                     (_linked_inspiration_material(material, sent_rounds),))
+            linked = _linked_inspiration_material(material, sent_rounds)
+            slimmed = slim_proactive_inspirations_material(linked)
+            return _material_section("本窗口主动灵感清单", INSTRUCTION, (slimmed,))
 
         optional("proactive_inspirations", inspirations)
-        profile("relationship_profile", getattr(messages, "relationship_profile_context", None))
+        # Private relationship_profile is explicitly human-configured and stable
+        # across turns, so hoist it into the cached Layer 2 system prefix.
+        profile("relationship_profile", getattr(messages, "relationship_profile_context", None), stable=True)
+        mem_ctx = getattr(messages, "memory_context", None)
+        mem_delegated = False
+        if mem_ctx is not None and callable(getattr(mem_ctx, "delegated", None)):
+            try:
+                mem_delegated = bool(mem_ctx.delegated(context))
+            except TypeError:
+                mem_delegated = bool(mem_ctx.delegated())
         optional("memory", lambda: _material_section("当前私聊记忆", system_text("memory", MEMORY_INSTRUCTION),
-            _memory_materials(getattr(messages, "memory_context", None), context, native_input, at,
+            _memory_materials(mem_ctx, context, native_input, at,
                               perception_settings()["calendar_timezone"])))
-        if external_memory is not None:
+        # Avoid double memory injection when the external memory plugin already
+        # owns foreground LLM hook injection (e.g. memory_companion / LivingMemory).
+        if external_memory is not None and not (
+            mem_delegated and getattr(external_memory, "skip_when_delegated", False)
+        ):
             from .external_memory import external_memory_section
             optional("external_memory", lambda: external_memory_section(external_memory, application, context))
         optional("legacy_memory", lambda: _material_section("迁入的历史资料",
@@ -622,7 +1042,8 @@ def build_core_reply_prompt(application, context, native_input, *, at, keyword_m
             _legacy_memory_materials(getattr(application, "memory", None), context, native_input, at,
                                      perception_settings()["calendar_timezone"])))
         captured("relationship", "相处背景", system_text("relationship", RELATIONSHIP_INSTRUCTION),
-                 getattr(messages, "relationship_context", None))
+                 getattr(messages, "relationship_context", None),
+                 options=lambda: relationship_context_options(perception_settings(), non_default_only=True))
 
         life_materials = ()
 
@@ -656,20 +1077,51 @@ def build_core_reply_prompt(application, context, native_input, *, at, keyword_m
                     budget -= size
             return _material_section("角色近期阅读书目", PUBLIC_READING_INSTRUCTION, selected)
 
+        pin_cache = _ensure_daily_pin_cache(application)
+        pin_scope = context.scope.kind.value
+        pin_day = ""
+        if pin_cache is not None:
+            try:
+                tz = ZoneInfo(perception_settings().get("calendar_timezone") or "Asia/Shanghai")
+                pin_day = at.astimezone(tz).date().isoformat()
+            except Exception:
+                pin_day = at.date().isoformat()
+
+        def _pinned_or_live(section_name, title, instruction, owner, options_fn):
+            def _load_section():
+                material = _capture_materials(owner, context, at, runtime=runtime, **options_fn())
+                if pin_cache is None:
+                    return _material_section(title, instruction, material)
+                # Resolve the current permissions and evidence before reusing rendered material.
+                # The context key keeps private windows separate even when they share a role.
+                key = digest([context.key, [item.payload for item in _ready(material)]])
+                def render():
+                    section = _material_section(title, instruction, material)
+                    return section.render() if isinstance(section, _MaterialSection) else section
+                return pin_cache.get_or_pin(
+                    role_key=key, scope_kind=pin_scope, local_day=pin_day, section=section_name, loader=render,
+                )
+
+            optional(section_name, _load_section, stable=pin_cache is not None)
+
         optional("life", private_life)
         optional("public_reading", private_public_reading)
-        captured("growth", "角色成长", ROLE_GROWTH_INSTRUCTION,
-                 getattr(messages, "role_growth_context", None))
-        captured("self_review", "角色自我提醒", SELF_REVIEW_INSTRUCTION,
-                 getattr(messages, "role_self_review_context", None))
+        _pinned_or_live("growth", "角色成长", ROLE_GROWTH_INSTRUCTION,
+                        getattr(messages, "role_growth_context", None),
+                        lambda: growth_context_options(perception_settings(), non_default_only=True))
+        _pinned_or_live("self_review", "角色自我提醒", SELF_REVIEW_INSTRUCTION,
+                        getattr(messages, "role_self_review_context", None),
+                        lambda: self_review_context_options(perception_settings(), non_default_only=True))
         captured("open_items", "当前未完成事项", OPEN_ITEMS_INSTRUCTION,
-                 getattr(messages, "open_items_context", None))
+                 getattr(messages, "open_items_context", None),
+                 options=lambda: open_items_context_options(perception_settings(), non_default_only=True))
 
         optional("role_state", role_state)
     elif context.scope.kind is ScopeKind.GROUP:
         def group_participation():
             from companion_v2.conversation.native_participation import native_participation_turn
             from companion_v2.conversation.reply_settings import GROUP
+            from .core_reply_extra_slimmer import slim_group_participation_payload
             owner = getattr(application.tools, "group_participation", None)
             if owner is None:
                 return ""
@@ -679,7 +1131,7 @@ def build_core_reply_prompt(application, context, native_input, *, at, keyword_m
             compact = turn.get("compact_facts")
             if isinstance(compact, dict):
                 return _MaterialSection("群聊参与参考", turn["instruction"],
-                    ({"kind": "group_participation_facts", "content": compact},),
+                    ({"kind": "group_participation_facts", "content": slim_group_participation_payload(compact)},),
                     instruction_only_render=True)
             return "\n\n【群聊参与参考】\n" + turn["instruction"]
 
@@ -726,16 +1178,29 @@ def build_core_reply_prompt(application, context, native_input, *, at, keyword_m
 
     def expression_style():
         from companion_v2.expression.configuration import read_settings
+        from .core_reply_decision import extract_style_laya_decision
+
         owner = getattr(messages, "expression_style_context", None)
         if owner is None:
             return ""
         policy = read_settings(application.runtime, context)
         snapshot = owner.capture(context, at, policy=policy)
-        # This prompt is sealed before the optional Laya decision runs, so the
-        # native path cannot narrow rules by intent: it pins the rotation's first
-        # ``rules_per_turn`` rules and records exactly those identifiers as the
-        # injection. Selecting a rule that sits behind unrelated ones by intent
-        # belongs to the V2 reply generator, which has the decision in hand.
+        style_decision = extract_style_laya_decision(laya_decision)
+        if style_decision is not None:
+            with validation_batch(runtime, at):
+                pool = owner.contributions(snapshot, context, at, policy=policy, candidate_pool=True)
+            policy_limit = getattr(policy, "rules_per_turn", None)
+            snap_limit = snapshot.get("rules_per_turn") if isinstance(snapshot, Mapping) else None
+            limits = [value for value in (snap_limit, policy_limit) if type(value) is int and value >= 1]
+            rule_limit = min(limits) if limits else None
+            narrowed, selected_ids = _narrow_expression_style_contributions(
+                pool, style_decision, max_rules=rule_limit,
+            )
+            if selected_ids:
+                expression_signal_ids.extend(selected_ids)
+            return _material_section("表达习惯参考", EXPRESSION_STYLE_INSTRUCTION, narrowed)
+        # Fallback when Laya reply_intent/reply_style is unavailable: pin the
+        # rotation's first ``rules_per_turn`` rules and record exactly those IDs.
         with validation_batch(runtime, at):
             return _material_section("表达习惯参考", EXPRESSION_STYLE_INSTRUCTION,
                 owner.contributions(snapshot, context, at, policy=policy,
@@ -761,6 +1226,12 @@ def build_core_reply_prompt(application, context, native_input, *, at, keyword_m
     if (type(options) is not tuple or len(options) != 3
             or any(type(value) is not bool for value in options)):
         options = None
+    static_contract_features = None
+    try:
+        static_contract_features = _window_static_contract_features(
+            application, context, perception_settings(), at)
+    except Exception:
+        static_contract_features = None
     return CoreReplyPrompt(
         instruction=instruction,
         sections=tuple(sections),
@@ -775,5 +1246,50 @@ def build_core_reply_prompt(application, context, native_input, *, at, keyword_m
         context_instruction=context_instruction,
         context_blocks=tuple(context_blocks),
         perception_style=prompt_overrides.get("reply_style"),
+        perception_policy=prompt_overrides.get("reply_policy"),
         native_contact_parts=tuple(native_contact_parts),
+        static_contract_features=static_contract_features,
+    )
+
+
+async def build_core_reply_prompt_async(
+    application,
+    context,
+    native_input,
+    *,
+    at,
+    keyword_materials=(),
+    health_material=None,
+    external_memory=None,
+    private_group_context="",
+    group_trigger=None,
+    official_knowledge_hits=None,
+    include_official_knowledge=None,
+    prefetch_readers: Mapping[str, Any] | None = None,
+):
+    """Async entry point offloading read-only SQLite prefetch and prompt build off the event loop.
+
+    When optional ``prefetch_readers`` callables are supplied (or when warming
+    independent WAL read queries), they execute concurrently via
+    ``asyncio.gather`` + ``asyncio.to_thread`` before composing the prompt so
+    event-loop latency stays minimal.
+    """
+    if isinstance(prefetch_readers, Mapping) and prefetch_readers:
+        await asyncio.gather(
+            *(asyncio.to_thread(fn) for fn in prefetch_readers.values() if callable(fn)),
+            return_exceptions=True,
+        )
+    return await asyncio.to_thread(
+        build_core_reply_prompt,
+        application,
+        context,
+        native_input,
+        at=at,
+        keyword_materials=keyword_materials,
+        health_material=health_material,
+        external_memory=external_memory,
+        private_group_context=private_group_context,
+        group_trigger=group_trigger,
+        official_knowledge_hits=official_knowledge_hits,
+        include_official_knowledge=include_official_knowledge,
     )

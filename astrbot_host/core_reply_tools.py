@@ -15,8 +15,8 @@ from mcp.types import CallToolResult, ImageContent, TextContent
 
 from astrbot.core.agent.tool import FunctionTool, ToolSet
 
-from companion_v2.agenda.models import AgendaTarget, MemoCursor
-from companion_v2.conversation.agenda_tools import AgendaRoleSession
+from companion_v2.agenda.models import AgendaError, AgendaTarget, MemoCursor
+from companion_v2.conversation.agenda_tools import AgendaRoleSession, TOOL_FIELDS, resolve_agenda_action
 from companion_v2.conversation.interaction_tools import POKE_ACTION, POKE_SPEC
 from companion_v2.conversation.media.generated import IMAGE_ACTIONS
 from companion_v2.conversation.relay_tools import RELAY_ACTIONS
@@ -26,14 +26,23 @@ from companion_v2.conversation.reply_settings import (
     PRIVATE_TOOL_PROFILES,
     private_tool_groups_set,
 )
-from companion_v2.conversation.tool_loop import READ_ACTIONS
+from companion_v2.conversation.tool_loop import READ_ACTIONS, consolidated_agenda_specs, specification
 from companion_v2.conversation.native_tool_media import native_image_data
 from companion_v2.execution.models import TaskContext, TaskError, digest, encode, require
 from companion_v2.foundation.outcome import Outcome
 from companion_v2.foundation.refs import OperationRef, ScopeKind, VersionRef
 from companion_v2.model_gateway.models import ToolSpec, portable_tool_schema
+from companion_v2.role_work.state.maintenance import KIND as STATE_KIND
+from companion_v2.role_work.state.review_appointment import MAX_MINUTES as STATE_REVIEW_MAX_MINUTES
 
 from .core_reply import CORE_REPLY_CONTEXT_EXTRA
+from .core_reply_tool_consolidation import (
+    active_game_kinds_for_session,
+    authorized_game_kinds,
+    game_kind_for_action,
+    gate_game_tools,
+    resolve_game_open_call,
+)
 from .core_reply_tool_execution import executor_for, supports_native_external
 
 
@@ -48,18 +57,61 @@ GROUP_READ_ACTIONS = frozenset({"group.memory.query", "group.memory.legacy.query
 # Stable window-level manifests.  The order is part of the cached tool prefix:
 # append new actions at the end and bump TOOL_MANIFEST_VERSION when the schema
 # changes, never splice a tool in because one message looks special.
-TOOL_MANIFEST_VERSION = "2026-11-27.1"
+TOOL_MANIFEST_VERSION = "2026-12-02.1"
 LEAN_GROUP_TOOL_ORDER = ("group.participation.choose", "group.memory.query",
                          "group.memory.remember", "acquaintance.recall",
                          "reaction.search", "slang.search")
 LEAN_GROUP_ACTIONS = frozenset(LEAN_GROUP_TOOL_ORDER)
 LEAN_PRESERVED_HOST_TOOLS = frozenset({"astr_kb_search"})
+LEAN_PRESERVED_HOST_TOOL_EXACT = frozenset({
+    "astr_kb_search",
+    "recall_long_term_memory",
+    "memorize_long_term_memory",
+    "forget_long_term_memory",
+    "search_memory",
+    "memory_search",
+    "web_search",
+    "web_fetch",
+    "fetch_url",
+    "fetch_web_page",
+})
+LEAN_PRESERVED_HOST_TOOL_PREFIXES = (
+    "memory_companion_",
+    "livingmemory_",
+    "lmem_",
+    "web_search_",
+    "web_fetch_",
+    "tavily_",
+    "bsk_search",
+    "bsk_fetch",
+)
+
+
+def is_lean_preserved_host_tool(name: object) -> bool:
+    """Preserve KB, external memory, and read-only web search/fetch host tools in lean mode."""
+    if not isinstance(name, str):
+        return False
+    cleaned = name.strip()
+    if not cleaned:
+        return False
+    lowered = cleaned.casefold()
+    if cleaned in LEAN_PRESERVED_HOST_TOOLS or lowered in LEAN_PRESERVED_HOST_TOOL_EXACT:
+        return True
+    if any(lowered.startswith(prefix) for prefix in LEAN_PRESERVED_HOST_TOOL_PREFIXES):
+        return True
+    if "fetch_web" in lowered or "web_search" in lowered:
+        return True
+    return False
 STANDARD_GROUP_ACTIONS = LEAN_GROUP_ACTIONS | frozenset((
     "group.behavior.learn", "group.behavior.feedback", "slang.learn", "turn.evidence",
     POKE_ACTION))
 LEAN_GROUP_INSTRUCTION = ("【群聊精简工具】本轮工具集固定且很小。决定接话时直接写出回复，不要先调用 "
     "group.participation.choose；只有决定旁听或等待时才调用 choose(mode=skip)。"
     "不要因为缺少某个工具就声称无法回应，先用自然语言把当前能说的说完。")
+LEAN_GROUP_SETTLED_INSTRUCTION = (
+    "【群聊精简工具】本轮工具集固定且很小，群聊准入已由前置判断完成，直接用自然语言回复即可。"
+    "不要因为缺少某个工具就声称无法回应，先用自然语言把当前能说的说完。"
+)
 KB_TOOL_INSTRUCTION = (
     "需要查设定、文档、作品剧情、百科等知识库资料时，调用 astr_kb_search 并传入简短关键词；"
     "回忆与当前对话者的私人往事、偏好或群内历史发言时，使用记忆相关工具，不要混用。"
@@ -73,7 +125,7 @@ def private_tool_group(owner: str, action: str) -> str:
         return "evidence"
     if owner == "agenda":
         return "agenda"
-    if owner == "calendar":
+    if owner in ("calendar", "state_review"):
         return "calendar"
     if owner == "memory":
         return "memory"
@@ -202,6 +254,17 @@ PHONE_SCREEN_SPEC = ToolSpec(
     encode({"type": "object", "properties": {
         "question": {"type": "string", "minLength": 1, "maxLength": 500, "description": "用户对手机当前画面的具体问题。"},
     }, "required": ["question"], "additionalProperties": False}))
+
+STATE_REVIEW_SPEC = ToolSpec(
+    "schedule_state_review",
+    "预约一次你自己的状态复核。确实想晚点根据当时情况再看看自己的心情、精力或睡意时，用 set 设置或改期。"
+    "用 cancel 取消，用 status 查看当前预约。成功回执给出具体本地时间。"
+    "预约只安排后台评估，不会主动给用户发提醒。用户在说自己的心情或困意时，自然回应即可。",
+    encode({"type": "object", "properties": {
+        "action": {"type": "string", "enum": ["set", "cancel", "status"]},
+        "after_minutes": {"type": "integer", "minimum": 1, "maximum": STATE_REVIEW_MAX_MINUTES,
+                          "description": "仅 set 提供，表示从现在到复核的分钟数。"},
+    }, "required": ["action"], "additionalProperties": False}))
 
 
 _GROUP_ADMIN_DENIAL_REASONS = {
@@ -347,10 +410,48 @@ class CoreReplyToolSession:
         semantic = getattr(application.tools, "semantic", None)
         original = _field(self.prepared, "native_input")
         if semantic is not None and original is not None:
-            semantic.reaction_preferences.prepare_native(self.context, self.turn_id,
-                event_id=original.event_id, text=original.text, at=original.at)
+            try:
+                semantic.reaction_preferences.prepare_native(
+                    self.context, self.turn_id,
+                    event_id=original.event_id, text=original.text, at=original.at,
+                    defer_feedback=True,
+                )
+            except TypeError:
+                semantic.reaction_preferences.prepare_native(
+                    self.context, self.turn_id,
+                    event_id=original.event_id, text=original.text, at=original.at,
+                )
 
-    def catalog(self):
+    def _legacy_agenda_allowed(self, action: str) -> bool:
+        if self.context.scope.kind is not ScopeKind.PRIVATE:
+            return False
+        app = self.application
+        if not getattr(app.tools, "agenda", False):
+            return False
+        if self.private_tool_profile == "none":
+            return False
+        if self.private_tool_profile == "custom" and "agenda" not in self.private_tool_groups:
+            return False
+        return app.agenda.policy.feature_access(
+            self.context.actor, scope=self.context.scope,
+            action=action, observed_at=app.tasks.now(),
+        ).is_success
+
+    def _omit_group_participation_choose(self) -> bool:
+        """Omit group.participation.choose when pre-admission already settled this turn."""
+        if self.context.scope.kind is not ScopeKind.GROUP:
+            return False
+        from .core_reply_decision import group_admission_settled
+        return group_admission_settled(self.prepared)
+
+    def _group_pre_gate_configured(self) -> bool:
+        """Window-level static check for whether a group pre-gate handles admission."""
+        if self.context.scope.kind is not ScopeKind.GROUP:
+            return False
+        from .core_reply_decision import group_admission_pre_gate_active
+        return group_admission_pre_gate_active(self.application, self.context)
+
+    def catalog(self, *, include_gated_games: bool = False):
         app, context = self.application, self.context
         app.require_running()
         tools = app.tools
@@ -363,20 +464,36 @@ class CoreReplyToolSession:
                 for spec in tools.catalog:
                     if spec.action.startswith("diagnostics."):
                         offered.append(_OfferedTool(spec, "diagnostics"))
-                command = self.state.get("functional_command")
-                intent = getattr(command, "intent", None)
-                if intent in ("diagnostics_confirm", "diagnostics_cancel"):
-                    from companion_v2.conversation.diagnostic_tools import diagnostic_control_specs
-                    action = "diagnostics.proposal.confirm" if intent == "diagnostics_confirm" else "diagnostics.proposal.cancel"
-                    spec = next(item for item in diagnostic_control_specs(getattr(command, "argument", ""))
-                                if item.action == action)
-                    offered.append(_OfferedTool(spec, "diagnostics"))
+                # Keep repair confirmation/cancellation tools statically mounted
+                # in the window-level private catalog so tools_hash stays
+                # invariant across turns; execute_core_diagnostic strictly
+                # enforces exact private command + proposal_id at execution time.
+                from companion_v2.conversation.diagnostic_tools import diagnostic_control_specs
+                existing_diag = {item.spec.action for item in offered if item.owner == "diagnostics"}
+                for spec in diagnostic_control_specs():
+                    if spec.action not in existing_diag:
+                        offered.append(_OfferedTool(spec, "diagnostics"))
             if getattr(tools, "agenda", False):
                 policy = app.agenda.policy
-                for spec in tools.catalog:
-                    if (spec.action.startswith(("memo.", "reminder.")) or spec.action == "operation.lookup") and policy.feature_access(context.actor, scope=context.scope,
-                            action=spec.action, observed_at=app.tasks.now()).is_success:
-                        offered.append(_OfferedTool(spec, "agenda"))
+                now = app.tasks.now()
+                authorized_agenda = tuple(
+                    action_name for action_name in TOOL_FIELDS
+                    if policy.feature_access(
+                        context.actor, scope=context.scope,
+                        action=action_name, observed_at=now,
+                    ).is_success
+                )
+                from companion_v2.proactive.configuration import read_reminder_voice_settings
+                voice_enabled = read_reminder_voice_settings(
+                    getattr(app, "configuration", None), context, now,
+                )["reminder_persona_voice_enabled"]
+                offered.extend(
+                    _OfferedTool(spec, "agenda")
+                    for spec in consolidated_agenda_specs(
+                        authorized_agenda,
+                        reminder_persona_voice_enabled=voice_enabled,
+                    )
+                )
             phone = getattr(app, "phone_actions", None)
             if phone is not None and phone.available(context):
                 offered.append(_OfferedTool(PHONE_TASK_SPEC, "phone"))
@@ -387,21 +504,34 @@ class CoreReplyToolSession:
             calendar = getattr(tools, "calendar", None)
             if calendar is not None:
                 offered.extend(_OfferedTool(spec, "calendar") for spec in calendar.catalog_for(context))
+            maintenance = getattr(app, "state_maintenance", None)
+            if maintenance is not None:
+                try:
+                    maintenance.service.access.check(context, STATE_KIND)
+                except TaskError:
+                    pass
+                else:
+                    offered.append(_OfferedTool(STATE_REVIEW_SPEC, "state_review"))
             for owner in ("growth", "relationships", "timeline"):
                 reader = getattr(tools, owner, None)
                 if reader is not None:
                     offered.extend(_OfferedTool(spec, owner) for spec in reader.catalog_for(context))
         else:
             participation = getattr(tools, "group_participation", None)
-            # An explicit @ already selected this turn for a reply, but hiding
-            # the participation tool here does not stop the model from calling
-            # it: the call is in the conversation history, so the host answers
-            # "tool not found" and the turn is wasted. The duplicate send that
-            # hiding used to avoid is handled where the tool-step prose is
-            # deferred (core_reply_tool_dispatch), not by removing a tool the
-            # model is going to call.
+            # When Laya or an optional lightweight pre-gate has already settled
+            # group admission cleanly for this turn, omit the redundant
+            # group.participation.choose schema to save tool tokens and avoid an
+            # extra round-trip (history_guard already strips undeclared calls
+            # from prior turns). Whenever pre-admission was undecided (Laya off,
+            # action disabled, or transient failure), keep the tool mounted so
+            # the main model can still safely choose skip.
             if participation is not None:
-                offered.extend(_OfferedTool(spec, "participation") for spec in participation.catalog_for(context))
+                omit_choose = self._omit_group_participation_choose()
+                offered.extend(
+                    _OfferedTool(spec, "participation")
+                    for spec in participation.catalog_for(context)
+                    if not (omit_choose and spec.action == "group.participation.choose")
+                )
                 behavior = getattr(participation, "behavior", None)
                 if behavior is not None and _field(self.prepared, "native_input") is not None:
                     offered.extend(_OfferedTool(spec, "behavior") for spec in behavior.catalog_for(context))
@@ -445,6 +575,14 @@ class CoreReplyToolSession:
             # Execution-time admission strictly enforces core-admin permission.
             allow_camera = any(item.spec.action == "reality.camera.observe" for item in offered)
             return group_tool_manifest(offered, self.group_tool_profile, allow_camera=allow_camera)
+        if not include_gated_games:
+            static_tools = bool(_field(self.prepared, "static_window_tools", False))
+            active_games = frozenset() if static_tools else active_game_kinds_for_session(self)
+            offered = gate_game_tools(
+                offered,
+                active_kinds=active_games,
+                wrap_offered=_OfferedTool,
+            )
         if self.context.scope.kind is ScopeKind.PRIVATE:
             offered = self._prune_disabled_private_relay(offered)
             if self.private_tool_profile != "full":
@@ -742,10 +880,29 @@ class CoreReplyToolSession:
                 raise TaskError("group_participation_skipped", "this group turn chose to keep listening")
             offered = next((item for item in self.catalog() if item.spec.action == action), None)
             if offered is None:
+                if action in TOOL_FIELDS and self._legacy_agenda_allowed(action):
+                    offered = _OfferedTool(specification(action, *TOOL_FIELDS[action]), "agenda")
+                else:
+                    gated_kind = game_kind_for_action(action)
+                    if gated_kind is not None and gated_kind in active_game_kinds_for_session(self):
+                        offered = next(
+                            (item for item in self.catalog(include_gated_games=True)
+                             if item.spec.action == action),
+                            None,
+                        )
+            if offered is None:
                 raise TaskError("core_tool_unavailable", "this tool is no longer authorized for this event")
             schema = json.loads(offered.spec.parameters_json)
             from jsonschema import validate
             validate(arguments, schema)
+            image_call_id = native_call_id(wrapper, action, arguments) if action in IMAGE_ACTIONS else None
+            if action in {"image.generate", "image.edit"}:
+                from .core_reply_image_prompt import resolve_identity_reference_call
+                action, arguments = resolve_identity_reference_call(self, action, arguments)
+                offered = next((item for item in self.catalog() if item.spec.action == action), None)
+                if offered is None:
+                    raise TaskError("core_tool_unavailable", "the identity-reference image route is unavailable")
+                validate(arguments, json.loads(offered.spec.parameters_json))
             if offered.owner == "participation":
                 result = self.choose_participation(wrapper, arguments)
             elif action not in ANNOTATIONS:
@@ -759,8 +916,49 @@ class CoreReplyToolSession:
                 result = await self.evidence()
             elif offered.owner == "phone":
                 result = self._phone_task(action, arguments)
+            elif offered.owner == "state_review":
+                maintenance = self.application.state_maintenance
+                if arguments["action"] == "status":
+                    result = maintenance.review_command(self.context, **arguments)
+                else:
+                    result = executor_for(self.application).local(
+                        self, native_call_id(wrapper, action, arguments), action, arguments,
+                        lambda _: maintenance.review_command(self.context, **arguments))
             elif offered.owner == "interaction":
                 result = await self.poke(arguments)
+            elif offered.owner == "game_launcher":
+                full_offered = self.catalog(include_gated_games=True)
+                create_action, create_args = resolve_game_open_call(
+                    arguments,
+                    authorized_kinds=frozenset(authorized_game_kinds(full_offered)),
+                )
+                external = getattr(self.application.tools, "external", None)
+                provider = external.providers.get(create_action) if external is not None else None
+                if provider is not None:
+                    external.admit(provider.descriptor, self.context, self.application.tasks.now())
+                call_id = native_call_id(wrapper, action, arguments)
+                result = await executor_for(self.application).execute(self, call_id, create_action, create_args)
+                if isinstance(result, dict) and result.get("state") == "succeeded":
+                    active_kinds = self.state.setdefault("_active_game_kinds", set())
+                    if isinstance(active_kinds, set):
+                        active_kinds.add(arguments["game_type"])
+            elif offered.owner == "agenda":
+                try:
+                    canonical_action, canonical_args = resolve_agenda_action(action, arguments)
+                except AgendaError as error:
+                    raise TaskError(error.code, str(error)) from error
+                require(self.application.agenda.policy.feature_access(
+                    self.context.actor, scope=self.context.scope,
+                    action=canonical_action, observed_at=self.application.tasks.now(),
+                ))
+                if canonical_action in READ_ACTIONS:
+                    result = self._read("agenda", canonical_action, canonical_args)
+                else:
+                    call_id = native_call_id(wrapper, action, arguments)
+                    result = executor_for(self.application).local(
+                        self, call_id, canonical_action, canonical_args,
+                        lambda identifier: self._command("agenda", canonical_action, canonical_args, call_id, identifier),
+                    )
             elif offered.owner == "external":
                 external = getattr(self.application.tools, "external", None)
                 provider = external.providers.get(action) if external is not None else None
@@ -782,11 +980,24 @@ class CoreReplyToolSession:
                         await prepare_native_input_images(self, wrapper)
                 if action in ("reality.camera.observe", "content.work.create", "content.work.save_candidate"):
                     await self.wait_source()
-                call_id = native_call_id(wrapper, action, arguments)
+                call_id = image_call_id or native_call_id(wrapper, action, arguments)
+                if action in IMAGE_ACTIONS:
+                    from .core_reply_image_prompt import (append_image_scene_context,
+                                                           prepare_image_scene_context,
+                                                           should_attach_image_scene_context)
+                    if should_attach_image_scene_context(action, arguments):
+                        if not self.state.get("_image_scene_context"):
+                            await prepare_image_scene_context(self)
+                        append_image_scene_context(self, action, arguments)
                 if action == "qzone.post.publish":
                     from .core_reply_image_delivery import observe_generated_image_publication
                     observe_generated_image_publication(self, arguments)
-                result = await executor_for(self.application).execute(self, call_id, action, arguments)
+                if action in IMAGE_ACTIONS:
+                    from .native_extensions.image_enrichment import image_enrichment_context
+                    with image_enrichment_context(self.prepared, self.context):
+                        result = await executor_for(self.application).execute(self, call_id, action, arguments)
+                else:
+                    result = await executor_for(self.application).execute(self, call_id, action, arguments)
             elif offered.owner == "authoring":
                 from .core_reply_authoring import execute_core_authoring
                 result = await execute_core_authoring(self, wrapper, native_call_id(wrapper, action, arguments),
@@ -831,8 +1042,7 @@ class CoreReplyToolSession:
                         self.context, self.turn_id, call_id, result["payload"])
                     from .core_reply_reactions import offer_core_reactions
                     offer_core_reactions(self.event, self, call_id, result["payload"], result["_images"])
-            elif ((offered.owner == "agenda" and action not in READ_ACTIONS)
-                    or (offered.owner == "memory" and action not in MEMORY_READ_ACTIONS)
+            elif ((offered.owner == "memory" and action not in MEMORY_READ_ACTIONS)
                     or action in ("calendar.command", "role.growth.propose", "role.growth.revise",
                                   "relationship.memory.propose", "group.memory.remember", "group.memory.retract")):
                 call_id = native_call_id(wrapper, action, arguments)
@@ -846,6 +1056,9 @@ class CoreReplyToolSession:
             images = result.pop("_images", ())
             if images:
                 if offered.owner == "external" and action in IMAGE_ACTIONS and result.get("state") == "succeeded":
+                    auto_outcome = await self._maybe_auto_send_generated_images(action, call_id, result, images)
+                    if auto_outcome is not None:
+                        return auto_outcome
                     from .core_reply_image_delivery import offer_generated_images
                     offer_generated_images(self, native_tool_name(action), call_id, result.get("artifact_ids", ()))
                 return CallToolResult(content=[TextContent(type="text", text=encode(result)),
@@ -873,6 +1086,100 @@ class CoreReplyToolSession:
         except (ValueError, ValidationError):
             return encode({"state": "failed", "effect": "none", "code": "invalid_tool_arguments",
                            "retry_disposition": "input_invalid"})
+
+    async def _maybe_auto_send_generated_images(self, action, call_id, result, images):
+        """Deliver generated images directly when ``image_delivery_mode == 'auto_send'``.
+
+        Every group delivery passes through ``enforce_group_image_review_gate``
+        (fail-closed) before touching the platform wire so ``auto_send`` can
+        never bypass group NSFW image review.
+        """
+        from companion_v2.conversation.media.output_settings import effective_settings
+        try:
+            prefs = effective_settings(self.application.runtime, self.context)
+        except Exception:
+            prefs = {"image_delivery_mode": "auto_send", "inspect_generated_image": False}
+        if prefs.get("image_delivery_mode", "auto_send") != "auto_send":
+            return None
+        command = self.state.get("functional_command")
+        if getattr(command, "intent", None) == "manage_native":
+            return None
+        send_fn = self.state.get("_original_send") or getattr(self.event, "send", None)
+        if not callable(send_fn):
+            return None
+
+        from astrbot.core.message.components import Image as _AstrImage
+        from astrbot.core.message.message_event_result import MessageChain
+        from .core_reply import assert_core_reply_connection
+        from .core_reply_image_review_gate import enforce_group_image_review_gate
+
+        image_pairs = []
+        chain_parts = []
+        for img in images:
+            b64 = native_image_data(img)
+            comp = _AstrImage.fromBase64(b64)
+            image_pairs.append((comp, img, b64))
+            chain_parts.append(comp)
+        chain = MessageChain(chain=chain_parts)
+
+        gate_outcome = await enforce_group_image_review_gate(
+            self.event,
+            chain,
+            source="auto_send",
+        )
+        if gate_outcome.blocked_count > 0 and gate_outcome.message is None:
+            result["delivered"] = False
+            result["delivery_mode"] = "auto_send"
+            result["blocked_by_image_review"] = True
+            result["image_review_reason"] = gate_outcome.notice
+            result["status_summary"] = (
+                f"图片已生成，但未通过群聊安全审核（{gate_outcome.notice}），已拦截群聊发送。"
+                "请勿重复调用生图工具，也不要尝试通过其他工具绕过发送。"
+            )
+            return encode(result)
+
+        outbound = gate_outcome.message
+        authorize_delivery = self.state.get("_authorize_delivery")
+        if callable(authorize_delivery):
+            await authorize_delivery()
+        assert_core_reply_connection(self.event)
+
+        if "send_attempts" in self.state:
+            self.state["send_attempts"] += 1
+        try:
+            send_result = await send_fn(outbound)
+        except BaseException:
+            if "send_unknown" in self.state:
+                self.state["send_unknown"] += 1
+            raise
+        if send_result is False:
+            if "send_failed" in self.state:
+                self.state["send_failed"] += 1
+            return None
+        if "send_returns" in self.state:
+            self.state["send_returns"] += 1
+
+        allowed_ids = {id(comp) for comp in getattr(outbound, "chain", ())}
+        delivered_count = sum(1 for comp, _, _ in image_pairs if id(comp) in allowed_ids)
+        result["delivered"] = True
+        result["delivery_mode"] = "auto_send"
+        result["delivered_image_count"] = delivered_count
+        if gate_outcome.blocked_count > 0:
+            result["blocked_image_count"] = gate_outcome.blocked_count
+            result["image_review_reason"] = gate_outcome.notice
+        result["status_summary"] = (
+            f"图片生成并已自动投递给当前会话（共 {delivered_count} 张）。"
+            "请勿重复调用生图工具，也无需再调用 send_message_to_user，直接用自然语言配文回复即可。"
+        )
+        if prefs.get("inspect_generated_image", False):
+            allowed_contents = [
+                ImageContent(type="image", data=b64, mimeType=img.descriptor.mime_type)
+                for comp, img, b64 in image_pairs
+                if id(comp) in allowed_ids
+            ]
+            if allowed_contents:
+                return CallToolResult(content=[TextContent(type="text", text=encode(result)), *allowed_contents])
+        return encode(result)
 
     def _phone_task(self, action, arguments):
         """Register one due phone task; execution happens in the background loop."""
@@ -975,7 +1282,12 @@ def inject_core_reply_tools(event, req, *, application, provision_image_access: 
     state = event.get_extra(CORE_REPLY_CONTEXT_EXTRA)
     if not isinstance(state, dict):
         return ()
-    state["_turn_notes"] = {}
+    notes = state.setdefault("_turn_notes", {})
+    if isinstance(notes, dict):
+        notes.pop("reactions", None)
+        notes.pop("image", None)
+    else:
+        state["_turn_notes"] = {}
     session = state.get("_tool_session")
     if (not isinstance(session, CoreReplyToolSession) or session.application is not application
             or session.prepared is not state.get("prepared")):
@@ -1012,12 +1324,12 @@ def inject_core_reply_tools(event, req, *, application, provision_image_access: 
     existing = list(getattr(getattr(req, "func_tool", None), "tools", ()))
     existing = [tool for tool in existing if not isinstance(tool, CoreReplyFunctionTool)]
     if session.group_tool_profile == "lean" and session.context.scope.kind is ScopeKind.GROUP:
-        # The lean manifest owns the group tool surface.  Host shell, file,
-        # python and search schemas are large and rarely needed for banter,
-        # while read-only knowledge base search stays preserved on a stable
-        # window-level allowlist.
+        # The lean manifest owns the group tool surface.  Host shell, file and
+        # python schemas are pruned, while KB search, external memory tools
+        # (MemoryCompanion / LivingMemory), and read-only web search/fetch stay
+        # preserved on a deterministic window-level allowlist.
         existing = [tool for tool in existing
-                    if getattr(tool, "name", "") in LEAN_PRESERVED_HOST_TOOLS]
+                    if is_lean_preserved_host_tool(getattr(tool, "name", ""))]
     names = {tool.name for tool in existing}
     appended = [CoreReplyFunctionTool(session, item) for item in offered
                 if native_tool_name(item.spec.action) not in names]
@@ -1029,9 +1341,21 @@ def inject_core_reply_tools(event, req, *, application, provision_image_access: 
         current = getattr(req, "system_prompt", "") or ""
         if TOOL_INSTRUCTION not in current:
             req.system_prompt = (current.rstrip() + "\n\n" + TOOL_INSTRUCTION).lstrip()
-        if (session.group_tool_profile == "lean" and session.context.scope.kind is ScopeKind.GROUP
-                and LEAN_GROUP_INSTRUCTION not in req.system_prompt):
-            req.system_prompt = (req.system_prompt.rstrip() + "\n\n" + LEAN_GROUP_INSTRUCTION).lstrip()
+        if session.group_tool_profile == "lean" and session.context.scope.kind is ScopeKind.GROUP:
+            use_settled = (
+                session._group_pre_gate_configured()
+                or session._omit_group_participation_choose()
+            )
+            lean_instruction = LEAN_GROUP_SETTLED_INSTRUCTION if use_settled else LEAN_GROUP_INSTRUCTION
+            other_instruction = LEAN_GROUP_INSTRUCTION if use_settled else LEAN_GROUP_SETTLED_INSTRUCTION
+            if other_instruction in req.system_prompt:
+                req.system_prompt = (
+                    req.system_prompt.replace("\n\n" + other_instruction, "", 1)
+                    .replace(other_instruction, "", 1)
+                    .strip()
+                )
+            if lean_instruction not in req.system_prompt:
+                req.system_prompt = (req.system_prompt.rstrip() + "\n\n" + lean_instruction).lstrip()
         if any(item.owner == "phone" for item in offered) and PHONE_TASK_INSTRUCTION not in req.system_prompt:
             req.system_prompt += "\n\n" + PHONE_TASK_INSTRUCTION
         if any(item.spec.action == PHONE_SCREEN_ACTION for item in offered) and PHONE_SCREEN_INSTRUCTION not in req.system_prompt:
@@ -1051,7 +1375,7 @@ def inject_core_reply_tools(event, req, *, application, provision_image_access: 
     elif getattr(req, "func_tool", None) is not None:
         req.func_tool = ToolSet(tools=sorted(existing, key=lambda tool: tool.name))
     mounted_tools = getattr(getattr(req, "func_tool", None), "tools", ())
-    if (any(getattr(tool, "name", "") in LEAN_PRESERVED_HOST_TOOLS for tool in mounted_tools)
+    if (any(getattr(tool, "name", "") == "astr_kb_search" for tool in mounted_tools)
             and KB_TOOL_INSTRUCTION not in (getattr(req, "system_prompt", "") or "")):
         current = getattr(req, "system_prompt", "") or ""
         req.system_prompt = (current.rstrip() + "\n\n" + KB_TOOL_INSTRUCTION).lstrip()
@@ -1076,6 +1400,11 @@ async def inject_core_reply_tools_async(event, req, *, application):
     if media_enabled:
         from .image_access import ensure_image_access_async
         await ensure_image_access_async(application.runtime, session.context, observed_at=application.tasks.now())
+    if any(item.spec.action in IMAGE_ACTIONS for item in session.catalog()):
+        from .core_reply_image_prompt import (image_scene_context_requested,
+                                              prepare_image_scene_context)
+        if image_scene_context_requested(session):
+            await prepare_image_scene_context(session)
     return inject_core_reply_tools(event, req, application=application, provision_image_access=False)
 
 
@@ -1093,7 +1422,7 @@ def inject_core_turn_notes(event, req):
     if not isinstance(notes, dict):
         return
     from .native_extensions.request_context import set_turn_context
-    for name in ("reactions", "image"):
+    for name in ("voice", "reactions", "image", "passive_cadence"):
         set_turn_context(req, name, str(notes.get(name) or ""))
 
 

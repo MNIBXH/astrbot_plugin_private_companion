@@ -5,7 +5,9 @@ window.CompanionOutputPage=(()=>{
   const PLATFORMS={auto:"自动识别",openai:"OpenAI 兼容接口",minimax:"MiniMax"};
   const ALBUM_PAGE_SIZES=[24,48,60];
   const ALBUM_FILTERS=[["all","全部"],["image.generate","文生图"],["edit","改图"],["wardrobe.outfit","每日穿搭"]];
-  const ALBUM_ACTION_LABELS={"image.generate":"文生图","image.edit":"改图","image.mask_edit":"蒙版改图","wardrobe.outfit":"每日穿搭"};
+  const ALBUM_ORIGINS=[["all","全部来源"],["private","私聊"],["group","群聊"],["qzone","QQ空间"]];
+  const ALBUM_ORIGIN_LABELS={private:"私聊",group:"群聊",qzone:"QQ空间",daily_outfit:"每日穿搭"};
+  const ALBUM_ACTION_LABELS={"image.generate":"文生图","image.edit":"改图","image.mask_edit":"蒙版改图","wardrobe.outfit":"每日穿搭","qzone.life_image":"空间配图"};
   const ALBUM_BATCH_PAGES=3;
   const ALBUM_FULL_CACHE_MAX=12;
   const REFERENCE_ROLES=[["identity","身份"],["outfit","穿搭"],["pose","姿态"],["scene","场景"],["style","风格"],["background","背景"],["continuity","连续性"],["edit_source","编辑源"],["edit_mask","编辑遮罩"]];
@@ -22,6 +24,7 @@ window.CompanionOutputPage=(()=>{
     staging_configuration_invalid:"V2 配置未通过校验，请检查宿主管理中的运行配置。",
     staging_native_reconnect_failed:"V2 执行器重连失败，请查看 AstrBot 日志中的 CompanionV2 错误后再试。",
     generated_album_limit_invalid:"每页加载数量超出允许范围（1–60 张）。",
+    generated_album_filter_invalid:"当前图库来源筛选参数无效，请切换回全部来源重试。",
     generated_album_selection_invalid:"请选择 1–24 张不重复的产出图片。",
     generated_album_export_too_large:"选中的图片总大小超过导出上限，请少选几张。",
     generated_album_folder_unavailable:"产出图库目录当前不可用。",
@@ -44,9 +47,10 @@ window.CompanionOutputPage=(()=>{
     nai_generation_interrupted:"NAI 调用已中断，结果未知，未重复生成",
     nai_output_unavailable:"NAI 返回的图片暂不可读取"};
   let root=null,abort=null,ticket=0,scope="",base=null,draft=null,revision="",busy="",notice="",bad=false,hostRegistered=false,expanded=new Set(),tests=new Map(),testKeys=new Map(),observation=null,observationBusy=false,observationError="",observationSeq=0,observationRefreshedAt="",sceneEditorOpen=false,sceneDraft=null,sceneError="",sceneSaving=false;
+  let promptCaptures=null,promptCaptureDetail=null,promptCaptureBusy=false,promptCaptureError="",promptCaptureNotice="",promptCaptureSeq=0;
   const formatClock=(date=new Date())=>`${String(date.getHours()).padStart(2,"0")}:${String(date.getMinutes()).padStart(2,"0")}:${String(date.getSeconds()).padStart(2,"0")}`;
   let albumSources=[],albumItems=[],albumCursor=null,albumTotal=null,albumLoaded=false,albumLoading=false,albumBatchLoading=false,albumBatchStep=0,albumBatchTotal=0,albumError="",albumSelected=-1,albumSelectedId="",albumSelectedIds=new Set(),albumNotice="",albumBusy="";
-  let albumPageSize=24,albumFilter="all",albumAutoLoad=true,albumObserver=null,albumAutoLoader=null,albumZoomed=false,albumCopyFeedback="",albumCopyTimer=null,albumStandaloneItem=null;
+  let albumPageSize=24,albumFilter="all",albumOrigin="all",albumOriginScope="",albumKnownGroupScopes=new Set(),albumAutoLoad=true,albumObserver=null,albumAutoLoader=null,albumZoomed=false,albumCopyFeedback="",albumCopyTimer=null,externalLightboxItems=[];
   const fullImageCache=new Map(),fullImagePending=new Map(),albumFullError=new Map();
   let albumReferenceOpen=false,albumReferenceImageId="",albumReferenceLabel="",albumReferenceRoles=new Set(["identity"]),albumReferenceError="";
   let naiStatus=null;
@@ -73,6 +77,7 @@ window.CompanionOutputPage=(()=>{
   const dirty=()=>!!draft&&JSON.stringify(draft)!==JSON.stringify(base);
   const endpoint=()=>product().relative(product().role().model_api)+"/image/output";
   const observationEndpoint=()=>product().relative(product().role().model_api)+"/image/observability";
+  const promptCaptureEndpoint=()=>product().relative(product().role().model_api)+"/image/prompts";
   const albumEndpoint=()=>{
     const endpoint=product()?.role?.()?.image_material_api;
     if(typeof endpoint!=="string"||!endpoint)throw Object.assign(new Error("当前角色尚无可读取的图片相册"),{code:"image_material_unavailable"});
@@ -132,12 +137,21 @@ window.CompanionOutputPage=(()=>{
     const image=root?.querySelector("[data-output-preview-image]");
     const frame=root?.querySelector(".output-image-frame");
     const status=root?.querySelector(".output-image-status span");
+    const trigger=root?.querySelector("[data-output-preview-open]");
     if(!image||!frame||!status)return;
     const latest=albumItems[0];
-    if(!latest?.thumbnail){image.hidden=true;image.removeAttribute("src");status.textContent="还没有生成图片";frame.dataset.imageState="unavailable";return;}
+    if(!latest?.thumbnail){
+      image.hidden=true;image.removeAttribute("src");
+      status.textContent="还没有生成图片";
+      frame.dataset.imageState="unavailable";
+      if(trigger)trigger.disabled=true;
+      return;
+    }
     image.alt=`${latest.width||""} × ${latest.height||""} 最近生成图片`;
     image.hidden=false;image.src=latest.thumbnail;
+    frame.dataset.imageState="ready";
     status.textContent="最近生成的图片暂不可用";
+    if(trigger)trigger.disabled=false;
   }
   function formatBytes(value){
     const bytes=Number(value);
@@ -153,6 +167,27 @@ window.CompanionOutputPage=(()=>{
   }
   function albumActionLabel(action){
     return ALBUM_ACTION_LABELS[action]||action||"生成图片";
+  }
+  function albumOriginLabel(item){
+    const kind=item?.origin_kind||(item?.action==="wardrobe.outfit"?"daily_outfit":item?.action==="qzone.life_image"?"qzone":"");
+    return ALBUM_ORIGIN_LABELS[kind]||"";
+  }
+  function groupScopeDisplayName(scopeId){
+    const targets=product()?.targets?.()||[];
+    for(const target of targets){
+      if(target?.scope_kind!=="group")continue;
+      const candidate=String(target.group_id||target.native_scope_id||"");
+      if(candidate&&candidate===scopeId)return String(target.display_name||target.label||"").trim()||`群 ${scopeId}`;
+    }
+    return scopeId?`群 ${scopeId}`:"群聊";
+  }
+  function availableGroupScopes(){
+    const scopes=new Set(albumKnownGroupScopes);
+    for(const item of albumItems){
+      if(item?.origin_kind==="group"&&item.origin_scope_id)scopes.add(String(item.origin_scope_id));
+    }
+    if(albumOriginScope)scopes.add(albumOriginScope);
+    return [...scopes].sort((a,b)=>a.localeCompare(b));
   }
   function fallbackAlbumFilename(item){
     const mime=String(item?.mime_type||"").toLowerCase();
@@ -327,7 +362,10 @@ window.CompanionOutputPage=(()=>{
     return host;
   }
   function currentLightboxItem(){
-    if(albumStandaloneItem&&(!albumSelectedId||albumStandaloneItem.image_id===albumSelectedId))return albumStandaloneItem;
+    if(externalLightboxItems.length){
+      if(!albumSelectedId)return externalLightboxItems[0]||null;
+      return externalLightboxItems.find(candidate=>candidate.image_id===albumSelectedId)||externalLightboxItems[0]||null;
+    }
     if(!albumSelectedId)return null;
     const visible=filteredAlbumItems();
     return visible.find(candidate=>candidate.image_id===albumSelectedId)
@@ -336,11 +374,16 @@ window.CompanionOutputPage=(()=>{
   }
   function albumCard(item,index){
     const isOutfit=item.action==="wardrobe.outfit";
+    const originKind=item.origin_kind||(isOutfit?"daily_outfit":item.action==="qzone.life_image"?"qzone":"private");
     const headline=isOutfit&&item.local_date?item.local_date:formatTime(item.created_at);
-    const meta=[item.width&&item.height?item.width+' × '+item.height:'',formatMimeLabel(item.mime_type),albumActionLabel(item.action)].filter(Boolean).join(' · ')||'生成图片';
+    const originTag=originKind==="group"||originKind==="qzone"?albumOriginLabel(item):"";
+    const meta=[item.width&&item.height?item.width+' × '+item.height:'',formatMimeLabel(item.mime_type),originTag,albumActionLabel(item.action)].filter(Boolean).join(' · ')||'生成图片';
     const checked=albumSelectedIds.has(item.image_id);
     const tip=item.filename?` title="${esc(item.filename)}"`:"";
-    const badge=isOutfit?'<span class="output-album-card-badge">每日穿搭</span>':'';
+    const badge=isOutfit?'<span class="output-album-card-badge">每日穿搭</span>'
+      :originKind==="group"?'<span class="output-album-card-badge is-group">群聊</span>'
+      :originKind==="qzone"?'<span class="output-album-card-badge is-qzone">QQ空间</span>'
+      :'';
     return '<article class="output-album-card'+(checked?' is-selected':'')+'"><label class="output-album-select"><input type="checkbox" data-output-album-select="'+esc(item.image_id)+'"'+(checked?' checked':'')+' aria-label="选择产出图片 '+(index+1)+'"></label>'+badge+'<button type="button" class="output-album-open" data-output-native-action="album-open" data-output-image-index="'+index+'"'+tip+' aria-label="查看产出图片 '+(index+1)+'"><img src="'+esc(item.thumbnail)+'" alt="'+esc(item.filename||albumActionLabel(item.action))+'" loading="lazy" decoding="async"><span class="output-album-card-meta"><strong>'+esc(headline)+'</strong><small>'+esc(meta)+'</small></span></button></article>';
   }
   function renderAlbumReference(){
@@ -364,27 +407,36 @@ window.CompanionOutputPage=(()=>{
     syncAlbumSelectedIndex();
     const visible=filteredAlbumItems();
     let body="";
-    if(albumLoading&&!albumItems.length)body='<div class="output-album-state is-loading"><strong>正在读取产出图库</strong><span>只展示当前角色已经生成并保存的图片。</span></div>';
-    else if(albumError&&!albumItems.length)body=`<div class="output-album-state is-error"><strong>产出图库暂不可读</strong><span>${esc(albumError)}</span><button type="button" class="button small" data-output-native-action="album-refresh">重新读取</button></div>`;
-    else if(!albumLoaded&&!albumItems.length)body='<div class="output-album-state"><strong>等待读取产出图库</strong><span>点击刷新图库读取当前角色的生成记录。</span></div>';
-    else if(!albumItems.length)body='<div class="output-album-state"><strong>还没有生成图片</strong><span>完成一次图像生成后，图片会自动出现在这里。</span></div>';
-    else{
+    const hasActiveOrigin=albumOrigin!=="all"||Boolean(albumOriginScope);
+    const buildHeadBar=()=>{
       const countText=albumTotal!==null
         ?`已加载 <b>${albumItems.length}</b> / 共 <b>${albumTotal}</b> 张`
         :`已加载 <b>${albumItems.length}</b> 张`;
       const filterNote=albumFilter!=="all"?` · 当前筛选显示 ${visible.length} 张`:"";
       const statusText=albumCursor?"还有更早的产出":"已全部加载";
+      const originButtons=ALBUM_ORIGINS.map(([id,label])=>`<button type="button" class="output-album-pill${albumOrigin===id?" is-active":""}" data-output-native-action="album-origin" data-output-album-origin="${id}" aria-pressed="${albumOrigin===id}"${albumLoading||albumBatchLoading?" disabled":""}>${label}</button>`).join("");
       const filterButtons=ALBUM_FILTERS.map(([id,label])=>`<button type="button" class="output-album-pill${albumFilter===id?" is-active":""}" data-output-native-action="album-filter" data-output-album-filter="${id}" aria-pressed="${albumFilter===id}">${label}</button>`).join("");
       const sizeButtons=ALBUM_PAGE_SIZES.map(size=>`<button type="button" class="output-album-pill${albumPageSize===size?" is-active":""}" data-output-native-action="album-page-size" data-output-album-size="${size}" aria-pressed="${albumPageSize===size}"${albumLoading||albumBatchLoading?" disabled":""}>${size}</button>`).join("");
-      body=`<div class="output-album-head-bar">
+      const groupScopes=albumOrigin==="group"?availableGroupScopes():[];
+      const scopeBar=groupScopes.length
+        ?`<div class="output-album-scope-bar"><div class="output-album-pills" role="group" aria-label="按群聊筛选"><span class="output-album-pills-label">群聊窗口</span><button type="button" class="output-album-pill${!albumOriginScope?" is-active":""}" data-output-native-action="album-origin-scope" data-output-album-scope="" aria-pressed="${!albumOriginScope}"${albumLoading||albumBatchLoading?" disabled":""}>全部群聊</button>${groupScopes.map(scopeId=>`<button type="button" class="output-album-pill${albumOriginScope===scopeId?" is-active":""}" data-output-native-action="album-origin-scope" data-output-album-scope="${esc(scopeId)}" aria-pressed="${albumOriginScope===scopeId}"${albumLoading||albumBatchLoading?" disabled":""}>${esc(groupScopeDisplayName(scopeId))}</button>`).join("")}</div></div>`
+        :"";
+      return `<div class="output-album-head-bar">
         <div class="output-album-summary"><span class="output-album-count">${countText}${esc(filterNote)}</span><span class="output-album-progress">${statusText}</span></div>
         <div class="output-album-controls">
+          <div class="output-album-pills" role="group" aria-label="按来源筛选">${originButtons}</div>
           <div class="output-album-pills" role="group" aria-label="按类型筛选">${filterButtons}</div>
           <div class="output-album-pills" role="group" aria-label="每页加载数量"><span class="output-album-pills-label">每页</span>${sizeButtons}</div>
           <label class="output-album-check output-album-autoload"><input type="checkbox" data-output-album-autoload${albumAutoLoad?" checked":""}>自动滚动加载</label>
         </div>
-      </div>`;
-    }
+      </div>${scopeBar}`;
+    };
+    if(albumLoading&&!albumItems.length)body=(hasActiveOrigin?buildHeadBar():"")+'<div class="output-album-state is-loading"><strong>正在读取产出图库</strong><span>只展示当前角色已经生成并保存的图片。</span></div>';
+    else if(albumError&&!albumItems.length)body=(hasActiveOrigin?buildHeadBar():"")+`<div class="output-album-state is-error"><strong>产出图库暂不可读</strong><span>${esc(albumError)}</span><button type="button" class="button small" data-output-native-action="album-refresh">重新读取</button></div>`;
+    else if(!albumLoaded&&!albumItems.length)body='<div class="output-album-state"><strong>等待读取产出图库</strong><span>点击刷新图库读取当前角色的生成记录。</span></div>';
+    else if(!albumItems.length&&hasActiveOrigin)body=buildHeadBar()+'<div class="output-album-state"><strong>当前来源下暂无产出图片</strong><span>可切换其他来源，或返回查看角色全部产出图。</span><button type="button" class="button small" data-output-native-action="album-origin" data-output-album-origin="all">查看全部来源</button></div>';
+    else if(!albumItems.length)body='<div class="output-album-state"><strong>还没有生成图片</strong><span>完成一次图像生成后，图片会自动出现在这里。</span></div>';
+    else body=buildHeadBar();
     if(albumItems.length){
       const selected=visibleSelectedIds().length;
       const all=visible.length>0&&visible.every(item=>albumSelectedIds.has(item.image_id));
@@ -425,6 +477,8 @@ window.CompanionOutputPage=(()=>{
       const pending=sources.filter(source=>!source.done);
       const results=await Promise.allSettled(pending.map(async source=>{
         const params=source.cursor?{cursor:source.cursor,limit:albumPageSize}:{limit:albumPageSize};
+        if(albumOrigin!=="all")params.origin_kind=albumOrigin;
+        if(albumOrigin==="group"&&albumOriginScope)params.origin_scope_id=albumOriginScope;
         const data=await product().request("GET",source.endpoint,params);
         if(!Array.isArray(data?.items))throw new Error("产出图库返回格式不完整");
         if(data.next_cursor&&data.next_cursor===source.cursor)throw new Error("产出图库分页未前进，请刷新图库");
@@ -451,6 +505,9 @@ window.CompanionOutputPage=(()=>{
       const known=new Set();
       albumItems=items.filter(item=>{if(known.has(item.image_id))return false;known.add(item.image_id);return true;})
         .sort((a,b)=>String(b.created_at||"").localeCompare(String(a.created_at||""))||String(a.image_id).localeCompare(String(b.image_id)));
+      for(const item of albumItems){
+        if(item?.origin_kind==="group"&&item.origin_scope_id)albumKnownGroupScopes.add(String(item.origin_scope_id));
+      }
       albumSelectedIds=new Set([...albumSelectedIds].filter(imageId=>known.has(imageId)));
       if(!append||!known.has(albumSelectedId)){albumSelectedId="";albumZoomed=false;}
       syncAlbumSelectedIndex();
@@ -491,12 +548,15 @@ window.CompanionOutputPage=(()=>{
       if(cached)return cached;
     }
     if(fullImagePending.has(item.image_id))return fullImagePending.get(item.image_id);
-    const id=ticket,imageId=item.image_id,endpoint=item._albumEndpoint;
+    const id=ticket,imageId=item.image_id;
+    const endpoint=item._imageEndpoint||(item._albumEndpoint?item._albumEndpoint+"/image":"");
+    const queryParam=item._imageQueryParam||"image_id";
+    const queryValue=item._queryId||imageId;
     if(!endpoint)return null;
     albumFullError.delete(imageId);
     const task=(async()=>{
       try{
-        const data=await product().request("GET",endpoint+"/image",{image_id:imageId},{timeoutMs:45000});
+        const data=await product().request("GET",endpoint,{[queryParam]:queryValue},{timeoutMs:45000});
         if(!live(id))return null;
         if(typeof data?.data_url!=="string"||!data.data_url.startsWith("data:")){
           throw new Error("原图返回格式不完整");
@@ -504,6 +564,10 @@ window.CompanionOutputPage=(()=>{
         const viewer=dataUrlToViewerUrl(data.data_url,data.mime_type||item.mime_type);
         return putCachedFullImage(imageId,{
           image_id:imageId,
+          asset_id:data.asset_id||item.asset_id||"",
+          label:data.label||item.label||"",
+          roles:Array.isArray(data.roles)?data.roles:(Array.isArray(item.roles)?item.roles:[]),
+          usage:data.usage||item.usage||null,
           filename:data.filename||item.filename||fallbackAlbumFilename(item),
           mime_type:data.mime_type||item.mime_type||"",
           width:data.width??item.width,
@@ -511,9 +575,12 @@ window.CompanionOutputPage=(()=>{
           size_bytes:data.size_bytes??item.size_bytes,
           created_at:data.created_at||item.created_at||"",
           action:data.action||item.action||"",
+          origin_kind:data.origin_kind||item.origin_kind||"",
+          origin_scope_id:data.origin_scope_id||item.origin_scope_id||"",
           local_date:data.local_date||item.local_date||"",
           weather:data.weather||item.weather||null,
           activities:Array.isArray(data.activities)?data.activities:(Array.isArray(item.activities)?item.activities:[]),
+          generation_prompt:data.generation_prompt||item.generation_prompt,
           url:viewer.url,
           isBlobUrl:viewer.isBlobUrl,
           dataUrl:data.data_url,
@@ -564,7 +631,7 @@ window.CompanionOutputPage=(()=>{
       downloadDataUrl(entry.url,entry.filename||item.filename||fallbackAlbumFilename(item));
       return;
     }
-    if(!item._albumEndpoint&&item.thumbnail){
+    if(!item._albumEndpoint&&!item._imageEndpoint&&item.thumbnail){
       downloadDataUrl(item.thumbnail,item.filename||fallbackAlbumFilename(item));
     }
   }
@@ -581,7 +648,7 @@ window.CompanionOutputPage=(()=>{
   }
   function closeAlbumLightbox(){
     if(albumLightboxCloseTimer)return;
-    albumStandaloneItem=null;albumSelectedId="";albumSelected=-1;albumZoomed=false;albumCopyFeedback="";
+    externalLightboxItems=[];albumSelectedId="";albumSelected=-1;albumZoomed=false;albumCopyFeedback="";
     clearTimeout(albumCopyTimer);
     const host=ensureLightboxHost();
     if(!host)return;
@@ -617,28 +684,43 @@ window.CompanionOutputPage=(()=>{
     }
     clearTimeout(albumLightboxCloseTimer);albumLightboxCloseTimer=null;
     const wasClosed=host.hidden||!host.classList?.contains?.("is-open");
-    const standalone=!!(albumStandaloneItem&&item===albumStandaloneItem);
+    const isExternal=externalLightboxItems.length>0;
     const visible=filteredAlbumItems();
-    const list=standalone?[item]:(visible.some(candidate=>candidate.image_id===item.image_id)?visible:albumItems);
-    const position=standalone?0:list.findIndex(candidate=>candidate.image_id===item.image_id);
+    const list=isExternal?externalLightboxItems:(visible.some(candidate=>candidate.image_id===item.image_id)?visible:albumItems);
+    const position=Math.max(0,list.findIndex(candidate=>candidate.image_id===item.image_id));
     albumSelected=position;
     const fullEntry=getCachedFullImage(item.image_id);
     const isLoadingFull=fullImagePending.has(item.image_id);
     const fullError=albumFullError.get(item.image_id)||"";
     const meta=fullEntry||item;
-    const isOutfit=meta.action==="wardrobe.outfit";
+    const isReference=item._kind==="reference";
+    const isOutfit=!isReference&&meta.action==="wardrobe.outfit";
+    const generationPrompt=meta.generation_prompt||item.generation_prompt;
     const filename=meta.filename||item.filename||fallbackAlbumFilename(item);
     const imageSrc=fullEntry?.url||item.thumbnail;
     const weatherText=formatWeather(meta.weather||item.weather);
     const localDate=meta.local_date||item.local_date||"";
     const activities=Array.isArray(meta.activities)&&meta.activities.length
       ?meta.activities:(Array.isArray(item.activities)?item.activities:[]);
+    const refRoles=isReference?(Array.isArray(meta.roles)&&meta.roles.length?meta.roles:(Array.isArray(item.roles)?item.roles:[])):[];
+    const refUsage=isReference?(meta.usage||item.usage||null):null;
+    const refRoleLabels=Object.fromEntries(REFERENCE_ROLES);
+    const refOutfitLabels={home:"居家服",daily:"日常服",uniform:"制服",formal:"正式礼服",swim:"泳装",custom:"其他"};
+    const refRoleTags=isReference?[
+      ...(refUsage?.base_identity?['<span class="output-album-lightbox-tag is-role">基础身份</span>']:[]),
+      ...refRoles.map(role=>`<span class="output-album-lightbox-tag">${esc(refRoleLabels[role]||role)}</span>`),
+    ].join(""):"";
+    const refContextParts=isReference?[
+      refUsage?.outfit_category&&refOutfitLabels[refUsage.outfit_category]?`服装：${refOutfitLabels[refUsage.outfit_category]}`:"",
+      Array.isArray(refUsage?.scenes)&&refUsage.scenes.length?`适用场景：${refUsage.scenes.join("、")}`:"",
+      Array.isArray(refUsage?.times)&&refUsage.times.length?`适用时间：${refUsage.times.join("、")}`:"",
+    ].filter(Boolean):[];
     const specs=[
       meta.width&&meta.height?`${meta.width} × ${meta.height}`:"",
       formatMimeLabel(meta.mime_type),
       formatBytes(meta.size_bytes),
       localDate||"",
-      meta.created_at?formatTime(meta.created_at):"",
+      !isReference&&meta.created_at?formatTime(meta.created_at):"",
       weatherText,
     ].filter(Boolean).join(" · ");
     const badge=isLoadingFull
@@ -646,24 +728,31 @@ window.CompanionOutputPage=(()=>{
       :fullEntry?'<span class="output-album-full-badge is-ready">高清原图</span>'
       :fullError?`<button type="button" class="output-album-full-badge is-error" data-output-native-action="album-retry-full" title="${esc(fullError)}">预览图 · 重试加载原图</button>`
       :"";
+    const hasRemoteFull=Boolean(item._imageEndpoint||item._albumEndpoint);
     const downloadControl=fullEntry?.url
       ?`<a class="button small primary output-album-download" href="${esc(fullEntry.url)}" download="${esc(filename)}" rel="noopener" data-output-album-download>${icon("download")}<span>下载原图</span></a>`
-      :!item._albumEndpoint&&item.thumbnail
+      :!hasRemoteFull&&item.thumbnail
       ?`<a class="button small primary output-album-download" href="${esc(item.thumbnail)}" download="${esc(filename)}" rel="noopener" data-output-album-download>${icon("download")}<span>下载原图</span></a>`
       :`<button type="button" class="button small primary output-album-download" data-output-native-action="album-download"${isLoadingFull?" disabled":""}>${icon("download")}<span>${isLoadingFull?"加载原图中…":"下载原图"}</span></button>`;
-    const showNav=!standalone&&list.length>1;
+    const editRefControl=isReference&&typeof item._onEdit==="function"
+      ?`<button type="button" class="button small" data-output-native-action="album-edit-ref">${icon("sliders-horizontal")}<span>配置使用方式</span></button>`
+      :"";
+    const showNav=list.length>1;
     const posChip=showNav?`<span class="output-album-lightbox-pos">${position+1} / ${list.length}</span>`
       :(localDate?`<span class="output-album-lightbox-pos">${esc(localDate)}</span>`:`<span class="output-album-lightbox-pos">1 / 1</span>`);
+    const headingTitle=isReference?(meta.label||item.label||"未命名参考图"):(isOutfit?"每日穿搭图":"产出图片");
+    const ariaTitle=isReference?`参考原图预览：${headingTitle}`:(isOutfit?"每日穿搭原图预览":"产出原图预览");
     host.hidden=false;
     host.removeAttribute?.("inert");
     host.classList?.remove?.("is-closing");
     host.innerHTML=`<button type="button" class="output-album-lightbox-mask" data-output-native-action="album-close" aria-label="关闭"></button>
-      <section class="output-album-lightbox-card" role="dialog" aria-modal="true" aria-label="${isOutfit?"每日穿搭原图预览":"产出原图预览"}">
+      <section class="output-album-lightbox-card" role="dialog" aria-modal="true" aria-label="${esc(ariaTitle)}">
         <header>
           <div class="output-album-lightbox-head-copy">
-            <strong>${isOutfit?"每日穿搭图":"产出图片"}</strong>
+            <strong>${esc(headingTitle)}</strong>
             ${posChip}
-            <span class="output-album-lightbox-tag">${esc(albumActionLabel(meta.action))}</span>
+            ${isReference?refRoleTags:`${(meta.origin_kind==="group"||meta.origin_kind==="qzone")?`<span class="output-album-lightbox-origin is-${esc(meta.origin_kind)}">${esc(meta.origin_kind==="group"&&meta.origin_scope_id?groupScopeDisplayName(meta.origin_scope_id):albumOriginLabel(meta))}</span>`:""}
+            <span class="output-album-lightbox-tag">${esc(albumActionLabel(meta.action))}</span>`}
           </div>
           <div class="output-album-lightbox-head-actions">
             <button type="button" class="button small" data-output-native-action="album-zoom" aria-pressed="${albumZoomed}">${icon(albumZoomed?"minimize-2":"maximize-2")}<span>${albumZoomed?"适应画面":"1:1 细节"}</span></button>
@@ -684,10 +773,16 @@ window.CompanionOutputPage=(()=>{
               <code class="output-album-filename" title="${esc(filename)}">${esc(filename)}</code>
               <button type="button" class="output-album-copy" data-output-native-action="album-copy-name" data-output-filename="${esc(filename)}" aria-label="复制文件名">${icon(albumCopyFeedback==="已复制"?"check":"copy")}<span>${esc(albumCopyFeedback||"复制文件名")}</span></button>
             </div>
-            <small class="output-album-specs">${esc(specs||albumActionLabel(meta.action))}</small>
+            <small class="output-album-specs">${esc(specs||(isReference?"参考图":albumActionLabel(meta.action)))}</small>
+            ${refContextParts.length?`<small class="output-album-outfit-context">${esc(refContextParts.join(" · "))}</small>`:""}
             ${activities.length?`<small class="output-album-outfit-context">当日安排：${esc(activities.join("、"))}</small>`:""}
+            ${isOutfit&&generationPrompt?.positive?`<details class="output-album-prompt">
+              <summary>生图提示词</summary>
+              <pre>${esc(generationPrompt.positive)}</pre>
+              ${generationPrompt.negative?`<p>负向提示词</p><pre>${esc(generationPrompt.negative)}</pre>`:""}
+            </details>`:""}
           </div>
-          <div class="output-album-lightbox-foot-actions">${downloadControl}</div>
+          <div class="output-album-lightbox-foot-actions">${editRefControl}${downloadControl}</div>
         </footer>
       </section>`;
     if(wasClosed&&canAnimateLightbox(host)){
@@ -702,24 +797,47 @@ window.CompanionOutputPage=(()=>{
     const visible=filteredAlbumItems();
     if(!Number.isInteger(index)||index<0||index>=visible.length)return;
     const item=visible[index];
-    albumStandaloneItem=null;albumSelectedId=item.image_id;albumSelected=index;albumZoomed=false;albumCopyFeedback="";
+    externalLightboxItems=[];albumSelectedId=item.image_id;albumSelected=index;albumZoomed=false;albumCopyFeedback="";
     clearTimeout(albumCopyTimer);
     if(!getCachedFullImage(item.image_id))void loadFullAlbumImage(item);
     renderAlbumLightbox();
   }
-  function openLightbox(item){
-    if(!root?.isConnected||!item?.thumbnail)return false;
-    const imageId=typeof item.image_id==="string"&&item.image_id?item.image_id:`preview:${item.local_date||Date.now()}`;
-    const normalized={...item,image_id:imageId};
-    albumStandaloneItem=normalized;
-    albumSelectedId=imageId;albumSelected=0;albumZoomed=false;albumCopyFeedback="";
+  function normalizeExternalLightboxItem(item,index){
+    const imageId=typeof item.image_id==="string"&&item.image_id
+      ?item.image_id
+      :(item.asset_id?`ref:${item.asset_id}`:`preview:${item.local_date||Date.now()}-${index}`);
+    return {...item,image_id:imageId};
+  }
+  function openLightboxList(items,startIndex=0){
+    if(!root?.isConnected||!Array.isArray(items)||!items.length)return false;
+    const normalized=items.filter(item=>item&&item.thumbnail).map(normalizeExternalLightboxItem);
+    if(!normalized.length)return false;
+    const idx=Number.isInteger(startIndex)?Math.max(0,Math.min(normalized.length-1,startIndex)):0;
+    const active=normalized[idx];
+    externalLightboxItems=normalized;
+    albumSelectedId=active.image_id;albumSelected=idx;albumZoomed=false;albumCopyFeedback="";
     clearTimeout(albumCopyTimer);
-    if(normalized._albumEndpoint&&!getCachedFullImage(imageId))void loadFullAlbumImage(normalized);
+    if((active._imageEndpoint||active._albumEndpoint)&&!getCachedFullImage(active.image_id))void loadFullAlbumImage(active);
     renderAlbumLightbox();
     return true;
   }
+  function openLightbox(item){
+    if(!item?.thumbnail)return false;
+    return openLightboxList([item],0);
+  }
   function stepAlbum(delta){
-    if(albumStandaloneItem)return;
+    if(externalLightboxItems.length){
+      if(externalLightboxItems.length<=1)return;
+      const current=externalLightboxItems.findIndex(item=>item.image_id===albumSelectedId);
+      const next=Math.max(0,Math.min(externalLightboxItems.length-1,(current<0?0:current)+delta));
+      if(next===current)return;
+      const active=externalLightboxItems[next];
+      albumSelectedId=active.image_id;albumSelected=next;albumZoomed=false;albumCopyFeedback="";
+      clearTimeout(albumCopyTimer);
+      if((active._imageEndpoint||active._albumEndpoint)&&!getCachedFullImage(active.image_id))void loadFullAlbumImage(active);
+      renderAlbumLightbox();
+      return;
+    }
     const visible=filteredAlbumItems();
     if(!visible.length)return;
     const current=visible.findIndex(item=>item.image_id===albumSelectedId);
@@ -1079,12 +1197,143 @@ window.CompanionOutputPage=(()=>{
         ${test?`<div class="output-endpoint-result${test.status==="succeeded"?" is-ready":""}" role="status">${test.status==="succeeded"?"最近测试通过":test.status==="unknown"?"测试结果尚未确认":"测试未通过"} · ${Math.round(test.elapsed_ms||0)/1000} 秒${test.status!=="succeeded"?` · ${esc(test.error||"请核对接口配置")}`:""}</div>`:""}</article>`;
       }).join("")||'<div class="output-endpoint-empty">尚未添加在线生图端点</div>'}</div>${actions()}</section>`;
   }
+  function upscale(){
+    if(!draft)return "";
+    const item=draft.postprocess||{mode:"off",target_long_edge:2048,timeout_seconds:60,executable:"",models_dir:"",model:"realesrgan-x4plus"};
+    return `<section class="output-capability-card"><header><h2>可选本地放大</h2></header><p class="output-native-help">默认关闭，仅用于文生图。普通改图与蒙版改图保持原图；失败、超时或超出投递预算时保留原图。</p><div class="output-local-grid"><label class="output-native-field"><span>放大方式</span><select data-output-native-field="postprocess.mode"${busy?" disabled":""}>${options({off:"关闭",lanczos:"Lanczos 普通放大（非 AI）",ncnn:"Real-ESRGAN ncnn AI 超分"},item.mode)}</select></label>${field("目标长边（像素）","postprocess.target_long_edge",item.target_long_edge,"number",'min="1" max="4096" step="1"',"默认 2048，最大 4096；只放大，不缩小原图。")}${field("AI 等待秒数","postprocess.timeout_seconds",item.timeout_seconds,"number",'min="1" max="300" step="1"')}</div><p class="output-native-help">AI 模式需管理员手动安装 Real-ESRGAN-ncnn-vulkan CLI 及模型，不自动下载。需要可用的 Vulkan GPU；资源不可用时保留原图。</p><div class="output-endpoint-address">${field("CLI 可执行文件绝对路径","postprocess.executable",item.executable,"text")}${field("模型目录绝对路径","postprocess.models_dir",item.models_dir,"text")}</div><label class="output-native-field"><span>AI 模型</span><select data-output-native-field="postprocess.model"${busy?" disabled":""}>${options({"realesrgan-x4plus":"Real-ESRGAN x4plus（通用）","realesrgan-x4plus-anime":"Real-ESRGAN x4plus anime（插画）"},item.model)}</select></label>${actions()}</section>`;
+  }
+  function findNaiWeights(text){
+    if(typeof text!=="string"||!text.includes("::"))return [];
+    const found=[],re=/(?:^|[^\w])(-?\d+(?:\.\d+)?::(?:(?!::)[^\r\n])+::)/g;
+    let m;
+    while((m=re.exec(text))!==null){
+      const sample=m[1].trim();
+      if(sample&&!found.includes(sample)){found.push(sample.slice(0,90));if(found.length>=4)break;}
+    }
+    return found;
+  }
+  function comfyuiAppendWarnings(raw){
+    let workflows=raw;
+    if(typeof workflows==="string"){try{workflows=JSON.parse(workflows);}catch{return [];}}
+    if(!workflows||typeof workflows!=="object")return [];
+    const entries=(workflows.workflow&&workflows.mapping)?[["default",workflows]]:Object.entries(workflows);
+    const out=[];
+    for(const [op,cfg] of entries){
+      if(!cfg||typeof cfg!=="object")continue;
+      const graph=cfg.workflow,fields=cfg.mapping?.fields;
+      if(!graph||typeof graph!=="object"||!fields||typeof fields!=="object")continue;
+      for(const [slot,spec] of Object.entries(fields)){
+        if(!spec||spec.kind!=="prompt"||spec.mode!=="append"||String(slot).startsWith("negative_prompt"))continue;
+        const text=graph?.[String(spec.node_id)]?.inputs?.[String(spec.input_name)];
+        if(typeof text!=="string"||!text.trim())continue;
+        const trimmed=text.trim(),preview=trimmed.length>90?trimmed.slice(0,90)+"…":trimmed;
+        const nai=findNaiWeights(trimmed);
+        out.push(`工作流快照 ${op}.${slot}（节点 ${spec.node_id}.${spec.input_name}）为 append 模式且含 ${trimmed.length} 字内嵌文本（清理本地 JSON 文件不会同步更新此快照）：「${preview}」${nai.length?`；且含 NAI 权重语法（${nai.slice(0,2).join(", ")}）`:""}`);
+      }
+    }
+    return out;
+  }
+  function activeHasNonNaiBackend(){
+    if(!draft)return false;
+    const routes=[...(draft.operation_routes?.generate||[]),...(draft.operation_routes?.edit||[])];
+    if(routes.length)return routes.some(r=>r&&r!=="nai");
+    if(draft.backend&&draft.backend!=="nai")return Boolean(draft.comfyui?.base_url||draft.sd_webui?.base_url||draft.endpoints?.some(e=>e?.enabled));
+    return false;
+  }
+  function liveNaiWeightPreviewWarnings(){
+    if(!activeHasNonNaiBackend()||!root?.querySelector)return [];
+    const out=[];
+    for(const [field,label] of [["style_prompt","补充风格提示词 (style_prompt)"],["text2img_fixed_prompt","文生图固定提示词 (text2img_fixed_prompt)"]]){
+      const node=root.querySelector(`[data-wb-field="${field}"]`);
+      const samples=findNaiWeights(node?.value||"");
+      if(samples.length)out.push(`角色配置「${label}」检测到 NovelAI 权重语法（${samples.slice(0,3).join(", ")}），但当前路由包含非 NAI 后端；发送时会被原样拼接并影响画面。`);
+    }
+    return out;
+  }
   function local(){
     if(!draft)return "";
     return `<section class="output-capability-card"><header><h2>本地与工具后端</h2></header>${["comfyui","sd_webui"].map(name=>{
       const item=draft[name]||{};
-      return `<section class="output-local-editor"><header><h3>${BACKENDS[name]}</h3></header><div class="output-endpoint-address">${field("API 地址",name+".base_url",item.base_url||"","url")}${keyField(name,item)}</div><div class="output-local-grid">${field("等待秒数",name+".timeout_seconds",item.timeout_seconds||300,"number",'min="1" max="1800"')}</div><label class="output-native-field"><span>${name==="comfyui"?"文生图、普通改图与蒙版局部改图工作流（JSON）":"通用参数（JSON）"}</span><textarea rows="3" spellcheck="false" data-output-native-field="${name}.${name==="comfyui"?"workflows":"parameters"}"${busy?" disabled":""}>${esc(typeof item[name==="comfyui"?"workflows":"parameters"]==="string"?item[name==="comfyui"?"workflows":"parameters"]:JSON.stringify(item[name==="comfyui"?"workflows":"parameters"]||{},null,2))}</textarea>${name==="sd_webui"?'<small class="output-native-help">通用参数可在这里维护；文生图和改图的专属参数可在模型页分别覆盖。</small>':""}</label></section>`;
+      const urlPlaceholder=name==="comfyui"?"http://127.0.0.1:8188":"http://127.0.0.1:7860";
+      const appendWarnings=name==="comfyui"?comfyuiAppendWarnings(item.workflows):[];
+      return `<section class="output-local-editor"><header><h3>${BACKENDS[name]}</h3></header>${field("API 地址",name+".base_url",item.base_url||"","url",`placeholder="${urlPlaceholder}"`)}<div class="output-local-grid">${keyField(name,item)}${field("等待秒数",name+".timeout_seconds",item.timeout_seconds||300,"number",'min="1" max="1800"',"范围 1–1800 秒")}</div><label class="output-native-field"><span>${name==="comfyui"?"文生图、普通改图与蒙版局部改图工作流（JSON）":"通用参数（JSON）"}</span><textarea rows="3" spellcheck="false" data-output-native-field="${name}.${name==="comfyui"?"workflows":"parameters"}"${busy?" disabled":""}>${esc(typeof item[name==="comfyui"?"workflows":"parameters"]==="string"?item[name==="comfyui"?"workflows":"parameters"]:JSON.stringify(item[name==="comfyui"?"workflows":"parameters"]||{},null,2))}</textarea>${name==="sd_webui"?'<small class="output-native-help">通用参数可在这里维护；文生图和改图的专属参数可在模型页分别覆盖。</small>':""}</label>${appendWarnings.length?`<div class="output-config-unavailable" data-output-comfyui-append-warnings role="status">${appendWarnings.map(w=>`<div>${esc(w)}</div>`).join("")}</div>`:""}</section>`;
     }).join("")}${actions()}</section>`;
+  }
+  function captureStages(item){
+    const rows=[["工具生成的画面描述",item.model_prompt||""]];
+    if(item.negative_prompt)rows.push(["排除要求",item.negative_prompt]);
+    for(const [index,sub] of (item.submissions||[]).entries())rows.push([`第 ${index+1} 次提交 · ${sub.backend} · ${sub.boundary||""}`,sub.prompts]);
+    return rows;
+  }
+  function captureWarnings(item){
+    const messages=[];
+    const collect=list=>{if(!Array.isArray(list))return;for(const w of list){const msg=typeof w==="string"?w:w?.message;if(msg&&!messages.includes(msg))messages.push(msg);}};
+    collect(item?.warnings);
+    for(const sub of (item?.submissions||[]))collect(sub?.warnings);
+    return messages;
+  }
+  function renderPromptCaptures(){
+    const host=root?.querySelector("#outputPromptCaptureWorkspace");if(!host)return;
+    const items=promptCaptures?.items||[];
+    const sections=promptCaptureDetail?captureStages(promptCaptureDetail):[];
+    const detailWarnings=promptCaptureDetail?captureWarnings(promptCaptureDetail):[];
+    const previewWarnings=liveNaiWeightPreviewWarnings();
+    host.innerHTML=`<header><h2>完整提示词对照</h2><button class="button small" type="button" data-output-native-action="capture-refresh"${promptCaptureBusy?" disabled":""}>刷新记录</button></header>
+      <p class="output-native-help">开启后仅记录当前角色后续生图请求的完整提示词，保留最近 ${promptCaptures?.retention||40} 份。记录会脱敏且不保存图片载荷；提示词可能包含个人内容，请按需开启。</p>
+      ${previewWarnings.length?`<div class="output-config-unavailable" data-output-nai-weight-preview-warnings role="status">${previewWarnings.map(w=>`<div>${esc(w)}</div>`).join("")}</div>`:""}
+      <div class="output-native-actions"><button class="button small${promptCaptures?.enabled?"":" primary"}" type="button" data-output-native-action="capture-toggle"${promptCaptureBusy||!promptCaptures?" disabled":""}>${promptCaptures?.enabled?"关闭抓取":"开启抓取"}</button>${items.length?'<button class="button small" type="button" data-output-native-action="capture-clear"'+(promptCaptureBusy?' disabled':'')+'>清空当前角色记录</button>':''}<span>${promptCaptures?promptCaptures.enabled?"抓取已开启":"抓取已关闭":"正在读取抓取状态"}</span><span role="status">${esc(promptCaptureError||promptCaptureNotice)}</span></div>
+      <div class="output-capture-list">${items.map(item=>`<button class="button small" type="button" data-output-native-action="capture-open" data-capture-id="${esc(item.id)}" aria-pressed="${promptCaptureDetail?.id===item.id}"${promptCaptureBusy?" disabled":""}>${esc(formatClock(new Date(item.captured_at)))} · ${esc(item.backend||item.operation||"生图")} · ${item.submissions||0} 次提交${item.warning_count?` · ${item.warning_count} 条诊断提示`:""}</button>`).join("")||'<p class="output-native-help">还没有记录。开启抓取后执行一次生图，再刷新记录。</p>'}</div>
+      ${promptCaptureDetail?`${detailWarnings.length?`<div class="output-config-unavailable" data-output-capture-warnings role="status">${detailWarnings.map(w=>`<div>${esc(w)}</div>`).join("")}</div>`:""}<div class="output-native-actions"><button class="button small" type="button" data-output-native-action="capture-copy">复制完整对照</button><button class="button small" type="button" data-output-native-action="capture-download">下载 JSON</button></div>${sections.map(([label,value],index)=>`<details class="output-capture-section"${index===sections.length-1?" open":""}><summary>${esc(label)}</summary><textarea readonly rows="8" spellcheck="false" aria-label="${esc(label)}">${esc(typeof value==="string"?value:JSON.stringify(value,null,2))}</textarea></details>`).join("")}`:""}`;
+  }
+  async function loadPromptCaptures(){
+    if(promptCaptureBusy||!product()?.role()?.model_api)return;
+    const id=ticket,seq=++promptCaptureSeq;promptCaptureBusy=true;promptCaptureError="";renderPromptCaptures();
+    try{const data=await product().request("GET",promptCaptureEndpoint());if(!live(id)||seq!==promptCaptureSeq)return;promptCaptures=data;if(promptCaptureDetail&&!data.items?.some(item=>item.id===promptCaptureDetail.id))promptCaptureDetail=null;}
+    catch{if(live(id)&&seq===promptCaptureSeq)promptCaptureError="抓取入口不可用，请检查插件版本并刷新。";}
+    finally{if(live(id)&&seq===promptCaptureSeq){promptCaptureBusy=false;renderPromptCaptures();}}
+  }
+  async function togglePromptCapture(){
+    if(promptCaptureBusy||!promptCaptures)return;
+    const id=ticket,seq=++promptCaptureSeq;promptCaptureBusy=true;promptCaptureError="";renderPromptCaptures();
+    try{const data=await product().request("POST",promptCaptureEndpoint()+"/settings",{enabled:!promptCaptures.enabled});if(!live(id)||seq!==promptCaptureSeq)return;promptCaptures={...promptCaptures,...data};promptCaptureNotice=data.enabled?"已开启；后续生图会记录完整提示词":"已关闭；已有记录仍可查看";}
+    catch{if(live(id)&&seq===promptCaptureSeq)promptCaptureError="抓取开关未保存，请刷新核对。";}
+    finally{if(live(id)&&seq===promptCaptureSeq){promptCaptureBusy=false;renderPromptCaptures();}}
+  }
+  async function openPromptCapture(identifier){
+    if(promptCaptureBusy)return;
+    const id=ticket,seq=++promptCaptureSeq;promptCaptureBusy=true;promptCaptureError="";promptCaptureDetail=null;renderPromptCaptures();
+    try{const data=await product().request("POST",promptCaptureEndpoint()+"/detail",{id:identifier});if(live(id)&&seq===promptCaptureSeq)promptCaptureDetail=data;}
+    catch{if(live(id)&&seq===promptCaptureSeq)promptCaptureError="记录已过期或不属于当前角色，请刷新。";}
+    finally{if(live(id)&&seq===promptCaptureSeq){promptCaptureBusy=false;renderPromptCaptures();}}
+  }
+  async function clearPromptCaptures(){
+    if(promptCaptureBusy)return;
+    const id=ticket;
+    const confirmed=await window.CompanionConfirm?.({
+      title:"清空提示词记录",
+      message:"清空当前角色的所有提示词记录？此操作不可撤销。",
+      confirmText:"清空记录",
+      cancelText:"取消",
+      danger:true,
+    });
+    if(!live(id)||promptCaptureBusy)return;
+    if(confirmed==null){promptCaptureError="当前页面无法弹出确认框，未执行清空。";renderPromptCaptures();return;}
+    if(confirmed!==true)return;
+    const seq=++promptCaptureSeq;promptCaptureBusy=true;promptCaptureError="";renderPromptCaptures();
+    try{await product().request("POST",promptCaptureEndpoint()+"/clear",{});if(!live(id)||seq!==promptCaptureSeq)return;promptCaptureDetail=null;promptCaptureNotice="当前角色的抓取记录已清空";promptCaptures=await product().request("GET",promptCaptureEndpoint());}
+    catch{if(live(id)&&seq===promptCaptureSeq)promptCaptureError="记录未清除，请刷新核对。";}
+    finally{if(live(id)&&seq===promptCaptureSeq){promptCaptureBusy=false;renderPromptCaptures();}}
+  }
+  async function copyPromptCapture(){
+    if(!promptCaptureDetail)return;
+    const text=captureStages(promptCaptureDetail).map(([label,value])=>label+"\n"+(typeof value==="string"?value:JSON.stringify(value,null,2))).join("\n\n");
+    try{await navigator.clipboard.writeText(text);promptCaptureNotice="已复制完整对照";}catch{promptCaptureNotice="无法访问剪贴板，可下载 JSON";}
+    renderPromptCaptures();
+  }
+  function downloadPromptCapture(){
+    if(!promptCaptureDetail)return;
+    const blob=new Blob([JSON.stringify(promptCaptureDetail,null,2)],{type:"application/json;charset=utf-8"}),url=URL.createObjectURL(blob),link=document.createElement("a");
+    link.href=url;link.download=`image-prompt-${promptCaptureDetail.id}.json`;link.click();setTimeout(()=>URL.revokeObjectURL(url),1000);
   }
   function render(){
     if(!root?.isConnected)return;
@@ -1095,7 +1344,8 @@ window.CompanionOutputPage=(()=>{
       naiHost.innerHTML=naiHost.hidden?"":naiBackend();
     }
     if(queueHost)queueHost.innerHTML=queue();
-    if(localHost)localHost.innerHTML=local();
+    if(localHost)localHost.innerHTML=upscale()+local();
+    renderPromptCaptures();
     root.querySelectorAll("[data-output-native-notice]").forEach(host=>{host.textContent=notice;host.hidden=!notice;host.classList.toggle("is-error",bad);});
     renderScenePresets();
     renderAlbum();
@@ -1241,8 +1491,18 @@ window.CompanionOutputPage=(()=>{
     const target=event.target.closest("[data-output-native-action]");
     if(!target||!root?.contains(target)||target.disabled)return;
     const action=target.dataset.outputNativeAction,identifier=target.dataset.outputEndpoint;
+    if(action==="preview-open"){
+      if(albumItems.length)openAlbum(0);
+      return;
+    }
     if(busy&&!action.startsWith("album-")&&!['works-refresh','work-preview','work-head','work-candidate','work-adopt'].includes(action))return;
     if(action==="refresh"){refresh();return;}
+    if(action==="capture-refresh"){void loadPromptCaptures();return;}
+    if(action==="capture-toggle"){void togglePromptCapture();return;}
+    if(action==="capture-clear"){void clearPromptCaptures();return;}
+    if(action==="capture-open"){void openPromptCapture(target.dataset.captureId);return;}
+    if(action==="capture-copy"){void copyPromptCapture();return;}
+    if(action==="capture-download"){downloadPromptCapture();return;}
     if(action==="save"){save();return;}
     if(action==="test"){testEndpoint(identifier);return;}
     if(action==="reconnect"){reconnect();return;}
@@ -1298,6 +1558,31 @@ window.CompanionOutputPage=(()=>{
       if(ALBUM_FILTERS.some(([id])=>id===next)&&next!==albumFilter){albumFilter=next;albumSelectedIds.clear();albumAutoLoader?.reset?.();renderAlbum();}
       return;
     }
+    if(action==="album-origin"){
+      const next=target.dataset.outputAlbumOrigin||"all";
+      if(ALBUM_ORIGINS.some(([id])=>id===next)&&!albumLoading&&!albumBatchLoading&&(next!==albumOrigin||albumOriginScope)){
+        albumOrigin=next;
+        if(next!=="group")albumOriginScope="";
+        albumSelectedIds.clear();
+        albumItems=[];
+        albumCursor=null;
+        albumAutoLoader?.reset?.();
+        void loadAlbum(false);
+      }
+      return;
+    }
+    if(action==="album-origin-scope"){
+      const next=String(target.dataset.outputAlbumScope||"");
+      if(albumOrigin==="group"&&!albumLoading&&!albumBatchLoading&&next!==albumOriginScope){
+        albumOriginScope=next;
+        albumSelectedIds.clear();
+        albumItems=[];
+        albumCursor=null;
+        albumAutoLoader?.reset?.();
+        void loadAlbum(false);
+      }
+      return;
+    }
     if(action==="album-page-size"){
       const next=Number(target.dataset.outputAlbumSize);
       if(ALBUM_PAGE_SIZES.includes(next)&&next!==albumPageSize&&!albumLoading&&!albumBatchLoading){
@@ -1331,6 +1616,14 @@ window.CompanionOutputPage=(()=>{
     if(action==="album-download"){
       const item=currentLightboxItem();
       if(item)void downloadFullAlbumImage(item);
+      return;
+    }
+    if(action==="album-edit-ref"){
+      const item=currentLightboxItem();
+      const onEdit=item?._onEdit;
+      const assetId=item?.asset_id||"";
+      closeAlbumLightbox();
+      if(typeof onEdit==="function"&&assetId)onEdit(assetId);
       return;
     }
     if(!draft)return;
@@ -1370,9 +1663,9 @@ window.CompanionOutputPage=(()=>{
   function unmount(){
     ticket++;abort?.abort();abort=null;disconnectAlbumObserver();destroyAlbumAutoLoader();clearFullImageCache();clearTimeout(albumCopyTimer);albumCopyTimer=null;clearTimeout(albumLightboxCloseTimer);albumLightboxCloseTimer=null;
     root=null;draft=base=null;naiStatus=null;busy="";scope="";observation=null;observationBusy=false;observationSeq++;observationRefreshedAt="";sceneEditorOpen=false;sceneDraft=null;sceneSaving=false;
-    albumSources=[];albumItems=[];albumCursor=null;albumTotal=null;albumLoaded=false;albumLoading=false;albumBatchLoading=false;albumBatchStep=0;albumBatchTotal=0;albumError="";albumStandaloneItem=null;albumSelected=-1;albumSelectedId="";albumSelectedIds=new Set();albumNotice="";albumBusy="";albumFilter="all";albumZoomed=false;albumCopyFeedback="";
+    albumSources=[];albumItems=[];albumCursor=null;albumTotal=null;albumLoaded=false;albumLoading=false;albumBatchLoading=false;albumBatchStep=0;albumBatchTotal=0;albumError="";externalLightboxItems=[];albumSelected=-1;albumSelectedId="";albumSelectedIds=new Set();albumNotice="";albumBusy="";albumFilter="all";albumOrigin="all";albumOriginScope="";albumKnownGroupScopes=new Set();albumZoomed=false;albumCopyFeedback="";
     albumReferenceOpen=false;albumReferenceImageId="";albumReferenceLabel="";albumReferenceRoles=new Set(["identity"]);albumReferenceError="";
-    authoringStatus=null;
+    authoringStatus=null;promptCaptures=null;promptCaptureDetail=null;promptCaptureBusy=false;promptCaptureError="";promptCaptureNotice="";promptCaptureSeq++;
   }
   function mount(node){
     unmount();root=node;scope=product()?.scopeKey?.()||"";albumAutoLoad=window.CompanionAutoScroll?window.CompanionAutoScroll.isEnabled():true;works=[];worksLoaded=false;worksBusy=false;workSelection=null;authoringStatus=null;expanded=new Set();tests=new Map();testKeys=new Map();notice="";bad=false;observation=null;observationError="";observationRefreshedAt="";sceneError="";
@@ -1383,10 +1676,11 @@ window.CompanionOutputPage=(()=>{
     root.addEventListener("click",click,{signal:abort.signal});
     if(typeof window.addEventListener==="function")window.addEventListener("keydown",keydown,{signal:abort.signal});
     refresh();
+    void loadPromptCaptures();
     loadAlbum(false);
     refreshObservability();
     if(!root.querySelector("#output-panel-creation")?.hidden)showWorks();
   }
   function showWorks(){if(!worksLoaded)void loadWorks();}
-  return {mount,unmount,refresh,refreshAlbum:()=>loadAlbum(false),openLightbox,refreshObservability,showWorks,configUpdated:renderScenePresets};
+  return {mount,unmount,refresh,refreshAlbum:()=>loadAlbum(false),openLightbox,openLightboxList,refreshObservability,showWorks,configUpdated:renderScenePresets};
 })();

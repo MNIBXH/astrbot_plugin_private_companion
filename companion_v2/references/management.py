@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 from collections import OrderedDict
 from hashlib import sha256
+import inspect
 from io import BytesIO
 import json
 import os
@@ -76,7 +77,9 @@ ALBUM_THUMBNAIL_MEMORY_CAP = 512
 ALBUM_THUMBNAIL_DISK_CAP = 1024
 ALBUM_THUMBNAIL_DIRNAME = "album-thumbnails"
 THUMBNAIL_BYTES = 160 * 1024
-REFERENCE_THUMBNAIL_BYTES = 64 * 1024
+REFERENCE_THUMBNAIL_BYTES = 96 * 1024
+REFERENCE_THUMBNAIL_SIZE = 360
+REFERENCE_THUMBNAIL_QUALITY = 76
 THUMBNAIL_CACHE_MAX_ENTRIES = 256
 UPLOAD_MAX_BYTES = 12 * 1024 * 1024
 IMAGE_ROLES = tuple(role.value for role in ReferenceRole)
@@ -101,10 +104,11 @@ class _DailyOutfitDescriptor:
 
 class _DailyOutfitAlbumItem:
     __slots__ = ("image_id", "created_at", "action", "descriptor", "content",
-                 "local_date", "weather", "activities")
+                 "local_date", "weather", "activities", "generation_prompt",
+                 "origin_kind", "origin_scope_id")
 
     def __init__(self, *, image_id: str, created_at: str, action: str, descriptor, content: bytes,
-                 local_date: str = "", weather=None, activities=()):
+                 local_date: str = "", weather=None, activities=(), generation_prompt=None):
         self.image_id = image_id
         self.created_at = created_at
         self.action = action
@@ -113,6 +117,25 @@ class _DailyOutfitAlbumItem:
         self.local_date = local_date
         self.weather = weather
         self.activities = list(activities or ())
+        self.generation_prompt = generation_prompt
+        self.origin_kind = "daily_outfit"
+        self.origin_scope_id = ""
+
+
+ALBUM_ORIGIN_KINDS = frozenset({"all", "private", "group", "qzone", "daily_outfit"})
+
+
+def _call_with_supported_kwargs(func, *args, **kwargs):
+    side_effect = getattr(func, "side_effect", None)
+    sig_target = side_effect if callable(side_effect) else func
+    try:
+        params = inspect.signature(sig_target).parameters
+    except (TypeError, ValueError):
+        return func(*args, **kwargs)
+    if any(param.kind == inspect.Parameter.VAR_KEYWORD for param in params.values()):
+        return func(*args, **kwargs)
+    filtered = {key: value for key, value in kwargs.items() if key in params}
+    return func(*args, **filtered)
 
 
 def _build_daily_outfit_album_item(loaded: dict) -> _DailyOutfitAlbumItem:
@@ -145,6 +168,7 @@ def _build_daily_outfit_album_item(loaded: dict) -> _DailyOutfitAlbumItem:
         local_date=loaded.get("local_date") or "",
         weather=loaded.get("weather"),
         activities=loaded.get("activities") or (),
+        generation_prompt=loaded.get("generation_prompt"),
     )
 
 
@@ -285,6 +309,31 @@ def _clear_album_thumbnail_memory_cache() -> None:
 
 _THUMBNAIL_CACHE_LOCK = Lock()
 _THUMBNAIL_CACHE: OrderedDict[tuple[bytes, int, int, int, str | None], str] = OrderedDict()
+_DIMENSION_CACHE: OrderedDict[bytes, tuple[int, int]] = OrderedDict()
+
+
+def _image_dimensions(payload: bytes) -> tuple[int | None, int | None]:
+    """Return EXIF-oriented (width, height) for an image payload, LRU-cached by SHA-256."""
+    digest_bytes = sha256(payload).digest()
+    with _THUMBNAIL_CACHE_LOCK:
+        cached = _DIMENSION_CACHE.get(digest_bytes)
+        if cached is not None:
+            _DIMENSION_CACHE.move_to_end(digest_bytes)
+            return cached
+    try:
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", Image.DecompressionBombWarning)
+            with Image.open(BytesIO(payload)) as source:
+                oriented = ImageOps.exif_transpose(source)
+                width, height = int(oriented.width), int(oriented.height)
+    except (Image.DecompressionBombError, Image.DecompressionBombWarning, OSError, ValueError):
+        return (None, None)
+    with _THUMBNAIL_CACHE_LOCK:
+        _DIMENSION_CACHE[digest_bytes] = (width, height)
+        _DIMENSION_CACHE.move_to_end(digest_bytes)
+        while len(_DIMENSION_CACHE) > THUMBNAIL_CACHE_MAX_ENTRIES:
+            _DIMENSION_CACHE.popitem(last=False)
+    return (width, height)
 
 
 def _cached_thumbnail(
@@ -415,6 +464,10 @@ class ReferenceMaterialManagement:
             if asset.state is ReferenceState.ACTIVE:
                 payload = self.repository.get_payload(owner, asset.asset_id)
                 if payload is not None:
+                    width, height = _image_dimensions(payload)
+                    if width is not None and height is not None:
+                        view["width"] = width
+                        view["height"] = height
                     try:
                         view["thumbnail"] = self._thumbnail(payload, byte_limit=REFERENCE_THUMBNAIL_BYTES)
                     except TaskError as error:
@@ -443,16 +496,29 @@ class ReferenceMaterialManagement:
         }
 
     @staticmethod
-    def _thumbnail(payload, *, byte_limit, size=256):
-        return _cached_thumbnail(
-            payload,
-            size=size,
-            quality=68,
-            byte_limit=byte_limit,
-            alpha_bg="#f3f4f4",
-            error_code="reference_thumbnail_invalid",
-            error_message="a reference preview exceeds its image budget",
-        )
+    def _thumbnail(payload, *, byte_limit, size=REFERENCE_THUMBNAIL_SIZE):
+        try:
+            return _cached_thumbnail(
+                payload,
+                size=size,
+                quality=REFERENCE_THUMBNAIL_QUALITY,
+                byte_limit=byte_limit,
+                alpha_bg="#f3f4f4",
+                error_code="reference_thumbnail_invalid",
+                error_message="a reference preview exceeds its image budget",
+            )
+        except TaskError as error:
+            if error.code != "reference_thumbnail_invalid" or size <= 256:
+                raise
+            return _cached_thumbnail(
+                payload,
+                size=256,
+                quality=68,
+                byte_limit=byte_limit,
+                alpha_bg="#f3f4f4",
+                error_code="reference_thumbnail_invalid",
+                error_message="a reference preview exceeds its image budget",
+            )
 
     @staticmethod
     def _validate_upload(payload, declared_mime):
@@ -571,7 +637,10 @@ class ReferenceMaterialManagement:
             if loaded is None:
                 raise TaskError("generated_image_missing", "the selected album image is unavailable")
             return _build_daily_outfit_album_item(loaded)
-        return self.application.messages.generated_images.album_image(context, at, image_id)
+        return _call_with_supported_kwargs(
+            self.application.messages.generated_images.album_image,
+            context, at, image_id, include_groups=True,
+        )
 
     def export_album(self, operator, context, *, at, image_ids):
         identifiers = self._album_selection(image_ids)
@@ -616,8 +685,10 @@ class ReferenceMaterialManagement:
         seen_cursors = set()
         seen_ids = set()
         while True:
-            page = self.application.messages.generated_images.album_page(
-                context, at, limit=ALBUM_SYNC_PAGE_LIMIT, cursor=cursor)
+            page = _call_with_supported_kwargs(
+                self.application.messages.generated_images.album_page,
+                context, at, limit=ALBUM_SYNC_PAGE_LIMIT, cursor=cursor, include_groups=True,
+            )
             for item in page.get("items") or ():
                 image_id = getattr(item, "image_id", None)
                 if not image_id or image_id in hidden or image_id in seen_ids:
@@ -767,6 +838,8 @@ class ReferenceMaterialManagement:
             "size_bytes": len(item.content),
             "created_at": item.created_at,
             "action": item.action,
+            "origin_kind": getattr(item, "origin_kind", "private") or "private",
+            "origin_scope_id": getattr(item, "origin_scope_id", "") or "",
             "width": item.descriptor.width,
             "height": item.descriptor.height,
             "thumbnail": "data:image/jpeg;base64," + base64.b64encode(data).decode("ascii"),
@@ -782,14 +855,18 @@ class ReferenceMaterialManagement:
             entry["activities"] = list(activities)
         return entry
 
-    def _fetch_generated_album_visible(self, context, at, *, start_cursor, limit, hidden):
+    def _fetch_generated_album_visible(self, context, at, *, start_cursor, limit, hidden,
+                                       origin_kind=None, origin_scope_id=None):
         current_cursor = start_cursor
         seen_cursors = set()
         visible = []
         next_cursor = None
         for _ in range(8):
-            page = self.application.messages.generated_images.album_page(
-                context, at, limit=limit, cursor=current_cursor)
+            page = _call_with_supported_kwargs(
+                self.application.messages.generated_images.album_page,
+                context, at, limit=limit, cursor=current_cursor,
+                include_groups=True, origin_kind=origin_kind, origin_scope_id=origin_scope_id,
+            )
             next_cursor = page.get("next_cursor")
             visible = [item for item in page["items"] if item.image_id not in hidden]
             if visible or not next_cursor or next_cursor in seen_cursors:
@@ -798,21 +875,42 @@ class ReferenceMaterialManagement:
             current_cursor = next_cursor
         return visible, next_cursor
 
-    def album(self, operator, context, *, at, cursor=None, limit=ALBUM_LIMIT):
+    def album(self, operator, context, *, at, cursor=None, limit=ALBUM_LIMIT,
+              origin_kind=None, origin_scope_id=None):
         owner = self._admit(operator, context, at)
         if type(limit) is not int or isinstance(limit, bool) or not 1 <= limit <= ALBUM_MAX_LIMIT:
             raise TaskError("generated_album_limit_invalid", "the album page size is outside its bounds")
+        if origin_kind is not None:
+            if type(origin_kind) is not str or origin_kind not in ALBUM_ORIGIN_KINDS:
+                raise TaskError("generated_album_filter_invalid", "unsupported album origin filter")
+            normalized_kind = None if origin_kind == "all" else origin_kind
+        else:
+            normalized_kind = None
+        if origin_scope_id is not None:
+            if (type(origin_scope_id) is not str or len(origin_scope_id) > 128
+                    or origin_scope_id != origin_scope_id.strip()
+                    or any(ord(ch) < 32 for ch in origin_scope_id)):
+                raise TaskError("generated_album_filter_invalid", "invalid album origin scope filter")
+            normalized_scope = origin_scope_id or None
+        else:
+            normalized_scope = None
         hidden = self._hidden_album_ids(context)
-        outfit_records = list_daily_outfit_records(self.runtime, owner, hidden_ids=hidden)
+        include_outfits = normalized_kind in (None, "daily_outfit") and normalized_scope is None
+        outfit_records = list_daily_outfit_records(self.runtime, owner, hidden_ids=hidden) if include_outfits else []
         gen_cursor, gen_done, outfit_offset, gen_skip, saved_gen_limit, is_merged = _decode_merged_album_cursor(cursor)
 
         if not outfit_records and not is_merged:
             visible, next_cursor = self._fetch_generated_album_visible(
-                context, at, start_cursor=cursor, limit=limit, hidden=hidden)
+                context, at, start_cursor=cursor, limit=limit, hidden=hidden,
+                origin_kind=normalized_kind, origin_scope_id=normalized_scope,
+            )
             items = [self._format_album_entry(item) for item in visible]
             counter = getattr(self.application.messages.generated_images, "album_count", None)
             if callable(counter):
-                counted = counter(context, at, hidden_ids=hidden)
+                counted = _call_with_supported_kwargs(
+                    counter, context, at, hidden_ids=hidden,
+                    include_groups=True, origin_kind=normalized_kind, origin_scope_id=normalized_scope,
+                )
                 total = max(counted, len(items)) if (type(counted) is int and counted >= 0) else None
             else:
                 total = len(items) if (cursor is None and next_cursor is None) else None
@@ -824,7 +922,9 @@ class ReferenceMaterialManagement:
         seen_refill = set()
         if not gen_done:
             gen_raw, gen_next = self._fetch_generated_album_visible(
-                context, at, start_cursor=gen_cursor, limit=fetch_limit, hidden=hidden)
+                context, at, start_cursor=gen_cursor, limit=fetch_limit, hidden=hidden,
+                origin_kind=normalized_kind, origin_scope_id=normalized_scope,
+            )
             if gen_skip >= len(gen_raw):
                 if gen_next and gen_next not in seen_refill:
                     seen_refill.add(gen_next)
@@ -832,7 +932,9 @@ class ReferenceMaterialManagement:
                     gen_skip = 0
                     fetch_limit = limit
                     gen_raw, gen_next = self._fetch_generated_album_visible(
-                        context, at, start_cursor=gen_cursor, limit=fetch_limit, hidden=hidden)
+                        context, at, start_cursor=gen_cursor, limit=fetch_limit, hidden=hidden,
+                        origin_kind=normalized_kind, origin_scope_id=normalized_scope,
+                    )
                 else:
                     gen_done = True
                     gen_raw = []
@@ -850,7 +952,9 @@ class ReferenceMaterialManagement:
                     gen_skip = 0
                     fetch_limit = limit
                     gen_raw, gen_next = self._fetch_generated_album_visible(
-                        context, at, start_cursor=gen_cursor, limit=fetch_limit, hidden=hidden)
+                        context, at, start_cursor=gen_cursor, limit=fetch_limit, hidden=hidden,
+                        origin_kind=normalized_kind, origin_scope_id=normalized_scope,
+                    )
                     gi = 0
                 else:
                     gen_done = True
@@ -914,7 +1018,10 @@ class ReferenceMaterialManagement:
         )
         counter = getattr(self.application.messages.generated_images, "album_count", None)
         if callable(counter):
-            counted = counter(context, at, hidden_ids=hidden)
+            counted = _call_with_supported_kwargs(
+                counter, context, at, hidden_ids=hidden,
+                include_groups=True, origin_kind=normalized_kind, origin_scope_id=normalized_scope,
+            )
             if type(counted) is int and counted >= 0:
                 total = max(counted + len(outfit_records), len(items))
             else:
@@ -946,6 +1053,8 @@ class ReferenceMaterialManagement:
             "size_bytes": len(payload),
             "created_at": item.created_at,
             "action": item.action,
+            "origin_kind": getattr(item, "origin_kind", "private") or "private",
+            "origin_scope_id": getattr(item, "origin_scope_id", "") or "",
             "data_url": f"data:{mime_type};base64," + base64.b64encode(payload).decode("ascii"),
         }
         local_date = getattr(item, "local_date", "")
@@ -957,7 +1066,47 @@ class ReferenceMaterialManagement:
         activities = getattr(item, "activities", None)
         if isinstance(activities, list) and activities:
             response["activities"] = list(activities)
+        generation_prompt = getattr(item, "generation_prompt", None)
+        if isinstance(generation_prompt, dict):
+            response["generation_prompt"] = generation_prompt
         return response
+
+    def reference_image(self, operator, context, *, at, asset_id):
+        """Read one full-resolution role-owned reference image for the Lightbox viewer."""
+        owner = self._admit(operator, context, at)
+        if type(asset_id) is not str or not 1 <= len(asset_id) <= 180:
+            raise TaskError("reference_asset_missing", "select one active reference image from this role")
+        asset = self.repository.get(owner, asset_id)
+        if asset is None or asset.state is not ReferenceState.ACTIVE:
+            raise TaskError("reference_asset_missing", "the selected reference image is unavailable")
+        payload = self.repository.get_payload(owner, asset.asset_id)
+        if not isinstance(payload, bytes) or not payload or len(payload) > MAX_ASSET_BYTES:
+            raise TaskError("reference_asset_missing", "the selected reference image is unavailable")
+        mime_type = self._resolve_album_mime_type(payload, asset.mime_type)
+        width, height = _image_dimensions(payload)
+        ext = {
+            "image/png": ".png",
+            "image/jpeg": ".jpg",
+            "image/webp": ".webp",
+            "image/gif": ".gif",
+        }.get(mime_type, ".png")
+        safe_label = re.sub(r'[\\/:*?"<>|\x00-\x1f]+', "_", (asset.label or "").strip()).strip(" .")[:80]
+        filename = f"{safe_label or asset.asset_id}{ext}"
+        return {
+            "asset_id": asset.asset_id,
+            "label": asset.label,
+            "filename": filename,
+            "mime_type": mime_type,
+            "width": width,
+            "height": height,
+            "size_bytes": len(payload),
+            "roles": self.repository.roles_of(owner, asset.asset_id),
+            "usage": self.repository.usage_of(owner, asset.asset_id),
+            "revision": asset.revision,
+            "created_at": asset.created_at.isoformat() if asset.created_at else None,
+            "updated_at": asset.updated_at.isoformat() if asset.updated_at else None,
+            "data_url": f"data:{mime_type};base64," + base64.b64encode(payload).decode("ascii"),
+        }
 
     @staticmethod
     def _operation_key(value):

@@ -29,8 +29,17 @@ from .foreground import (
 )
 from .date_context import ALMANAC_INSTRUCTION, CALENDAR_INSTRUCTION, project_local_date
 from .busy_gate import BUSY_DELAY_INSTRUCTION
-from .perception_settings import (DEFAULTS as PERCEPTION_DEFAULTS, life_context_options, sent_history_options,
-    validate_snapshot as validate_perception_snapshot)
+from .perception_settings import (
+    DEFAULTS as PERCEPTION_DEFAULTS,
+    awareness_context_options,
+    growth_context_options,
+    life_context_options,
+    open_items_context_options,
+    relationship_context_options,
+    self_review_context_options,
+    sent_history_options,
+    validate_snapshot as validate_perception_snapshot,
+)
 from .reply_settings import validate as validate_reply_settings
 from .models import InboundConversationEvent
 from . import debounce_log
@@ -194,6 +203,10 @@ class ConversationMessages:
         self.role_growth_context = role_growth
         self.role_self_review_context = role_self_review
         self.expression_style_context = expression_style
+        # When trailing ``<pc_meta>`` is active, defer regex expression feedback
+        # scoring to post-LLM so playful banter never fires premature strikes or
+        # deletes the pending feedback window before the Main LLM runs.
+        self.trailing_meta_active = True
         self.reference_materials = reference_materials
         self.role_state_context = ConversationStateContext(role_state, calendar=calendar) if role_state is not None else None
         if memory is not None:
@@ -280,7 +293,7 @@ class ConversationMessages:
 
     @outcome
     def accept(self, context: TaskContext, event: InboundConversationEvent, *, role_instruction: str,
-               batch_id: str | None = None) -> str:
+               batch_id: str | None = None, defer_expression_feedback: bool | None = None) -> str:
         if not isinstance(role_instruction, str) or len(role_instruction) > 65536:
             raise ValueError("role instruction must be bounded text")
         # The optional derived decisions stay outside the intake transaction so
@@ -312,7 +325,12 @@ class ConversationMessages:
             record = self._read_source(event.source, context, event.capability, self.tasks.now())
             if record.content_hash != event.input_hash:
                 raise TaskError("message_input_changed", "input hash must match its governed source")
-            if self.expression_style_context is not None:
+            defer_feedback = (
+                bool(getattr(self, "trailing_meta_active", False))
+                if defer_expression_feedback is None
+                else bool(defer_expression_feedback)
+            )
+            if self.expression_style_context is not None and not defer_feedback:
                 connection.execute("SAVEPOINT expression_feedback_intake")
                 try:
                     self.expression_style_context.consume_feedback(connection, context=context,
@@ -697,8 +715,11 @@ class ConversationMessages:
         if any(item.state is ContributionState.READY for item in open_item_materials):
             request = replace(request, instruction=request.instruction + "\n" + OPEN_ITEMS_INSTRUCTION)
         if state_materials:
-            request = replace(request, instruction=request.instruction + "\n" + STATE_INSTRUCTION
-                              + self.role_state_context.instruction(state_materials))
+            from companion_v2.system_prompts.context import SystemPromptContext
+            cycle_guidance = SystemPromptContext(self.runtime).overrides(context).get("reply_cycle")
+            state_base = self.role_state_context.base_instruction(state_materials)
+            request = replace(request, instruction=request.instruction + "\n" + state_base
+                              + self.role_state_context.instruction(state_materials, cycle_guidance=cycle_guidance))
         if isinstance(saved, dict) and saved.get("busy_delay") is True:
             request = replace(request, instruction=request.instruction + "\n" + BUSY_DELAY_INSTRUCTION)
         if knowledge_materials:
@@ -834,13 +855,6 @@ class ConversationMessages:
             task_id = "generate-" + batch_id
             saved = {"inputs": [item["event_key"] for item in inputs], "materials": material_refs}
             saved["person_card"] = self.acquaintance.capture(context, self.tasks.now())
-            if (self.cross_window_context is not None
-                    and context.scope.kind in (ScopeKind.PRIVATE, ScopeKind.GROUP)):
-                try:
-                    saved["cross_window"] = self.cross_window_context.capture(
-                        context, self.tasks.now(), current_text=current_text, input_at=events[0].received_at)
-                except Exception as error:
-                    logger.warning("V2 cross-window snapshot failed: %s", type(error).__name__)
             profile_snapshot = self.role_profile_context.capture(context, self.tasks.now())
             if profile_snapshot is not None:
                 saved["role_profile"] = profile_snapshot
@@ -871,6 +885,14 @@ class ConversationMessages:
                         },
                         "configuration_token": contact_snapshot.unwrap().resolution_token,
                     }
+            if (self.cross_window_context is not None
+                    and context.scope.kind in (ScopeKind.PRIVATE, ScopeKind.GROUP)):
+                try:
+                    saved["cross_window"] = self.cross_window_context.capture(
+                        context, self.tasks.now(), current_text=current_text, input_at=events[0].received_at,
+                        **awareness_context_options(perception_values, non_default_only=True))
+                except Exception as error:
+                    logger.warning("V2 cross-window snapshot failed: %s", type(error).__name__)
             if context.scope.kind is ScopeKind.GROUP:
                 saved["group_context"] = self.group_context.capture(
                     context, batch_id, self.tasks.now(), max_age_hours=group_context_max_age_hours
@@ -879,7 +901,9 @@ class ConversationMessages:
                 saved["group_network"] = self.group_network.capture(context, events, at=self.tasks.now())
             private = context.scope.kind is ScopeKind.PRIVATE
             if private and self.relationship_context is not None:
-                saved["relationship_context"] = self.relationship_context.capture(context, self.tasks.now())
+                saved["relationship_context"] = self.relationship_context.capture(
+                    context, self.tasks.now(),
+                    **relationship_context_options(perception_values, non_default_only=True))
             if private and self.memory_context is not None:
                 references = tuple(source_from_document(json.loads(item["event_json"])["source"]) for item in inputs)
                 saved["memory_context"] = self.memory_context.capture(context, batch_id, references, deadline_at)
@@ -887,16 +911,22 @@ class ConversationMessages:
                 saved["life_context"] = self.life_context.capture(
                     context, self.tasks.now(), **life_context_options(perception_values))
             if private and self.role_growth_context is not None:
-                saved["role_growth"] = self.role_growth_context.capture(context, self.tasks.now())
+                saved["role_growth"] = self.role_growth_context.capture(
+                    context, self.tasks.now(),
+                    **growth_context_options(perception_values, non_default_only=True))
             if private and self.role_self_review_context is not None:
-                saved["role_self_review"] = self.role_self_review_context.capture(context, self.tasks.now())
+                saved["role_self_review"] = self.role_self_review_context.capture(
+                    context, self.tasks.now(),
+                    **self_review_context_options(perception_values, non_default_only=True))
             if self.expression_style_context is not None and style_policy is not None:
                 saved["expression_style"] = self.expression_style_context.capture(
                     context, self.tasks.now(), policy=style_policy)
             if private and self.role_state_context is not None:
                 saved["role_state"] = self.role_state_context.capture(context, self.tasks.now())
             if private and self.open_items_context is not None:
-                saved["open_items"] = self.open_items_context.capture(context, self.tasks.now())
+                saved["open_items"] = self.open_items_context.capture(
+                    context, self.tasks.now(),
+                    **open_items_context_options(perception_values, non_default_only=True))
             if private and self.background_history is not None:
                 history_at = self.tasks.now()
                 saved["background_history"] = self.background_history.capture(

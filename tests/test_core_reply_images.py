@@ -269,17 +269,21 @@ class CoreReplyImagesTests(NativeImageFixture, HostFixture, unittest.IsolatedAsy
         self.assertIn("连贯的自然语言", request.system_prompt)
         self.assertIn(native_tool_name("image.generate"), request.system_prompt)
         self.assertIn("send_message_to_user", request.system_prompt)
+        self.assertIn("生成成功与已经发给对方是两个步骤", request.system_prompt)
         tool = request.func_tool.get_tool(native_tool_name("image.generate"))
-        self.assertIn("生成成功本身不代表已发送", tool.description)
-        self.assertIn("selfie", tool.parameters["properties"]["prompt"]["description"])
+        self.assertIn("从零生成", tool.description)
+        self.assertIn("规则见系统提示", tool.parameters["properties"]["prompt"]["description"])
         original = next(spec for spec in self.app.tools.external.catalog_for(self.context) if spec.action == "image.generate")
-        self.assertNotIn("生成成功本身不代表已发送", original.description)
+        self.assertNotEqual(original.description, tool.description)
         self.assertEqual(json.loads(original.parameters_json)["properties"]["prompt"], {"type": "string"})
         result = await self.call(event, request, "image.generate", {"prompt": "selfie，在书桌边穿着家居服"}, "selfie")
         self.result(result, "red")
         invocation = self.image_backend.calls[0][0]
-        self.assertEqual(invocation.envelope["image_prompt"], {
-            "positive": "角色一致性\nanime illustration\nselfie，在书桌边穿着家居服", "negative": "错误人物"})
+        prompt = invocation.envelope["image_prompt"]
+        text, _, scene = prompt["positive"].partition("\n\n")
+        self.assertEqual(text, "角色一致性\nanime illustration\nselfie，在书桌边穿着家居服")
+        self.assertIn("当前拍摄时段", scene)
+        self.assertEqual(prompt["negative"], "错误人物")
         self.assert_no_reply_work(event)
 
     async def test_generate_then_edit_saved_artifact_returns_native_mcp_original_without_independent_send(self):
@@ -650,18 +654,63 @@ class CoreReplyImagesTests(NativeImageFixture, HostFixture, unittest.IsolatedAsy
 
         event, request = self.prepare("native-edit-empty-artifact")
         tool = request.func_tool.get_tool(native_tool_name("image.edit"))
-        self.assertIn("省略此字段", tool.parameters["properties"]["artifact_id"]["description"])
+        self.assertIn("非产物编辑时省略", tool.parameters["properties"]["artifact_id"]["description"])
         arguments = {"prompt": "保留角色身份，背景改为蓝色", "artifact_id": "",
                      "reference_ids": ["saved-identity"], "reference_indices": [],
                      "reference_roles": ["identity"]}
         received = await self.call(event, request, "image.edit", arguments, "empty-artifact")
         self.result(received, "blue")
         invocation, references = self.image_backend.calls[0]
-        self.assertEqual(invocation.envelope["arguments"], arguments)
-        self.assertEqual(invocation.envelope["arguments_hash"], digest(arguments))
+        submitted = invocation.envelope["arguments"]
+        prompt, _, scene = submitted["prompt"].partition("\n\n")
+        self.assertEqual({**submitted, "prompt": prompt}, arguments)
+        self.assertIn("当前拍摄时段", scene)
+        self.assertEqual(invocation.envelope["arguments_hash"], digest(submitted))
         self.assertEqual(len(references), 1)
         self.assertEqual((references[0].role, references[0].data), ("identity", payload))
         self.assert_no_reply_work(event)
+
+    async def test_default_base_identity_upload_and_explicit_opt_out(self):
+        from companion_v2.references.usage import default_usage
+        config = ReferenceConfigurationOwner(self.runtime)
+        config.write(reference_target(self.context), reference_fields(),
+            changes={REFERENCE_GROUP + ".enabled": True}, reset=(),
+            expected_revision=0, observed_at=self.clock.now())
+        payload = image_bytes("purple")
+        asset = ReferenceAsset("base-identity", ReferenceKind.REFERENCE_IMAGE,
+            ReferenceRole.IDENTITY, ContentDigest(hashlib.sha256(payload).hexdigest()),
+            len(payload), "image/png", "role-reference:test:base-identity",
+            ReferenceSource.OPERATOR, created_at=self.clock.now())
+        repository = ReferenceAssetRepository(self.runtime)
+        owner = reference_owner_key(self.context)
+        repository.put(owner, asset, created_at=self.clock.now(), payload=payload)
+        repository.update_registration(owner, asset.asset_id, label="基础图",
+            roles=(ReferenceRole.IDENTITY,), expected_revision=asset.revision,
+            updated_at=self.clock.now(), usage={**default_usage(), "base_identity": True})
+        event, request = self.prepare("native-base-default", text="来张角色自拍")
+        received = await self.call(event, request, "image.generate", {"prompt": "角色自拍"}, "default-base")
+        self.assertIsInstance(received, CallToolResult, received)
+        self.assertEqual(json.loads(received.content[0].text)["state"], "succeeded")
+        invocation, references = self.image_backend.calls[0]
+        self.assertEqual(invocation.operation, "edit")
+        self.assertEqual([(reference.role, reference.data) for reference in references], [("identity", payload)])
+        replay = await self.call(event, request, "image.generate", {"prompt": "角色自拍"}, "default-base")
+        self.assertEqual(replay.content, received.content)
+        self.assertEqual(len(self.image_backend.calls), 1)
+        event, request = self.prepare("native-base-skip", text="不用人设图画一个新人物")
+        received = await self.call(event, request, "image.generate",
+            {"prompt": "一个新人物", "use_identity_reference": False}, "skip-base")
+        self.assertEqual(json.loads(received.content[0].text)["state"], "succeeded")
+        invocation, references = self.image_backend.calls[1]
+        self.assertEqual(invocation.operation, "generate")
+        self.assertEqual(references, ())
+        self.assertFalse(invocation.envelope["image_intent"]["allow_fallback_references"])
+        conflict = await self.call(event, request, "image.edit",
+            {"prompt": "no identity", "use_identity_reference": False,
+             "reference_ids": ["base-identity"], "reference_indices": []}, "skip-conflict")
+        conflict = json.loads(conflict) if isinstance(conflict, str) else json.loads(conflict.content[0].text)
+        self.assertEqual(conflict["state"], "failed")
+        self.assertEqual(len(self.image_backend.calls), 2)
 
     async def test_mask_edit_receives_original_input_and_mask_through_native_references(self):
         mask = PILImage.new("RGB", (3, 2), "black")
