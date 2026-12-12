@@ -1,26 +1,58 @@
 """Core-only, versioned management of one original private role and participant."""
 
+from copy import deepcopy
 from dataclasses import replace
 from datetime import date
 import json
+import re
 
-from companion_v2.execution.models import TaskError, digest, require
+from companion_v2.execution.models import TaskError, digest, encode, require
 from companion_v2.foundation.outcome import Outcome
 from companion_v2.foundation.refs import OperationRef, RoleOwnerRef, ScopeKind, SourceRef, VersionRef
 from companion_v2.identity_policy.models import AuthorizationTier, GrantState
 from companion_v2.identity_policy.object_access import ObjectAccessPolicy
-from companion_v2.sources.dependencies import active_validation_batch, validation_batch
+from companion_v2.sources.dependencies import (
+    active_validation_batch,
+    prefetch_sources_in_batch,
+    validation_batch,
+)
 from companion_v2.sources.models import SourceRecord
 from companion_v2.storage.models import OperationState
+from companion_v2.storage.read_cache import cached_dual_read, mutate_table
 from companion_v2.storage.repositories import OperationRepository
 from companion_v2.role_work.models import (RoleActivity, RoleActivityState as State, RoleArtifact,
     RoleArtifactKind, RoleArtifactJournalMeaning)
 from companion_v2.role_work.work_models import RoleWorkSpec
 from companion_v2.role_work.journal import codec
 from companion_v2.role_work.journal.models import (DreamRecall, JournalContext, JournalDraft, JournalKey,
-    JournalKind, JournalOrigin, JournalState)
+    JournalKind, JournalOrigin, JournalRef, JournalState)
 
 from .configuration import DEFAULTS, GROUP, OWNER as CONFIGURATION_OWNER, target_for, values
+
+
+_LIFE_STATUS_TABLES = frozenset({
+    "role_journals",
+    "role_journal_derivatives",
+    "role_activities",
+    "role_activity_revisions",
+    "role_artifacts",
+    "operations",
+    mutate_table("sources"),
+    "source_dependencies",
+    "identity_policy_metadata",
+    "identity_bindings",
+    "identity_grants",
+    "role_bindings",
+    "object_policy_metadata",
+    "subject_access_tiers",
+    "access_objects",
+    "object_access_shares",
+    "conversation_inputs",
+    "conversation_batches",
+    "conversation_native_observations",
+    "runtime_metadata",
+})
+_LIFE_STATUS_CACHE_BUCKET_SECONDS = 15
 
 
 class RoleLifeManagement:
@@ -118,10 +150,16 @@ class RoleLifeManagement:
         data = {"kind": key.kind.value, "local_date": key.local_date, "revision": head.revision,
                 "state": head.state.value, "body": None, "afterglow": None, "recall": None,
                 "summary": None, "dream_fragments": [], "unavailable_reason": None,
+                "unavailable_details": {}, "dependent_journals": [],
                 "view_token": self.token(operator, access, entry_key, head.revision)}
         if head.state is JournalState.ACTIVE:
             try:
-                entry = journal.get(key, observed_at=now)
+                entry = journal.get_for_audience(
+                    key,
+                    scope=self.context.scope,
+                    recipient=self.context.actor.subject,
+                    observed_at=now,
+                )
                 for source in entry.draft.sources:
                     require(journal.sources.validate_reference_for_audience(source,
                         recipient=self.context.actor.subject, observed_at=now))
@@ -132,23 +170,118 @@ class RoleLifeManagement:
                     data.update(summary=derived.material.summary, dream_fragments=derived.material.dream_fragments)
             except TaskError as error:
                 data["unavailable_reason"] = error.code
+                data["unavailable_details"] = error.details
+                if error.code == "journal_dependency_changed":
+                    pending = journal.preview_dependency_realign(
+                        key, scope=self.context.scope, recipient=self.context.actor.subject, observed_at=now,
+                    )
+                    if pending:
+                        data["unavailable_details"] = {**error.details, "realign_token": pending}
         return data
 
-    def status(self, operator, *, before=None, after_activity=None, after_reading=None, after_sleep=None):
+    def _journal_dependency_index(self):
+        rows = self.runtime.read_all(
+            """SELECT * FROM role_journals WHERE owner_key = ? AND state = 'active'
+               AND json_extract(context_json, '$.scope') = json(?)""",
+            (digest(self.owner), encode(self.context.scope)),
+        )
+        children = {}
+        for row in rows:
+            try:
+                entry = codec.entry_from_row(row)
+            except (AttributeError, KeyError, TypeError, ValueError):
+                continue
+            if entry.draft.context.scope != self.context.scope:
+                continue
+            for dependency in entry.draft.journals:
+                children.setdefault(dependency, set()).add(entry.reference)
+        return children
+
+    @staticmethod
+    def _journal_dependents(reference, children):
+        descendants = set()
+        pending = [reference]
+        while pending:
+            current = pending.pop()
+            for child in children.get(current, ()):
+                if child not in descendants and child != reference:
+                    descendants.add(child)
+                    pending.append(child)
+        keys = (item.key for item in descendants)
+        return [
+            {"kind": item.kind.value, "local_date": item.local_date}
+            for item in sorted(keys, key=lambda item: (item.local_date, item.kind.value))
+        ]
+
+    @staticmethod
+    def _reading_shelf(groups, page):
+        # A single import can span more than the legacy 30-activity cursor.
+        # Source identity, not the display title, determines membership.
+        books = sorted(groups.values(), key=lambda parts: parts[0].started_at, reverse=True)
+        per_page = 3
+        pages = max(1, (len(books) + per_page - 1) // per_page)
+        page = min(page, pages)
+        start = (page - 1) * per_page
+        titles = [re.sub(r" · \d+–\d+ / \d+ 字符$", "", parts[0].description) for parts in books]
+        visible, cards = [], []
+        for index, parts in enumerate(books[start:start + per_page], start):
+            parts.sort(key=lambda a: (a.work.start_offset or 0, a.activity_id))
+            visible.extend(parts)
+            cards.append({"title": titles[index], "parts": [a.activity_id for a in parts]})
+        return visible, {"page": page, "pages": pages, "titles": titles, "books": cards}
+
+    def status(self, operator, *, before=None, after_activity=None, after_reading=None, after_sleep=None,
+               reading_page=None):
         access = self.authorize(operator)
         # Cursor pages include unavailable/deleted records; a damaged source never hides the rest of the archive.
         if before is not None:
             date.fromisoformat(before)
+        if reading_page is not None and (type(reading_page) is not int or reading_page < 1 or after_reading):
+            raise ValueError("invalid reading page")
         for cursor_value in (after_activity, after_reading, after_sleep):
             if cursor_value is not None and (not isinstance(cursor_value, str) or len(cursor_value) > 512):
                 raise ValueError("invalid activity cursor")
         now = self.app.now()
-        with self.runtime.read_snapshot(), validation_batch(self.runtime, now):
-            return self._status_in_snapshot(operator, access, now, before=before, after_activity=after_activity,
-                                            after_reading=after_reading, after_sleep=after_sleep)
+        if self.life._workers or self.life.results:
+            with self.runtime.read_snapshot(), validation_batch(self.runtime, now):
+                return self._status_in_snapshot(operator, access, now, before=before, after_activity=after_activity,
+                                                after_reading=after_reading, after_sleep=after_sleep, reading_page=reading_page)
+        daily = self.app.journal_schedule._schedules.get(self.life.schedule_id)
+        daily_next = daily.next_at.isoformat() if daily else None
+        cache_key = (
+            "role_life.status",
+            self.context.key,
+            operator.subject.subject_id,
+            access.policy_revision,
+            before,
+            after_activity,
+            after_reading,
+            reading_page,
+            after_sleep,
+            self.app.state,
+            self.life.failure_code,
+            daily_next,
+            self.life.next_reading_at,
+            int(now.timestamp() // _LIFE_STATUS_CACHE_BUCKET_SECONDS),
+        )
+
+        def _load_status():
+            with self.runtime.read_snapshot(), validation_batch(self.runtime, now):
+                return self._status_in_snapshot(operator, access, now, before=before, after_activity=after_activity,
+                                                after_reading=after_reading, after_sleep=after_sleep, reading_page=reading_page)
+
+        return deepcopy(
+            cached_dual_read(
+                self.runtime,
+                cache_key,
+                _LIFE_STATUS_TABLES,
+                _load_status,
+                singleflight=True,
+            )
+        )
 
     def _status_in_snapshot(self, operator, access, now, *, before=None, after_activity=None,
-                            after_reading=None, after_sleep=None):
+                            after_reading=None, after_sleep=None, reading_page=None):
         config = require(self.app.configuration.read(operator, target=target_for(self.context), group_id=GROUP,
                                                       observed_at=now))
         rows = self.runtime.read_all("""SELECT * FROM role_journals WHERE owner_key = ?
@@ -172,6 +305,7 @@ class RoleLifeManagement:
                 tuple(entry_keys),
             ):
                 deriv_cache[drow["entry_key"]] = drow
+        dependency_index = self._journal_dependency_index() if rows else {}
         journals = []
         distinct_dates = set()
         last_local_date = None
@@ -180,15 +314,24 @@ class RoleLifeManagement:
             distinct_dates.add(target.key.local_date)
             last_local_date = target.key.local_date
             if target.scope == self.context.scope:
-                journals.append(self._journal(target.key, operator, access, now=now, row=row, target=target))
+                journal = self._journal(target.key, operator, access, now=now, row=row, target=target)
+                reference = JournalRef(target.key, journal["revision"])
+                dependents = self._journal_dependents(reference, dependency_index)
+                journal["dependent_journals"] = dependents[:20]
+                journal["dependent_journal_count"] = len(dependents)
+                journals.append(journal)
         archive = self.app.role_life.archive_activities(self.owner, self.context.scope,
                                                        after_id=after_activity, limit=31)
         activities = archive[:30]
         cursor = activities[-1].activity_id if len(archive) > 30 else None
-        reading_archive = self.app.role_life.archive_activities(self.owner, self.context.scope,
-                                                               after_id=after_reading, limit=31, kind="reading")
-        reading_activities = reading_archive[:30]
-        next_reading_activity = reading_activities[-1].activity_id if len(reading_archive) > 30 else None
+        shelf = None
+        if reading_page is None:
+            reading_archive = self.app.role_life.archive_activities(self.owner, self.context.scope,
+                                                                   after_id=after_reading, limit=31, kind="reading")
+            reading_activities = reading_archive[:30]
+            next_reading_activity = reading_activities[-1].activity_id if len(reading_archive) > 30 else None
+        else:
+            reading_activities, next_reading_activity = [], None
         sleep_archive = self.app.role_life.archive_activities(self.owner, self.context.scope,
                                                              after_id=after_sleep, limit=31, kind="sleep")
         sleep_activities = sleep_archive[:30]
@@ -198,9 +341,14 @@ class RoleLifeManagement:
             a.work.source for a in (*activities, *reading_activities)
             if a.work.kind == "reading" and a.work.source is not None
         }
-        if sources:
+        if sources or reading_page is not None:
+            groups = {}
             for activity in self._activities():
-                if activity.work.source in sources:
+                if activity.work.kind != "reading":
+                    continue
+                if reading_page is not None:
+                    groups.setdefault(activity.work.source or activity.activity_id, []).append(activity)
+                if activity.work.source is not None and (reading_page is not None or activity.work.source in sources):
                     progress = books.setdefault(activity.work.source, {"total": 0, "completed": 0})
                     progress["total"] += 1
                     if (activity.state is State.COMPLETED and activity.reading is not None
@@ -209,6 +357,8 @@ class RoleLifeManagement:
                             and (activity.reading.start_offset, activity.reading.end_offset)
                                 == (activity.work.start_offset, activity.work.end_offset)):
                         progress["completed"] += 1
+            if reading_page is not None:
+                reading_activities, shelf = self._reading_shelf(groups, reading_page)
         receipts = []
         for key, result in self.life.results.items():
             if result is None:
@@ -243,6 +393,14 @@ class RoleLifeManagement:
         sleep_schedule = self.app.life_runtime.sleep_schedule_status(self.life, config, body_sleep=body_sleep, now=now)
         scope = self.context.scope
         window_label = f"{scope.platform} · 会话 {scope.native_scope_id}"
+        if batch is not None:
+            activity_sources = [
+                a.work.source
+                for a in (*activities, *reading_activities, *sleep_activities)
+                if a.work is not None and a.work.source is not None
+            ]
+            if activity_sources:
+                prefetch_sources_in_batch(self.runtime, batch, activity_sources)
         return {"role_id": self.owner.persona_id, "participant": scope.native_scope_id,
             "window_label": window_label,
             "host_state": self.app.state, "config": values(config), "edit_token": config.edit_token,
@@ -257,6 +415,7 @@ class RoleLifeManagement:
             "reading_activities": [{**self._project_activity(a, operator, access, now=now),
                                     "book_progress": books.get(a.work.source)} for a in reading_activities],
             "next_reading_activity": next_reading_activity,
+            **({"reading_shelf": shelf} if shelf is not None else {}),
             "sleep_activities": [self._project_activity(a, operator, access, now=now) for a in sleep_activities],
             "next_sleep_activity": next_sleep_activity,
             "journals": journals,
@@ -411,7 +570,7 @@ class RoleLifeManagement:
             if type(revision) is not int or revision < 0:
                 raise ValueError("original revision required")
             journal_target = None
-            if action in ("edit", "delete", "restore", "derive"):
+            if action in ("edit", "delete", "restore", "derive", "realign_journal_dependencies"):
                 journal_target = JournalContext(JournalKey(self.owner, JournalKind(data["kind"]), data["local_date"]),
                     self.context.scope, data.get("timezone", "Asia/Shanghai"))
                 identifier = digest(journal_target.key)
@@ -512,6 +671,13 @@ class RoleLifeManagement:
                                 self.app.life_runtime.cancel_activity(related.activity_id)
                     self.app.role_life.delete_activity(identifier, owner=self.owner)
                     result = {"removed": identifier}
+                elif action == "realign_journal_dependencies":
+                    receipt = self.app.role_journal.realign_journal_dependencies(
+                        journal_target.key, scope=self.context.scope, recipient=self.context.actor.subject,
+                        expected_revision=revision, dependency_token=data["dependency_token"],
+                        operation_id=op_id + ":realign", observed_at=self.app.now(),
+                    )
+                    result = {"revision": receipt.head.revision, "action": receipt.action}
                 elif action in ("edit", "delete", "restore"):
                     old = self._journal(journal_target.key, operator, access)
                     if old is None or old["revision"] != revision:

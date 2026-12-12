@@ -4,7 +4,7 @@
   <img src="./logo.png" alt="我会永远陪着你" width="180">
 </div>
 
-将一切串联成角色的生活，一站式互联拟人化插件。普通对话沿用 AstrBot 核心回复管线，融合连续会话、轻量内置事实记录、生活与主动联系（完整长期记忆与深度回忆强烈建议配合安装 **[我会牢牢记住你 (`astrbot_plugin_memory_companion`)](https://github.com/menglimi/astrbot_plugin_memory_companion)**）；随包内置 Content 创作、Image 生图、Screen 识屏、Reality 现实触及、Together 共同陪伴、Game 游戏、Live 直播七项能力，并由「陪伴小屋」统一管理。角色可设全局默认，私聊用户与群聊独立细调。
+将一切串联成角色的生活，一站式互联拟人化插件。普通对话沿用 AstrBot 核心回复管线，融合连续会话、轻量内置事实记录、生活与主动联系（完整长期记忆与深度回忆强烈建议配合安装 **[我会牢牢记住你 (`astrbot_plugin_memory_companion`)](https://github.com/menglimi/astrbot_plugin_memory_companion)**）；随包内置 Content 创作、Image 生图、Screen 识屏、Reality 现实触及、Together 共同陪伴、Live 直播六项能力，并通过 CEP 接入独立游戏扩展。角色可设全局默认，私聊用户与群聊独立细调。
 
 > **维护状态**
 >
@@ -15,6 +15,8 @@
 > **👉 [打开插件 Wiki](https://vue.syuan.org)**
 >
 > 安装、配置、功能说明与常见问题可优先查阅 Wiki。7.x 版本的首次配置引导、6.7.0 升级交接与兼容边界，以本页说明及「陪伴小屋」中的实际预览为准。
+>
+> 二次开发或修改源码前，请先查阅 Wiki 中的架构说明和开发约定。
 
 **[基础与支持](#一基础信息与文档支持) · [开发者的话](#二产品定位与开发者的话) · [使用指南](#三使用指南首次使用与旧版升级) · [核心工作方式](#四核心工作方式) · [拓展能力](#五拓展能力) · [指令速查](#六聊天功能指令速查) · [数据与安全](#七数据权限与安全边界) · [开发与致谢](#八开发验证项目结构与致谢)**
 
@@ -28,12 +30,12 @@
 | --- | --- |
 | 插件名 | `astrbot_plugin_private_companion` |
 | 显示名 | 我会永远陪着你 |
-| 当前版本 | `7.3.5`（7.x 架构线，内部领域标识 `private_companion.v2`） |
+| 本仓库版本 | `7.6.1`（7.x 架构线，内部领域标识 `private_companion.v2`） |
 | AstrBot 版本 | `>= 4.27.2` |
-| 声明支持平台 | `aiocqhttp`（OneBot v11）、`qq_official`、`qq_official_webhook`、`weixin_oc`（个人微信）、`wechat_native`（WeChat Native）、`telegram`（私聊） |
-| 管理入口 | AstrBot 插件扩展页「陪伴小屋」（支持低配设备开启「性能模式」切换为轻量状态页） |
+| 声明支持平台 | `aiocqhttp`（OneBot v11）、`qq_official`、`qq_official_webhook`、`weixin_oc`（个人微信）、`wechat_native`（WeChat Native）、`telegram`（私聊）、`douyin`（抖音） |
+| 管理入口 | AstrBot 插件扩展页「陪伴小屋」（支持一键关闭首页 3D 场景渲染并保留完整设置） |
 | 数据存储 | 独立 SQLite 运行库（覆盖升级自动隔离于 `companion-7` 子目录，支持备份快照与跨盘迁移） |
-| 内置原生扩展 | `Content`、`Image`、`Screen`、`Reality`、`Together`、`Game`、`Live` 七项能力随包内置 |
+| 内置原生扩展 | `Content`、`Image`、`Screen`、`Reality`、`Together`、`Live` 六项能力随包内置，游戏由独立 CEP Provider 提供 |
 | 开发者 | `menglimi` |
 
 WeChat Native 接入沿用 AstrBot 核心普通回复与适配器的原事件发送，后台投递使用 `send_by_session`。私聊、群聊及原生媒体／工具的配置与限制见 [WeChat Native 接入说明](docs/WECHAT_NATIVE_ADAPTATION.md)。首次主动发送前须接收并认证对应私聊会话；不支持时不会猜测联系人或改走独立通道。
@@ -42,8 +44,8 @@ WeChat Native 接入沿用 AstrBot 核心普通回复与适配器的原事件发
 
 - 使用说明：[插件 Wiki](https://vue.syuan.org)
 - 服务余额：[NewAPI 与高级请求／提取脚本](docs/service-balance.md)
-- 开发者入口：[开发文档索引](docs/README.md) · [贡献指南](CONTRIBUTING.md) · [第三方扩展开发规范](docs/extension-development.md)
-- 源代码：[本定制发行仓库](https://github.com/qq1258070309/astrbot_plugin_private_companion) · [上游原仓库](https://github.com/menglimi/astrbot_plugin_private_companion)
+- 开发者入口：[开发文档索引](docs/README.md) · [贡献指南](docs/CONTRIBUTING.md) · [第三方扩展开发规范](docs/extension-development.md)
+- 源代码：[GitHub 仓库](https://github.com/menglimi/astrbot_plugin_private_companion)
 - 6.7.x 稳定版备份：[只读备份仓库](https://github.com/menglimi/astrbot_plugin_private_companion_v2)
 - 问题反馈/交流群：QQ 群 `1097283005`
 - 自愿支持：[爱发电](https://ifdian.net/a/xuhaun)
@@ -61,7 +63,7 @@ WeChat Native 接入沿用 AstrBot 核心普通回复与适配器的原事件发
 在 7.x 架构中，**普通对话与插件后台任务职责分明**：
 
 - **AstrBot 主回复管线**负责普通私聊与获准群聊的模型选择、主对话人格、会话历史、原生工具循环、流式生成与平台发送；普通回复**不占用插件后台任务预算**。
-- **本插件**负责维护角色的稳定档案（自我页）、生活与日程演进、熟人关系与轻量内置事实库、当轮感知与连续性注入、发送前表达编排（分段、语音、表情、清理），以及独立运行的主动联系和七项内置拓展能力。
+- **本插件**负责维护角色的稳定档案（自我页）、生活与日程演进、熟人关系与轻量内置事实库、当轮感知与连续性注入、发送前表达编排（分段、语音、表情、清理），以及独立运行的主动联系和六项内置拓展能力。
   > **长期记忆搭档说明**：本插件内置的事实库仅提供基础事实与近期经历兜底，长期记忆与深度回忆并不完整；强烈建议同时安装配合插件 **[我会牢牢记住你 (`astrbot_plugin_memory_companion`)](https://github.com/menglimi/astrbot_plugin_memory_companion)**，安装启用后会自动接管模型侧长期记忆并与本插件无缝协同。
 
 核心设计目标包括：
@@ -70,7 +72,7 @@ WeChat Native 接入沿用 AstrBot 核心普通回复与适配器的原事件发
 - **主动行为可解释**：让主动消息有明确的生活、关系或感知来源，告别机械随机问候、重复追问和错误时段打扰。
 - **角色与窗口边界清晰**：以角色维护全局默认设置，按私聊用户或群聊窗口细调覆盖；在同一角色的多账号、多窗口间保持身份连续，同时严格隔离私聊秘密与群聊公开资料。
 - **全链路可观测**：在「陪伴小屋」中记录主动候选、拦截原因、单次回复阶段耗时、Token 与 Prompt Cache 命中状态及投递回执。
-- **能力一体化与按需启停**：内置轻量事实库及创作、生图、识屏、现实触及、一起陪伴、游戏、直播七项能力随同一插件提供，在小屋内独立配置与启停，支持局部降级；并可与独立长期记忆插件「我会牢牢记住你」无缝协作。
+- **能力一体化与按需启停**：内置轻量事实库及创作、生图、识屏、现实触及、一起陪伴、直播六项能力随同一插件提供，在小屋内独立配置与启停，支持局部降级；游戏通过独立插件的 CEP Provider 接入，并可与长期记忆插件「我会牢牢记住你」协作。
 
 ### 写在 7.0.0 更新之际——
 
@@ -133,12 +135,12 @@ https://github.com/menglimi/astrbot_plugin_private_companion
 - 使用官方发布的完整交付包 ZIP 在 AstrBot WebUI 中选择「从本地上传」安装。
 - 手动安装时，将完整插件目录放入 AstrBot 插件目录，并确保目录名为 `astrbot_plugin_private_companion`（例如 `C:\Users\<用户名>\.astrbot\data\plugins\astrbot_plugin_private_companion`）。
 
-#### 性能模式（低配置或远程访问设备）
+#### 低配浏览与性能调优
 
-如果运行设备配置较低，或通过远程网络打开扩展页感到卡顿，可在 AstrBot 官方插件配置页顶部开启 **「性能模式」** 并重载插件：
+如果浏览器设备配置较低或远程访问首页 3D 小屋感到卡顿，可在陪伴小屋「资料与维护 → 性能调优」或「外观与设置」中随时开启 **「关闭 3D 小屋场景渲染（仅保留轻量文字入口）」**：
 
-- 开启后，「陪伴小屋」只展示轻量状态页，不再请求 3D 体素包、整套样式和工作区脚本，同时跳过小屋管理接口注册。
-- 聊天陪伴、长期记忆与已配置的主动功能均在后台照常运行；需要修改高级配置时，关闭该开关并重载即可恢复完整小屋。
+- 切换仅作用于当前浏览器渲染，立即生效、随时可一键恢复，无需重载插件。
+- 所有设置页、工作区与管理接口保持完整可用；数据库与运行期并发参数亦可在「性能调优」中按本机硬件一键选择档位并热生效。
 
 ---
 
@@ -199,7 +201,7 @@ https://github.com/menglimi/astrbot_plugin_private_companion
 - **QQ 官方名称更新**：读取 AstrBot 提供的群名称与发送者昵称，也兼容旧 SDK 原始消息中的昵称字段。升级后收到带有效名称的新消息，再读取目录即可将原来的 ID 回退显示更新为名称，无需删除已有关系或熟人卡；管理员手动备注保持优先。旧版 AstrBot 缺少字段、群信息接口无权限或平台返回空名称时，保留已识别的名称，无名称时继续显示 ID。
 - **账号独立接入与恢复**：在线账号先运行，未连接账号独立等待，不阻止其他账号处理消息。插件运行期间每 15 秒及平台加载时检查恢复，新入站和外发操作也会核对当前连接；同一账号的适配器重建后可重新接入，共享运行实例、完整角色映射与已有资料保持不变。账号身份变化或无法核验时等待处理，手动停止后不会因连接恢复自行启动。
 - **查看连接状态**：「账号与会话 → 账号运行状态」显示每个已配置账号的接入、等待、恢复、身份变化或异常状态，以及原因和最近恢复时间。“已接入”表示客户端可用，不保证 QQ 官方适配器实际收发正常；适配器重启与 WebSocket 重连仍由 AstrBot 管理。连接变化会中止旧连接上的回复轮次，已发出的内容保留，剩余分段不补发，结果未知的外部操作不重放。
-- **跨账号同角色自动合并**：同一个 AstrBot 人格在多个 Bot 账号下使用相同角色名时，会自动合并为同一个角色与记忆归属，拓扑图按「同一角色 + 同一人格 ID」合并展示。
+- **跨平台共用小屋**：打开「账号与会话 → 账号下的角色与人格」，给 QQ、微信等账号选择同一个 AstrBot 人格，填写相同的角色名，再点「保存角色映射」。这些账号共用一个角色小屋与角色记忆归属，拓扑图会合并展示。账号设置按账号管理，会话覆盖按窗口管理。
 - **同一用户多私聊窗口合并**：在「账号与会话」中支持手动合并同一用户的多个私聊窗口，可选：
   - **只共享角色**：共享角色状态与关系资料，各自窗口独立收发。
   - **主窗口接管**：将别名窗口的入站消息统一归入主窗口身份，回复与主动联系均走主窗口；随时可在会话详情中解除合并。
@@ -241,7 +243,7 @@ https://github.com/menglimi/astrbot_plugin_private_companion
 
 #### 旧独立拓展如何交接
 
-- 7.x 已内置内容创作、生图、识屏、现实触及、一起陪伴、游戏和直播七项能力，无需再为这些功能单独安装七个伴侣插件；**但请勿卸载长期记忆插件「我会牢牢记住你」（`astrbot_plugin_memory_companion`）**——它是陪伴体系唯一保留并强烈推荐安装的拓展插件，负责完整的长期记忆与深度回忆。
+- 7.x 内置内容创作、生图、识屏、现实触及、一起陪伴和直播六项能力。共同游玩由独立游戏插件提供，通过 CEP Provider 与本插件连接；**长期记忆插件「我会牢牢记住你」（`astrbot_plugin_memory_companion`）**仍负责完整的长期记忆与深度回忆。
 - 确认内置能力接管后，请**停用承担同一功能的旧独立伴侣插件**，避免重复注入提示词、重复调度定时任务或重复发送消息。
 - 不要因某项配置已接续就立即删除旧拓展的数据目录；屏幕、麦克风、摄像头等敏感设备权限需在 7.x 中按当前设备重新确认。
 
@@ -409,9 +411,9 @@ flowchart LR
 
 ## 五、拓展能力
 
-### 5.1 内置七项原生能力总览
+### 5.1 内置六项原生能力总览
 
-7.x 将原本分散在七个伴侣插件中的能力全部收口为插件内置原生模块，在「陪伴小屋」首页家具目录或左栏「能力配置」中即可分别启停与配置：
+7.x 将六项能力收口为插件内置原生模块，在「陪伴小屋」首页家具目录或左栏「能力配置」中即可分别启停与配置：
 
 | 内置能力 | 标识 | 核心用途 |
 | --- | --- | --- |
@@ -420,7 +422,6 @@ flowchart LR
 | **识屏感知** | `Screen` | 在管理员明确授权范围内读取桌面屏幕上下文与观察摘要 |
 | **现实触及** | `Reality` | 摄像头单帧按需观察、外部音响智能叫醒、Android 手机网关、米家智能家居与华为运动健康联动 |
 | **一起陪伴** | `Together` | 浏览器共处房间、语音/可视陪伴与共同活动协调 |
-| **游戏互动** | `Game` | 五子棋等互动小游戏及赛后角色余韵、胜负记忆承接 |
 | **直播互动** | `Live` | B 站直播间事件监听、弹幕互动与下播后余韵衔接 |
 
 ---
@@ -484,11 +485,12 @@ flowchart LR
 
 ---
 
-### 5.6 内容创作、一起陪伴、游戏与直播（Content / Together / Game / Live）
+### 5.6 内容创作、一起陪伴与直播（Content / Together / Live）
 
 - **内容创作与日程便签（Content）**：角色可根据当日经历撰写日记、记录梦境，或立项推进独立作品创作；支持备忘便签与日程提醒管理。
 - **一起陪伴（Together）**：默认启用本地回环房间服务；当调用 `together.room.create` 创建共处房间时，会自动检查并准备手机公网访问（必要时自动拉起隧道），且仅在私聊中签发房间凭证，防止 `127.0.0.1` 死链或群聊泄露房间票据。
-- **游戏与直播（Game & Live）**：内置五子棋等网页互动对局与 B 站直播间连接能力，对局胜负与直播互动会自然沉淀为角色的短期情绪余韵与共同记忆。
+- **直播互动（Live）**：连接 B 站直播间处理弹幕事件，并承接下播后的角色余韵。
+- **游戏扩展**：共同游玩由独立游戏插件提供。插件通过 CEP 移动游戏 Provider 注册状态、建房与再来一局能力，手机端房间流量仍经陪伴插件的统一网关转发。
 
 ---
 
@@ -577,13 +579,13 @@ flowchart LR
 
 ```text
 main.py                         唯一 Star 注册、生命周期、事件转发与退出入口
-astrbot_host/                   AstrBot SDK 适配、核心回复协同、Dashboard 路由与七项原生能力宿主桥接
+astrbot_host/                   AstrBot SDK 适配、核心回复协同、Dashboard 路由与六项原生能力宿主桥接
 companion_v2/                   平台无关的领域核心实现（状态日程、关系记忆、主动引擎、学习反思、配置与迁移）
 pages/陪伴小屋/                 唯一公开 Dashboard 页面规范源（3D 体素小屋、主题令牌与各专题配置工作台）
 tools/                          页面同步、运行目录同步、交付包构建与宿主验证脚本
 tests/ & fixtures/              自动化回归测试与合成夹具
 docs/                           工程合同、核心回复路径设计与开发者排障文档
-_conf_schema.json               AstrBot 官方插件配置 Schema（含性能模式与存储设置）
+_conf_schema.json               AstrBot 官方插件配置 Schema（含性能调优与存储设置）
 metadata.yaml                   插件元数据与版本声明
 ```
 
@@ -603,15 +605,15 @@ python -X utf8 tools/build_v2_release.py --output <安装目录以外的交付�
 & '<AstrBot>/backend/python/python.exe' -X utf8 tools/verify_v2_release.py --release <交付目录> --extract-to <新的验收目录> --host-check
 ```
 
-贡献流程见 [贡献指南](CONTRIBUTING.md)；第三方作者请从[开发文档索引](docs/README.md)进入，并阅读[扩展开发规范](docs/extension-development.md)与[外部记忆 Provider 接口](docs/external-memory-provider.md)。架构参考见 [仓库布局说明](docs/REPOSITORY_LAYOUT.md)、[核心回复管线设计](docs/V2_CORE_REPLY_PATH_DESIGN.md) 与 [陪伴小屋前端说明](pages/陪伴小屋/README.md)。
+贡献流程见 [贡献指南](docs/CONTRIBUTING.md)。第三方作者请从[开发文档索引](docs/README.md)进入，并阅读[扩展开发规范](docs/extension-development.md)与[外部记忆 Provider 接口](docs/external-memory-provider.md)。架构参考见 [仓库布局说明](docs/REPOSITORY_LAYOUT.md)、[核心回复管线设计](docs/V2_CORE_REPLY_PATH_DESIGN.md) 与 [陪伴小屋前端说明](pages/陪伴小屋/README.md)。
 
 ### 8.3 致谢
 
-负责框架设计的 `6astra`、负责前端设计的 `opus5.5`、负责文本打磨的 `4argon`、负责吃白饭的 `ds4.1f`，为开发与测试提供支持的星渊、里恩、墨飛ぶ等群友，以及所有插件的贡献者与使用者们。
+负责框架设计的 `6astra`、负责前端设计的 `opus5.5`、负责文本打磨的 `4argon`、负责吃白饭的 `ds4.1f`，`核动力小伙单推和纱酱的有所思`，为开发与测试提供支持的星渊、里恩、墨飛ぶ等群友，以及所有插件的贡献者与使用者们。
 
 ### 许可证
 
-本项目使用 **GNU Affero General Public License v3.0（AGPL-3.0-only）**。完整文本见 [LICENSE](LICENSE)。
+本项目使用 **GNU Affero General Public License v3.0（AGPL-3.0-only）**。详见 [LICENSE](LICENSE) 和[第三方声明](THIRD_PARTY_NOTICES.md)。
 
 ### Star History
 

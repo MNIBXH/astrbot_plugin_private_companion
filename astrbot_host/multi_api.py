@@ -24,6 +24,7 @@ from .group_memory_api import GroupMemoryWebAPI
 from .group_model_api import GroupModelWebAPI
 from .group_reply_api import GroupReplyWebAPI
 from .page_api import PageWebAPI
+from .brand_icon_api import BrandIconWebAPI
 from .log_api import LogWebAPI
 from .acquaintance_api import AcquaintanceWebAPI
 from .integration_api import IntegrationWebAPI
@@ -39,17 +40,19 @@ from .legacy_group_data_api import LegacyGroupDataWebAPI
 from .backup_api import BackupWebAPI
 from .reality_access_api import RealityAccessWebAPI, PREFIX as REALITY_ACCESS_PREFIX
 from .screen_access_api import ScreenAccessWebAPI, PREFIX as SCREEN_ACCESS_PREFIX
-from .game_access_api import GameAccessWebAPI, PREFIX as GAME_ACCESS_PREFIX
 from .image_material_api import ImageMaterialsWebAPI, PREFIX as IMAGE_MATERIAL_PREFIX
 from .qzone_api import QzoneWebAPI, PREFIX as QZONE_PREFIX
 from .host_options_api import HostOptionsWebAPI
 from .storage_api import StorageWebAPI
 from .tuning_api import TuningWebAPI
+from .soul_api import SoulWebAPI, PREFIX as SOUL_PREFIX
 from .works_api import WorksWebAPI
+from .delivery_audit_api import DeliveryAuditWebAPI
+from .soul_sandbox_api import SoulSandboxWebAPI
+from .context_editor_api import ContextEditorWebAPI
 from .display_names import display_names
-from .identity_derivation import role_display_name
+from .identity_derivation import resolve_role_profile_name, role_display_name
 from .role_paths import HOST_PREFIX as PREFIX, role_legacy_paths
-from .performance_mode import performance_enabled, performance_status
 from .huawei_health.api import HuaweiHealthWebAPI
 
 
@@ -63,16 +66,21 @@ TARGET_CONFIGURATION_SECTIONS = tuple(name for name in SECTIONS
 # need a route when the role only exists in a group. Do not expose window or
 # relationship editors through that group path.
 GROUP_CONFIGURATION_SECTIONS = ("system.prompts",)
+GROUP_OPTIONAL_UNAVAILABLE_SECTIONS = ("qzone", "group_participation", "image_review")
 
 
-def configuration_routes(reply_route, view, *, allowed_sections=None):
+def configuration_routes(reply_route, view, *, allowed_sections=None, optional_unavailable_sections=()):
     """Rebuild the shared configuration routes on one role's own path.
 
     ``reply_route`` ends with ``/reply``; the configuration routes keep their own
     ``/config`` suffix, so the prefix is swapped rather than stripped.
     """
     base = reply_route[: -len("/reply")] if reply_route.endswith("/reply") else reply_route
-    api = ConfigurationWebAPI(view, allowed_sections=allowed_sections)
+    api = ConfigurationWebAPI(
+        view,
+        allowed_sections=allowed_sections,
+        optional_unavailable_sections=optional_unavailable_sections,
+    )
     return tuple((path.replace(CONFIGURATION_PREFIX, base + "/config", 1), handler, methods, description)
                  for path, handler, methods, description in api.routes())
 
@@ -181,8 +189,11 @@ class MultiHostWebAPI:
         inventory = [{**vars(target), "scope_kind": "group" if isinstance(target, GroupTarget) else "private",
             "delivery_mode": settings.delivery_mode_for(target), "roles": [
             {"role_id": role, "persona_ids": [p.persona_id for p in settings.personas if p.bot_id == target.bot_id and p.role_id == role],
-             "role_name": role_display_name(role, [p.persona_id for p in settings.personas
-                                                    if p.bot_id == target.bot_id and p.role_id == role]),
+             "role_name": role_display_name(
+                 role,
+                 [p.persona_id for p in settings.personas if p.bot_id == target.bot_id and p.role_id == role],
+                 profile_name=resolve_role_profile_name(getattr(self.controller, "runtime", None), target.bot_id, role),
+             ),
              "memory_api": (None if isinstance(target, GroupTarget) else
                             PREFIX + "/targets/" + target.target_id + "/roles/" + digest(role) + "/memory"),
              "group_memory_api": (PREFIX + "/targets/" + target.target_id + "/roles/" + digest(role) + "/group-memory"
@@ -204,8 +215,6 @@ class MultiHostWebAPI:
                            PREFIX + "/targets/" + target.target_id + "/roles/" + digest(role) + "/reality-access"),
              "screen_access_api": (None if isinstance(target, GroupTarget) else
                            PREFIX + "/targets/" + target.target_id + "/roles/" + digest(role) + "/screen-access"),
-             "game_access_api": (None if isinstance(target, GroupTarget) else
-                           PREFIX + "/targets/" + target.target_id + "/roles/" + digest(role) + "/game-access"),
              "qzone_extension_api": (None if isinstance(target, GroupTarget) else
                            PREFIX + "/targets/" + target.target_id + "/roles/" + digest(role) + "/qzone-extension"),
              "image_material_api": (None if isinstance(target, GroupTarget) else
@@ -220,6 +229,8 @@ class MultiHostWebAPI:
                           PREFIX + "/targets/" + target.target_id + "/roles/" + digest(role) + "/relationships"),
              "growth_api": (None if isinstance(target, GroupTarget) else
                           PREFIX + "/targets/" + target.target_id + "/roles/" + digest(role) + "/growth"),
+             "soul_api": (None if isinstance(target, GroupTarget) else
+                          PREFIX + "/targets/" + target.target_id + "/roles/" + digest(role) + "/soul"),
              # V1 迁移写的是角色设置，所以它和别的域路由一样按角色挂：
              # 页面先选目标与角色，再对着那个角色的路径侦察、试算、执行。
              **role_legacy_paths(target.target_id, role,
@@ -289,16 +300,6 @@ class MultiHostWebAPI:
         except TaskError as error:
             return outcome_response(Outcome.failed(error.code, str(error)))
 
-    async def api_performance(self):
-        from .http_etag import conditional_response
-        try:
-            self._admin()
-            return conditional_response({"status": "ok", "data": performance_status(
-                getattr(self.controller, "config", {}),
-                enabled=getattr(self.controller, "_performance_mode_enabled", None))}, req=request)
-        except TaskError as error:
-            return outcome_response(Outcome.failed(error.code, str(error)))
-
     def control(self, method, *, target=False):
         async def handle():
             try:
@@ -340,15 +341,9 @@ class MultiHostWebAPI:
             raise TaskError("host_web_api_unavailable", "this host does not support plugin Web APIs")
         routes = [
             (PREFIX + "/status", self.api_status, ["GET"], "Companion V2 multi-target status"),
-            (PREFIX + "/performance", self.api_performance, ["GET"], "Companion V2 page performance mode"),
         ]
         routes += LogWebAPI(self.controller).routes()
-        lite_mode = performance_enabled(getattr(self.controller, "config", {}))
-        self.controller._performance_mode_enabled = lite_mode
-        if lite_mode:
-            self._register_routes(register, routes)
-            return
-        routes += PageWebAPI(self.controller).routes() + IntegrationWebAPI(self.controller).routes() + AcquaintanceWebAPI(self.controller).routes()
+        routes += PageWebAPI(self.controller).routes() + BrandIconWebAPI(self.controller).routes() + IntegrationWebAPI(self.controller).routes() + AcquaintanceWebAPI(self.controller).routes()
         routes += SemanticWebAPI(self.controller).routes()
         if self.setup is None:
             self.setup = SetupWebAPI(self.controller)
@@ -369,8 +364,12 @@ class MultiHostWebAPI:
         routes += HostOptionsWebAPI(self.controller).routes()
         routes += StorageWebAPI(self.controller).routes()
         routes += TuningWebAPI(self.controller).routes()
+        routes += SoulWebAPI(self.controller).routes()
         routes += ConfigPortWebAPI(self.controller).routes()
         routes += WorksWebAPI(self.controller).routes()
+        routes += DeliveryAuditWebAPI(self.controller).routes()
+        routes += SoulSandboxWebAPI(self.controller).routes()
+        routes += ContextEditorWebAPI(self.controller).routes()
         # Installation-owned groups stay on one route, away from selected chats.
         routes += ConfigurationWebAPI(InstallationControllerView(self.controller),
             allowed_sections=INSTALLATION_CONFIGURATION_SECTIONS).routes()
@@ -402,8 +401,12 @@ class MultiHostWebAPI:
                         role["legacy_group_data_api"]))
                 if role["memory_api"] is None:
                     view = TargetControllerView(self.controller, target["target_id"], role["role_id"])
-                    routes.extend(configuration_routes(role["reply_api"], view,
-                        allowed_sections=GROUP_CONFIGURATION_SECTIONS))
+                    routes.extend(configuration_routes(
+                        role["reply_api"],
+                        view,
+                        allowed_sections=GROUP_CONFIGURATION_SECTIONS,
+                        optional_unavailable_sections=GROUP_OPTIONAL_UNAVAILABLE_SECTIONS,
+                    ))
                     continue
                 source_target_id = getattr(self.controller, "role_source_target_id",
                     lambda _role_id, fallback: fallback)(role["role_id"], target["target_id"])
@@ -427,9 +430,6 @@ class MultiHostWebAPI:
                 routes.extend((role["screen_access_api"] + path.removeprefix(SCREEN_ACCESS_PREFIX),
                                handler, methods, description)
                               for path, handler, methods, description in ScreenAccessWebAPI(view).routes())
-                routes.extend((role["game_access_api"] + path.removeprefix(GAME_ACCESS_PREFIX),
-                               handler, methods, description)
-                              for path, handler, methods, description in GameAccessWebAPI(view).routes())
                 routes.extend((role["qzone_extension_api"] + path.removeprefix(QZONE_PREFIX),
                                handler, methods, description)
                               for path, handler, methods, description in QzoneWebAPI(view).routes())
@@ -441,6 +441,8 @@ class MultiHostWebAPI:
                               for path, handler, methods, description in GrowthWebAPI(view).routes())
                 routes.extend((role["persona_api"] + path.removeprefix(PERSONA_PREFIX), handler, methods, description)
                               for path, handler, methods, description in PersonaWorkshopWebAPI(view).routes())
+                routes.extend((role["soul_api"] + path.removeprefix(SOUL_PREFIX), handler, methods, description)
+                              for path, handler, methods, description in SoulWebAPI(role_view).routes())
                 if role.get("legacy_api") is not None:
                     routes.extend((role["legacy_api"] + path.removeprefix(LEGACY_PREFIX), handler, methods, description)
                                   for path, handler, methods, description in LegacyMigrationWebAPI(view).routes())
@@ -452,6 +454,17 @@ class MultiHostWebAPI:
                 routes.extend((role["image_material_api"] + path.removeprefix(IMAGE_MATERIAL_PREFIX),
                                handler, methods, description)
                               for path, handler, methods, description in ImageMaterialsWebAPI(view).routes())
+        # Keep hot literal read routes at the head of registered_web_apis so
+        # AstrBot's linear route matcher hits them in <0.1ms without thrashing
+        # Python's 512-entry regex cache across hundreds of per-role routes.
+        hot_exact = frozenset((PREFIX + "/page/targets", PREFIX + "/status", PREFIX + "/performance"))
+        routes.sort(
+            key=lambda entry: (
+                0 if entry[0].endswith("/perception-native/dashboard-summary")
+                else 1 if entry[0] in hot_exact
+                else 2
+            )
+        )
         self._register_routes(register, routes)
         try:
             from .optional_persona_designer import register_optional_designer

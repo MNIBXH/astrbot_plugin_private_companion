@@ -1,0 +1,1409 @@
+"""Read-only outbound wire projection for core-reply conversation history.
+
+AstrBot 4.30 tracks conversation history mutations via ``ConversationHistoryObserver``
+after ``on_llm_request``, ``on_agent_begin``, and ``on_agent_done``. Any plugin that
+rewrites ``req.contexts`` or ``run_context.messages`` in place triggers
+``context.rebased(origin="plugin")``, which rewrites persisted conversation history
+and invalidates KV-cache prefixes across subsequent turns.
+
+This module moves all history legality repairs (historical assistant reasoning cleanup, Breeze
+``<pc_instr>`` normalization, tool-call pairing repair, orphan batch cleanup, and
+undeclared ``companion_v2_*`` tool-call omission) into a pure copy-on-write
+outbound wire projection installed on the active runner's provider boundary
+(``_recorded_responses`` on AstrBot 4.30+, or ``_sanitize_contexts_for_provider``
+on older hosts). ``req.contexts`` and ``run_context.messages`` stay 100% untouched.
+"""
+
+from __future__ import annotations
+
+from collections import OrderedDict
+from collections.abc import Mapping, Sequence
+from contextlib import aclosing
+from copy import copy as shallow_copy
+from dataclasses import dataclass
+import json
+import logging
+import threading
+import time
+from types import SimpleNamespace
+from typing import Any
+
+try:
+    from astrbot.core.agent.tool import FunctionTool, ToolSet
+except Exception:  # pragma: no cover - pure-Python offline fallback
+    class FunctionTool:  # type: ignore[no-redef]
+        def __init__(self, *, name: str, description: str, parameters: dict[str, Any]):
+            self.name = name
+            self.description = description
+            self.parameters = parameters
+
+    class ToolSet:  # type: ignore[no-redef]
+        def __init__(self, *, tools: list[Any]):
+            self.tools = list(tools)
+
+from companion_v2.conversation.history_compaction import (
+    CompactionConfig,
+    RollingContextSummary,
+    StepBatchHistoryCompactor,
+    VALID_SUMMARY_ROLES,
+    find_complete_turn_spans,
+    history_prefix_digest,
+    is_compaction_summary_message,
+    is_turn_continuation_message,
+    validate_tool_span_integrity,
+)
+from companion_v2.conversation.history_legality import (
+    MISSING_TOOL_RESULT_TEXT,
+    repair_tool_call_pairing,
+    tool_call_pairing_is_legal,
+)
+from companion_v2.conversation.tool_result_condenser import (
+    ToolCondenserConfig,
+    ToolResultCondenser,
+    ToolResultHandleStore,
+)
+from companion_v2.conversation.voice_markup import (
+    extract_pc_instructions,
+    strip_pc_instructions,
+)
+from .core_reply_history_guard import (
+    _copy_with,
+    _current_turn_start,
+    _event_ref,
+    _factory_for,
+    _is_companion_turn,
+    _trim_assistant_reasoning,
+)
+from .core_reply_tool_guard import (
+    DEFERRED_TOOL_META_NAMES,
+    _call_name,
+    _has_content,
+    _value,
+    declared_tool_names,
+    summarize_names,
+    turn_identity,
+    undeclared_companion_calls,
+)
+from .settings import RuntimeCompactionSettings, parse_runtime_compaction_settings
+
+logger = logging.getLogger(__name__)
+
+CORE_WIRE_PROJECTION_EXTRA = "_companion_v2_wire_projection"
+CORE_WIRE_COMPACTION_EXTRA = "_companion_v2_wire_compaction"
+READ_TOOL_RESULT_TOOL_NAME = "companion_v2_read_tool_result"
+READ_TOOL_RESULT_TOOL_DESCRIPTION = (
+    "按句柄回查已被折叠的较早工具完整结果。支持按 keyword 检索匹配片段，或按 offset/limit 分段读取原文。"
+    "仅在需要核对被折叠工具结果的完整细节时调用。"
+)
+READ_TOOL_RESULT_TOOL_PARAMETERS: dict[str, Any] = {
+    "type": "object",
+    "properties": {
+        "handle_id": {
+            "type": "string",
+            "description": "被折叠工具结果中的句柄编号（例如 tr_xxxxxxxxxxxx）。",
+        },
+        "keyword": {
+            "type": "string",
+            "description": "可选：按字面关键词检索匹配行或上下文片段；留空则按 offset/limit 分段读取。",
+        },
+        "offset": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "可选：字符起始偏移量（默认 0）。",
+        },
+        "limit": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 16000,
+            "description": "可选：本次最多返回的字符数（默认 1200，上限 16000）。",
+        },
+    },
+    "required": ["handle_id"],
+    "additionalProperties": False,
+}
+_UNSET = object()
+
+
+def _clone_schema(value: Any) -> Any:
+    if isinstance(value, dict):
+        return {k: _clone_schema(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_clone_schema(item) for item in value]
+    return value
+
+
+@dataclass(frozen=True)
+class WireProjectionStats:
+    """Summary of read-only outbound wire transformations applied to a call."""
+
+    reasoning_trimmed: int = 0
+    pc_instr_normalized: int = 0
+    pairing_filled: int = 0
+    pairing_dropped_isolated: int = 0
+    orphan_batches_removed: int = 0
+    undeclared_calls_dropped: int = 0
+    undeclared_results_dropped: int = 0
+    undeclared_emptied: int = 0
+    undeclared_names: tuple[str, ...] = ()
+    tool_results_condensed: int = 0
+    tool_result_chars_saved: int = 0
+    history_compacted: int = 0
+    history_summary_active: bool = False
+
+    @property
+    def changed(self) -> bool:
+        return bool(
+            self.reasoning_trimmed
+            or self.pc_instr_normalized
+            or self.pairing_filled
+            or self.pairing_dropped_isolated
+            or self.orphan_batches_removed
+            or self.undeclared_calls_dropped
+            or self.undeclared_results_dropped
+            or self.tool_results_condensed
+            or self.history_compacted
+            or self.history_summary_active
+        )
+
+
+@dataclass
+class _SessionCompactionCursor:
+    compactor: StepBatchHistoryCompactor
+    config_signature: tuple[Any, ...]
+    compacted_through: int = 0
+    compacted_prefix_hash: str = ""
+
+
+class WireCompactionRuntime:
+    """Bounded per-session state for non-destructive outbound wire compaction.
+
+    Tracks per-session step-batch compaction cursors (so the KV prompt cache
+    prefix stays byte-locked between step thresholds even though persisted
+    AstrBot history is never mutated) and a bounded TTL/LRU handle store for
+    condensed completed tool results.
+    """
+
+    def __init__(
+        self,
+        *,
+        max_sessions: int = 256,
+        ttl_seconds: float = 1800.0,
+        max_handles: int = 256,
+        clock=time.monotonic,
+    ) -> None:
+        self._max_sessions = max(1, int(max_sessions))
+        self._lock = threading.RLock()
+        self._sessions: OrderedDict[str, _SessionCompactionCursor] = OrderedDict()
+        self.handle_store = ToolResultHandleStore(
+            ttl_seconds=ttl_seconds,
+            max_handles=max_handles,
+            clock=clock,
+        )
+
+    def cursor_for(
+        self,
+        session_key: str,
+        config: CompactionConfig,
+    ) -> _SessionCompactionCursor:
+        sig = (
+            config.max_messages,
+            config.max_chars,
+            config.target_retain_ratio,
+            config.min_recent_messages,
+            config.summary_role,
+            config.max_summary_chars,
+        )
+        with self._lock:
+            cursor = self._sessions.get(session_key)
+            if cursor is None or cursor.config_signature != sig:
+                cursor = _SessionCompactionCursor(
+                    compactor=StepBatchHistoryCompactor(config),
+                    config_signature=sig,
+                )
+                self._sessions[session_key] = cursor
+            self._sessions.move_to_end(session_key)
+            while len(self._sessions) > self._max_sessions:
+                self._sessions.popitem(last=False)
+            return cursor
+
+    def get_cursor(self, session_key: str) -> _SessionCompactionCursor | None:
+        with self._lock:
+            return self._sessions.get(session_key)
+
+    def read_tool_result(
+        self,
+        handle_id: str,
+        *,
+        scope: str = "",
+        keyword: str = "",
+        offset: int = 0,
+        limit: int = 1200,
+    ) -> dict[str, Any]:
+        with self._lock:
+            return self.handle_store.read_tool_result(
+                handle_id,
+                scope=scope,
+                keyword=keyword,
+                offset=offset,
+                limit=limit,
+            )
+
+
+class CompanionReadToolResultTool(FunctionTool):
+    """Event- and session-scoped production tool for reading condensed tool outputs."""
+
+    def __init__(
+        self,
+        event: Any,
+        *,
+        runtime: WireCompactionRuntime,
+        session_key: str,
+    ) -> None:
+        super().__init__(
+            name=READ_TOOL_RESULT_TOOL_NAME,
+            description=READ_TOOL_RESULT_TOOL_DESCRIPTION,
+            parameters=_clone_schema(READ_TOOL_RESULT_TOOL_PARAMETERS),
+        )
+        self._event = event
+        self._runtime = runtime
+        self._session_key = str(session_key or "")
+
+    async def call(self, context: Any, **kwargs: Any) -> str:
+        native_event = getattr(getattr(context, "context", None), "event", None)
+        if native_event is not self._event:
+            return json.dumps(
+                {
+                    "ok": False,
+                    "code": "event_mismatch",
+                    "error": "tool does not belong to the active turn event",
+                    "content": "",
+                },
+                ensure_ascii=False,
+            )
+        raw_handle = kwargs.get("handle_id")
+        if not isinstance(raw_handle, str) or not raw_handle.strip():
+            return json.dumps(
+                {
+                    "ok": False,
+                    "code": "invalid_handle_id",
+                    "error": "handle_id must be a non-empty string",
+                    "content": "",
+                },
+                ensure_ascii=False,
+            )
+        raw_keyword = kwargs.get("keyword", "")
+        if raw_keyword is None:
+            raw_keyword = ""
+        if not isinstance(raw_keyword, str):
+            return json.dumps(
+                {
+                    "ok": False,
+                    "code": "invalid_keyword",
+                    "error": "keyword must be a string",
+                    "content": "",
+                },
+                ensure_ascii=False,
+            )
+        raw_offset = kwargs.get("offset", 0)
+        if raw_offset is None:
+            raw_offset = 0
+        if isinstance(raw_offset, bool) or not isinstance(raw_offset, int) or raw_offset < 0:
+            return json.dumps(
+                {
+                    "ok": False,
+                    "code": "invalid_offset",
+                    "error": "offset must be a non-negative integer",
+                    "content": "",
+                },
+                ensure_ascii=False,
+            )
+        raw_limit = kwargs.get("limit", 1200)
+        if raw_limit is None:
+            raw_limit = 1200
+        if isinstance(raw_limit, bool) or not isinstance(raw_limit, int) or raw_limit < 1:
+            return json.dumps(
+                {
+                    "ok": False,
+                    "code": "invalid_limit",
+                    "error": "limit must be a positive integer",
+                    "content": "",
+                },
+                ensure_ascii=False,
+            )
+        result = self._runtime.read_tool_result(
+            raw_handle.strip(),
+            scope=self._session_key,
+            keyword=raw_keyword,
+            offset=raw_offset,
+            limit=min(16000, raw_limit),
+        )
+        return json.dumps(result, ensure_ascii=False)
+
+
+def _replace_request_toolset(req: Any, tools: list[Any]) -> None:
+    ordered = sorted(
+        tools,
+        key=lambda tool: (
+            str(getattr(tool, "name", "") or ""),
+            str(getattr(tool, "description", "") or ""),
+        ),
+    )
+    tool_set = getattr(req, "func_tool", None)
+    if isinstance(tool_set, ToolSet) and all(isinstance(item, FunctionTool) for item in ordered):
+        rebuilt = object.__new__(ToolSet)
+        object.__setattr__(rebuilt, "tools", ordered)
+        req.func_tool = rebuilt
+        return
+    if isinstance(tool_set, ToolSet):
+        req.func_tool = ToolSet(tools=ordered)
+        return
+    scoped = shallow_copy(tool_set)
+    scoped.tools = ordered
+    req.func_tool = scoped
+
+
+def _strip_read_tool_result_tool(req: Any) -> bool:
+    tool_set = getattr(req, "func_tool", None)
+    tools = getattr(tool_set, "tools", None)
+    if not isinstance(tools, (list, tuple)):
+        return False
+    kept = [
+        tool
+        for tool in tools
+        if not isinstance(tool, CompanionReadToolResultTool)
+        and getattr(tool, "name", None) != READ_TOOL_RESULT_TOOL_NAME
+    ]
+    if len(kept) == len(tools):
+        return False
+    _replace_request_toolset(req, kept)
+    return True
+
+
+def inject_read_tool_result_tool(
+    event: Any,
+    req: Any,
+    *,
+    runtime: WireCompactionRuntime | None,
+    session_key: str,
+) -> bool:
+    """Register ``companion_v2_read_tool_result`` onto ``req.func_tool`` for managed turns."""
+    if event is None or req is None or runtime is None or not _is_companion_turn(event):
+        return False
+    tool_set = getattr(req, "func_tool", None)
+    if tool_set is None:
+        return False
+    raw_tools = getattr(tool_set, "tools", None)
+    if not isinstance(raw_tools, (list, tuple)):
+        return False
+    kept = [
+        tool
+        for tool in raw_tools
+        if not isinstance(tool, CompanionReadToolResultTool)
+        and getattr(tool, "name", None) != READ_TOOL_RESULT_TOOL_NAME
+    ]
+    kept.append(
+        CompanionReadToolResultTool(
+            event,
+            runtime=runtime,
+            session_key=session_key,
+        )
+    )
+    _replace_request_toolset(req, kept)
+    return True
+
+
+def _clone_message_update(message: Any, key: str, value: Any) -> Any:
+    if isinstance(message, Mapping):
+        cloned = dict(message)
+        cloned[key] = value
+        return cloned
+    model_copy = getattr(message, "model_copy", None)
+    if callable(model_copy):
+        cloned = model_copy(update={key: value})
+        private = getattr(message, "__pydantic_private__", None)
+        if private:
+            cloned.__pydantic_private__ = dict(private)
+        return cloned
+    return message
+
+
+def _clone_message_drop(message: Any, key: str) -> Any:
+    if isinstance(message, Mapping):
+        if key not in message:
+            return message
+        return {k: v for k, v in message.items() if k != key}
+    model_copy = getattr(message, "model_copy", None)
+    if callable(model_copy):
+        cloned = model_copy(update={key: None})
+        private = getattr(message, "__pydantic_private__", None)
+        if private:
+            cloned.__pydantic_private__ = dict(private)
+        return cloned
+    return message
+
+
+def _project_trim_reasoning(messages: list[Any], *, current_prompt=None) -> tuple[list[Any], int]:
+    working: list[Any] | None = None
+    trimmed = 0
+    current_turn_start = _current_turn_start(messages, current_prompt)
+    for index, message in enumerate(messages[:current_turn_start]):
+        updated, _removed_chars, changed = _trim_assistant_reasoning(message)
+        if changed:
+            if working is None:
+                working = list(messages)
+            working[index] = updated
+            trimmed += 1
+    return (working if working is not None else messages), trimmed
+
+
+def _project_normalize_pc_instructions(messages: list[Any]) -> tuple[list[Any], int]:
+    working: list[Any] | None = None
+    normalized = 0
+    for index, message in enumerate(messages):
+        if _value(message, "role") != "assistant":
+            continue
+        content = _value(message, "content")
+        if not isinstance(content, list):
+            continue
+        updated = []
+        msg_changed = False
+        for part in content:
+            text = _value(part, "text") if _value(part, "type") == "text" else None
+            if isinstance(text, str) and "<pc_instr" in text and "```" not in text:
+                notes = extract_pc_instructions(text)
+                cleaned = strip_pc_instructions(text)
+                if len(notes) == 1:
+                    cleaned = f"<pc_instr>{notes[0]}</pc_instr>\n" + cleaned.lstrip("\n")
+                if cleaned != text:
+                    part = _copy_with(part, "text", cleaned)
+                    msg_changed = True
+            updated.append(part)
+        if msg_changed:
+            if working is None:
+                working = list(messages)
+            working[index] = _clone_message_update(message, "content", updated)
+            normalized += 1
+    return (working if working is not None else messages), normalized
+
+
+def _project_drop_orphan_tool_batches(messages: list[Any]) -> tuple[list[Any], int]:
+    """Non-mutating equivalent of ``repair_tool_call_history`` for unmanaged turns."""
+    output: list[Any] = []
+    removed = 0
+    index = 0
+    total = len(messages)
+    while index < total:
+        message = messages[index]
+        role = _value(message, "role")
+        tool_calls = _value(message, "tool_calls")
+        if not (role == "assistant" and tool_calls):
+            output.append(message)
+            index += 1
+            continue
+        end = index + 1
+        while end < total and _value(messages[end], "role") == "tool":
+            end += 1
+        answered = {
+            str(_value(part, "tool_call_id"))
+            for part in messages[index + 1:end]
+            if _value(part, "tool_call_id") is not None
+        }
+        identifiers = [
+            str(_value(call, "id"))
+            for call in tool_calls
+            if _value(call, "id") is not None
+        ]
+        if identifiers and set(identifiers) <= answered:
+            output.append(message)
+            output.extend(messages[index + 1:end])
+            index = end
+            continue
+        removed += 1
+        if _has_content(message):
+            output.append(_clone_message_drop(message, "tool_calls"))
+        index = end
+    if not removed:
+        return messages, 0
+    return output, removed
+
+
+def _project_drop_undeclared_companion_calls(
+    messages: list[Any],
+    declared: frozenset[str] | None,
+) -> tuple[list[Any], dict[str, Any]]:
+    """Copy-on-write equivalent of ``drop_undeclared_companion_calls``."""
+    if not messages or declared is None:
+        return messages, {}
+    dropped = undeclared_companion_calls(messages, declared)
+    if not dropped:
+        return messages, {}
+    names = sorted({item["name"] for item in dropped})
+    ids = {item["id"] for item in dropped if isinstance(item.get("id"), str) and item["id"]}
+    by_message: dict[int, set[str]] = {}
+    for item in dropped:
+        by_message.setdefault(id(item["message"]), set()).add(item["name"])
+    survivors: list[Any] = []
+    results = 0
+    emptied = 0
+    for message in messages:
+        if _value(message, "role") == "tool" and _value(message, "tool_call_id") in ids:
+            results += 1
+            continue
+        wanted = by_message.get(id(message))
+        if wanted:
+            calls = list(_value(message, "tool_calls") or ())
+            kept = [call for call in calls if _call_name(call) not in wanted]
+            if len(kept) != len(calls):
+                if kept:
+                    survivors.append(_clone_message_update(message, "tool_calls", kept))
+                    continue
+                cloned = _clone_message_drop(message, "tool_calls")
+                if not _has_content(cloned):
+                    emptied += 1
+                    continue
+                survivors.append(cloned)
+                continue
+        survivors.append(message)
+    return survivors, {
+        "names": names,
+        "calls": len(dropped),
+        "results": results,
+        "emptied": emptied,
+    }
+
+
+def _resolve_declared_tools(req: Any, func_tool: Any) -> frozenset[str] | None:
+    if func_tool is not _UNSET:
+        wire_declared = declared_tool_names(SimpleNamespace(func_tool=func_tool))
+        if wire_declared and (wire_declared & DEFERRED_TOOL_META_NAMES):
+            req_declared = declared_tool_names(req)
+            if req_declared is not None:
+                return wire_declared | req_declared
+        return wire_declared
+    return declared_tool_names(req)
+
+
+def _compaction_session_key(event: Any, req: Any) -> str:
+    parts: list[str] = []
+    umo = getattr(event, "unified_msg_origin", None) if event is not None else None
+    if isinstance(umo, str) and umo.strip():
+        parts.append(umo.strip())
+    conv = getattr(req, "conversation", None) if req is not None else None
+    cid = getattr(conv, "cid", None) if conv is not None else None
+    if isinstance(cid, str) and cid.strip():
+        parts.append(f"cid:{cid.strip()}")
+    return "::".join(parts) if parts else f"__ephemeral__:{id(event)}"
+
+
+def attach_core_reply_wire_compaction(
+    event: Any,
+    req: Any = None,
+    *,
+    config: Any = None,
+    runtime: WireCompactionRuntime | None = None,
+) -> bool:
+    """Attach opt-in wire compaction policy during ``on_llm_request`` without mutating ``req.contexts``.
+
+    When ``tool_result_compaction_enabled`` is active on a managed turn with tools
+    declared, also registers the session-scoped ``companion_v2_read_tool_result``
+    production tool onto ``req.func_tool`` so condensed payloads can be retrieved
+    end-to-end on demand.
+
+    Returns ``False`` (and clears any stale binding) when both compaction toggles are
+    disabled (default), guaranteeing zero CPU overhead and 100% untouched requests.
+    """
+    if event is None:
+        return False
+    setter = getattr(event, "set_extra", None)
+    settings = parse_runtime_compaction_settings(config, strict=False)
+    if not settings.any_enabled:
+        if req is not None:
+            _strip_read_tool_result_tool(req)
+        if callable(setter):
+            try:
+                setter(CORE_WIRE_COMPACTION_EXTRA, None)
+            except Exception:
+                pass
+        return False
+    session_key = _compaction_session_key(event, req)
+    binding = {
+        "settings": settings,
+        "runtime": runtime,
+        "session_key": session_key,
+    }
+    if callable(setter):
+        try:
+            setter(CORE_WIRE_COMPACTION_EXTRA, binding)
+        except Exception:
+            return False
+    if req is not None:
+        if settings.tool_result.enabled and runtime is not None:
+            inject_read_tool_result_tool(
+                event,
+                req,
+                runtime=runtime,
+                session_key=session_key,
+            )
+        else:
+            _strip_read_tool_result_tool(req)
+    return True
+
+
+def _resolve_compaction_binding(
+    event: Any,
+    req: Any,
+    config: Any,
+    compaction_runtime: WireCompactionRuntime | None,
+) -> tuple[RuntimeCompactionSettings, WireCompactionRuntime | None, str]:
+    attached: dict[str, Any] | None = None
+    getter = getattr(event, "get_extra", None) if event is not None else None
+    if callable(getter):
+        try:
+            raw = getter(CORE_WIRE_COMPACTION_EXTRA)
+            if isinstance(raw, dict):
+                attached = raw
+        except Exception:
+            attached = None
+
+    if config is not None:
+        settings = parse_runtime_compaction_settings(config, strict=False)
+    elif attached is not None and isinstance(attached.get("settings"), RuntimeCompactionSettings):
+        settings = attached["settings"]
+    else:
+        settings = RuntimeCompactionSettings()
+
+    if not settings.any_enabled:
+        return settings, None, ""
+
+    runtime = compaction_runtime
+    if runtime is None and attached is not None and isinstance(attached.get("runtime"), WireCompactionRuntime):
+        runtime = attached["runtime"]
+    if runtime is None:
+        runtime = WireCompactionRuntime()
+
+    session_key = (
+        str(attached.get("session_key") or "").strip()
+        if attached is not None and config is None
+        else ""
+    ) or _compaction_session_key(event, req)
+    return settings, runtime, session_key
+
+
+def _to_compaction_dict(message: Any) -> dict[str, Any]:
+    """Project a dict or AstrBot ``Message`` into a canonical dict for compaction analysis."""
+    role = str(_value(message, "role") or "")
+    raw_content = _value(message, "content")
+    if isinstance(raw_content, str) or raw_content is None:
+        content: Any = raw_content
+    elif isinstance(raw_content, Sequence) and not isinstance(raw_content, (bytes, bytearray)):
+        parts: list[Any] = []
+        for part in raw_content:
+            if isinstance(part, str):
+                parts.append(part)
+            elif isinstance(part, Mapping):
+                parts.append(dict(part))
+            else:
+                part_type = _value(part, "type")
+                part_dict: dict[str, Any] = {}
+                if part_type is not None:
+                    part_dict["type"] = str(part_type)
+                for attr in ("text", "think", "content", "id", "tool_use_id", "tool_call_id", "signature", "encrypted"):
+                    val = _value(part, attr)
+                    if val is not None:
+                        part_dict[attr] = val
+                image_url = _value(part, "image_url")
+                if image_url is not None:
+                    url_val = _value(image_url, "url")
+                    if url_val is not None:
+                        img_entry: dict[str, Any] = {"url": str(url_val)}
+                        tool_res_idx = _value(image_url, "tool_result_index")
+                        if tool_res_idx is not None:
+                            img_entry["tool_result_index"] = tool_res_idx
+                        part_dict["image_url"] = img_entry
+                    else:
+                        part_dict["image_url"] = str(image_url)
+                parts.append(part_dict)
+        content = parts
+    else:
+        content = str(raw_content)
+
+    projected: dict[str, Any] = {"role": role, "content": content}
+    name = _value(message, "name")
+    if name is not None:
+        projected["name"] = str(name)
+    tool_call_id = _value(message, "tool_call_id")
+    if tool_call_id is not None:
+        projected["tool_call_id"] = str(tool_call_id)
+    call_id = _value(message, "call_id")
+    if call_id is not None:
+        projected["call_id"] = str(call_id)
+    reasoning_signature = _value(message, "reasoning_signature")
+    if reasoning_signature is not None:
+        projected["reasoning_signature"] = str(reasoning_signature)
+    reasoning_content = _value(message, "reasoning_content")
+    if reasoning_content is not None:
+        projected["reasoning_content"] = str(reasoning_content)
+    legacy_fn_call = _value(message, "function_call")
+    if isinstance(legacy_fn_call, Mapping):
+        projected["function_call"] = dict(legacy_fn_call)
+    legacy_tools_ids = _value(message, "tools_call_id")
+    if isinstance(legacy_tools_ids, Sequence) and not isinstance(legacy_tools_ids, (str, bytes)):
+        projected["tools_call_id"] = [str(item) for item in legacy_tools_ids]
+    legacy_tools_names = _value(message, "tools_call_name")
+    if isinstance(legacy_tools_names, Sequence) and not isinstance(legacy_tools_names, (str, bytes)):
+        projected["tools_call_name"] = [str(item) for item in legacy_tools_names]
+    raw_calls = _value(message, "tool_calls")
+    if isinstance(raw_calls, Sequence) and not isinstance(raw_calls, (str, bytes)):
+        calls_out: list[dict[str, Any]] = []
+        for call in raw_calls:
+            cid = _value(call, "id")
+            fn = _value(call, "function")
+            fn_name = _call_name(call)
+            fn_args = _value(fn, "arguments") if fn is not None else _value(call, "arguments")
+            call_entry: dict[str, Any] = {
+                "type": str(_value(call, "type") or "function"),
+                "function": {
+                    "name": str(fn_name or ""),
+                    "arguments": fn_args if isinstance(fn_args, str) else str(fn_args or ""),
+                },
+            }
+            if cid is not None:
+                call_entry["id"] = str(cid)
+            calls_out.append(call_entry)
+        if calls_out:
+            projected["tool_calls"] = calls_out
+    if _value(message, "_turn_continuation", False):
+        projected["_turn_continuation"] = True
+    if isinstance(message, Mapping) and message.get("_pc_compaction_summary") is True:
+        projected["_pc_compaction_summary"] = True
+    return projected
+
+
+def _completed_region_bounds(
+    messages: list[Any],
+    *,
+    current_prompt: Any = None,
+) -> tuple[int, int]:
+    """Return ``(leading_system_end, completed_end)`` protecting system prompts and the active turn."""
+    total = len(messages)
+    leading_system_end = 0
+    while leading_system_end < total:
+        msg = messages[leading_system_end]
+        if _value(msg, "role") != "system":
+            break
+        if is_compaction_summary_message(_to_compaction_dict(msg)):
+            break
+        leading_system_end += 1
+
+    canonical_tail = [_to_compaction_dict(msg) for msg in messages[leading_system_end:]]
+    # Conservatively require at least one real user turn start (excluding
+    # _turn_continuation tool images / steers / reminders) after leading system prompts.
+    has_user = any(
+        str(item.get("role") or "").strip().lower() == "user"
+        and not is_compaction_summary_message(item)
+        and not is_turn_continuation_message(item)
+        for item in canonical_tail
+    )
+    if not has_user:
+        return leading_system_end, leading_system_end
+
+    raw_turn_start = _current_turn_start(messages, current_prompt)
+    completed_end = max(leading_system_end, min(total, raw_turn_start))
+    if completed_end <= leading_system_end:
+        return leading_system_end, leading_system_end
+
+    # Never split a complete conversation turn or an atomic tool-call span at the turn boundary.
+    rel_target = completed_end - leading_system_end
+    for span_start, span_end in find_complete_turn_spans(canonical_tail):
+        if span_start < rel_target < span_end:
+            completed_end = leading_system_end + span_start
+            break
+
+    return leading_system_end, completed_end
+
+
+def _tool_names_by_call_id(messages: Sequence[Any]) -> dict[str, str]:
+    mapping: dict[str, str] = {}
+    for msg in messages:
+        if _value(msg, "role") != "assistant":
+            continue
+        for call in _value(msg, "tool_calls") or ():
+            cid = _value(call, "id")
+            name = _call_name(call)
+            if isinstance(cid, str) and cid and isinstance(name, str) and name:
+                mapping[cid] = name
+    return mapping
+
+
+def _condense_completed_tool_results(
+    completed_body: list[Any],
+    tool_cfg: ToolCondenserConfig,
+    runtime: WireCompactionRuntime,
+    *,
+    session_key: str,
+    declared_tools: frozenset[str] | None,
+) -> tuple[list[Any], int, int]:
+    """Deterministically condense oversized tool outputs strictly within completed turns."""
+    if not tool_cfg.enabled or not completed_body:
+        return completed_body, 0, 0
+
+    call_names = _tool_names_by_call_id(completed_body)
+    lookup_tool_name = ""
+    if declared_tools is not None:
+        if READ_TOOL_RESULT_TOOL_NAME in declared_tools:
+            lookup_tool_name = READ_TOOL_RESULT_TOOL_NAME
+        elif "read_tool_result" in declared_tools:
+            lookup_tool_name = "read_tool_result"
+    include_lookup_hint = bool(lookup_tool_name)
+    resolved_tool_name = lookup_tool_name or READ_TOOL_RESULT_TOOL_NAME
+    working: list[Any] | None = None
+    condensed_count = 0
+    chars_saved = 0
+
+    with runtime._lock:
+        condenser = ToolResultCondenser(tool_cfg, store=runtime.handle_store)
+        for idx, msg in enumerate(completed_body):
+            if _value(msg, "role") != "tool":
+                continue
+            call_id = _value(msg, "tool_call_id") or _value(msg, "call_id")
+            tool_name = str(_value(msg, "name") or (call_names.get(str(call_id), "") if call_id else "")).strip()
+            content = _value(msg, "content")
+
+            if isinstance(content, str):
+                if (
+                    len(content) <= tool_cfg.threshold_chars
+                    or content == MISSING_TOOL_RESULT_TEXT
+                    or content.startswith("[condensed")
+                ):
+                    continue
+                res = condenser.condense_sync(
+                    content,
+                    tool_name=tool_name,
+                    stable_handle=True,
+                    scope=session_key,
+                    include_lookup_hint=include_lookup_hint,
+                    lookup_tool_name=resolved_tool_name,
+                )
+                if not res.condensed:
+                    continue
+                if working is None:
+                    working = list(completed_body)
+                working[idx] = _clone_message_update(msg, "content", res.text)
+                condensed_count += 1
+                chars_saved += max(0, res.original_chars - res.condensed_chars)
+                continue
+
+            if isinstance(content, list):
+                text_indices = [
+                    p_idx
+                    for p_idx, part in enumerate(content)
+                    if _value(part, "type") == "text" and isinstance(_value(part, "text"), str)
+                ]
+                if not text_indices:
+                    continue
+                joined = "\n".join(str(_value(content[p_idx], "text") or "") for p_idx in text_indices)
+                if (
+                    len(joined) <= tool_cfg.threshold_chars
+                    or joined == MISSING_TOOL_RESULT_TEXT
+                    or joined.startswith("[condensed")
+                ):
+                    continue
+                res = condenser.condense_sync(
+                    joined,
+                    tool_name=tool_name,
+                    stable_handle=True,
+                    scope=session_key,
+                    include_lookup_hint=include_lookup_hint,
+                    lookup_tool_name=resolved_tool_name,
+                )
+                if not res.condensed:
+                    continue
+                first_text_idx = text_indices[0]
+                text_idx_set = set(text_indices)
+                rebuilt: list[Any] = []
+                for p_idx, part in enumerate(content):
+                    if p_idx == first_text_idx:
+                        rebuilt.append(_copy_with(part, "text", res.text))
+                    elif p_idx in text_idx_set:
+                        continue
+                    else:
+                        rebuilt.append(part)
+                if working is None:
+                    working = list(completed_body)
+                working[idx] = _clone_message_update(msg, "content", rebuilt)
+                condensed_count += 1
+                chars_saved += max(0, res.original_chars - res.condensed_chars)
+
+    return (working if working is not None else completed_body), condensed_count, chars_saved
+
+
+def _build_summary_wire_message(
+    summary: RollingContextSummary,
+    history_cfg: CompactionConfig,
+    sample_messages: Sequence[Any],
+) -> Any:
+    """Construct a dialogue-material message matching the container's message shape (never role='system')."""
+    resolved_role = history_cfg.summary_role if history_cfg.summary_role in VALID_SUMMARY_ROLES else "user"
+    uses_objects = any(not isinstance(msg, Mapping) for msg in sample_messages)
+    if uses_objects:
+        from astrbot.core.agent.message import Message
+
+        msg = Message(
+            role=resolved_role,
+            content=summary.render_text(max_chars=history_cfg.max_summary_chars),
+        )
+        msg._no_save = True
+        return msg
+    return {
+        "role": resolved_role,
+        "content": summary.render_text(max_chars=history_cfg.max_summary_chars),
+    }
+
+
+def _compact_completed_history(
+    completed_body: list[Any],
+    history_cfg: CompactionConfig,
+    runtime: WireCompactionRuntime,
+    *,
+    session_key: str,
+    sample_messages: Sequence[Any],
+) -> tuple[list[Any], int, bool]:
+    """Run KV-cache-friendly 20% step-batch compaction strictly on complete completed turns."""
+    if not history_cfg.enabled or not completed_body:
+        return completed_body, 0, False
+
+    canonical_body = [_to_compaction_dict(msg) for msg in completed_body]
+
+    with runtime._lock:
+        cursor = runtime.cursor_for(session_key, history_cfg)
+        # Validate cursor against raw completed prefix so session resets or history
+        # truncation cleanly restart compaction without stale summaries.
+        if cursor.compacted_through > 0:
+            cursor_valid = (
+                cursor.compactor.summary is not None
+                and cursor.compacted_through <= len(canonical_body)
+                and history_prefix_digest(canonical_body, up_to=cursor.compacted_through)
+                == cursor.compacted_prefix_hash
+            )
+            if not cursor_valid:
+                cursor.compactor = StepBatchHistoryCompactor(history_cfg)
+                cursor.compacted_through = 0
+                cursor.compacted_prefix_hash = ""
+
+        working_canonical = canonical_body[cursor.compacted_through:]
+        working_original = completed_body[cursor.compacted_through:]
+
+        prev_summary = cursor.compactor.summary
+        prev_count = cursor.compactor.compaction_count
+        prev_hash = cursor.compactor.last_prefix_hash
+
+        result = cursor.compactor.maybe_compact_sync(working_canonical)
+        if result.compacted and result.summary is not None:
+            split_idx = result.compacted_count
+            retained_canonical = working_canonical[split_idx:]
+            retained_original = working_original[split_idx:]
+            valid_turn_start = (
+                not retained_canonical
+                or (
+                    str(retained_canonical[0].get("role") or "").strip().lower() == "user"
+                    and not is_turn_continuation_message(retained_canonical[0])
+                )
+            )
+            if (
+                split_idx <= 0
+                or not valid_turn_start
+                or not validate_tool_span_integrity(retained_canonical)
+                or not tool_call_pairing_is_legal(retained_original)
+            ):
+                cursor.compactor.summary = prev_summary
+                cursor.compactor.compaction_count = prev_count
+                cursor.compactor.last_prefix_hash = prev_hash
+                if cursor.compacted_through > 0 and prev_summary is not None:
+                    summary_msg = _build_summary_wire_message(prev_summary, history_cfg, sample_messages)
+                    return [summary_msg, *working_original], 0, True
+                return completed_body, 0, False
+
+            new_through = cursor.compacted_through + split_idx
+            cursor.compacted_through = new_through
+            cursor.compacted_prefix_hash = history_prefix_digest(canonical_body, up_to=new_through)
+            summary_msg = _build_summary_wire_message(result.summary, history_cfg, sample_messages)
+            return [summary_msg, *retained_original], result.compacted_count, True
+
+        if cursor.compacted_through > 0 and cursor.compactor.summary is not None:
+            summary_msg = _build_summary_wire_message(cursor.compactor.summary, history_cfg, sample_messages)
+            return [summary_msg, *working_original], 0, True
+
+    return completed_body, 0, False
+
+
+def _project_compact_completed_turns(
+    messages: list[Any],
+    *,
+    settings: RuntimeCompactionSettings,
+    runtime: WireCompactionRuntime,
+    session_key: str,
+    current_prompt: Any = None,
+    declared_tools: frozenset[str] | None = None,
+) -> tuple[list[Any], int, int, int, bool]:
+    """Apply opt-in tool-result and step-batch compaction strictly to completed turns."""
+    if not settings.any_enabled or not messages:
+        return messages, 0, 0, 0, False
+
+    leading_system_end, completed_end = _completed_region_bounds(
+        messages,
+        current_prompt=current_prompt,
+    )
+    if completed_end <= leading_system_end:
+        return messages, 0, 0, 0, False
+
+    leading_system = messages[:leading_system_end]
+    completed_body = messages[leading_system_end:completed_end]
+    active_turn = messages[completed_end:]
+
+    was_legal = tool_call_pairing_is_legal(messages)
+
+    projected_completed, tool_condensed, chars_saved = _condense_completed_tool_results(
+        completed_body,
+        settings.tool_result,
+        runtime,
+        session_key=session_key,
+        declared_tools=declared_tools,
+    )
+    projected_completed, history_compacted, summary_active = _compact_completed_history(
+        projected_completed,
+        settings.history,
+        runtime,
+        session_key=session_key,
+        sample_messages=messages,
+    )
+    if not tool_condensed and not history_compacted and not summary_active:
+        return messages, 0, 0, 0, False
+
+    candidate = [*leading_system, *projected_completed, *active_turn]
+    if was_legal and not tool_call_pairing_is_legal(candidate):
+        logger.warning(
+            "[CompanionV2] 出站压缩后工具调用配对复核未通过，已回退未压缩投影 session=%s",
+            session_key,
+        )
+        return messages, 0, 0, 0, False
+    return candidate, tool_condensed, chars_saved, history_compacted, summary_active
+
+
+def project_wire_messages(
+    messages: Any,
+    *,
+    event: Any = None,
+    req: Any = None,
+    func_tool: Any = _UNSET,
+    include_orphan_pairing: bool = True,
+    trim_historical_reasoning: bool = True,
+    where: str = "wire_projection",
+    config: Any = None,
+    compaction_runtime: WireCompactionRuntime | None = None,
+) -> tuple[Any, WireProjectionStats]:
+    """Return a provider-safe copy of *messages* without mutating the input list or items."""
+    if not isinstance(messages, list) or not messages:
+        return messages, WireProjectionStats()
+
+    managed = _is_companion_turn(event) if event is not None else False
+    if not managed:
+        if not include_orphan_pairing:
+            return messages, WireProjectionStats()
+        projected, removed = _project_drop_orphan_tool_batches(messages)
+        if removed:
+            logger.warning(
+                "[CompanionV2] 出站投影已清理缺少工具结果的历史轮次 mode=wire_projection where=%s batches=%s",
+                where, removed,
+            )
+        return projected, WireProjectionStats(orphan_batches_removed=removed)
+
+    working: list[Any] = messages
+    reasoning_trimmed = 0
+    if trim_historical_reasoning:
+        working, reasoning_trimmed = _project_trim_reasoning(
+            working, current_prompt=getattr(req, "prompt", None),
+        )
+    if reasoning_trimmed:
+        logger.info(
+            "[CompanionV2] 出站投影已清理历史助手思考 mode=wire_projection where=%s messages=%s event_ref=%s",
+            where, reasoning_trimmed, _event_ref(event),
+        )
+
+    working, pc_instr_normalized = _project_normalize_pc_instructions(working)
+    if pc_instr_normalized:
+        logger.info(
+            "[CompanionV2] 出站投影已整理历史 Breeze 表演说明 mode=wire_projection where=%s messages=%s event_ref=%s",
+            where, pc_instr_normalized, _event_ref(event),
+        )
+
+    pairing_filled = 0
+    pairing_dropped = 0
+    try:
+        # Operate on a shallow copy so repair_tool_call_pairing never mutates caller's list.
+        pairing_copy = list(working)
+        report = repair_tool_call_pairing(
+            pairing_copy,
+            placeholder=MISSING_TOOL_RESULT_TEXT,
+            factory=_factory_for(pairing_copy),
+        )
+        if report.changed:
+            working = pairing_copy
+            pairing_filled = report.filled
+            pairing_dropped = report.dropped_isolated_tool_messages
+            logger.warning(
+                "[CompanionV2] 出站投影已修复历史工具调用配对 mode=wire_projection where=%s "
+                "filled=%s dropped_isolated=%s event_ref=%s",
+                where, pairing_filled, pairing_dropped, _event_ref(event),
+            )
+    except Exception:
+        logger.warning(
+            "[CompanionV2] 出站投影历史工具调用配对复核失败，保留原样继续 where=%s event_ref=%s",
+            where, _event_ref(event), exc_info=True,
+        )
+
+    declared = _resolve_declared_tools(req, func_tool)
+    undeclared_report: dict[str, Any] = {}
+    if declared is not None:
+        try:
+            working, undeclared_report = _project_drop_undeclared_companion_calls(working, declared)
+        except Exception:
+            logger.warning(
+                "[CompanionV2] 出站投影未挂载工具调用清理失败，保留原样继续 where=%s event_ref=%s",
+                where, _event_ref(event), exc_info=True,
+            )
+            undeclared_report = {}
+        if undeclared_report:
+            turn, reference = turn_identity(event)
+            logger.warning(
+                "[CompanionV2] 出站投影已移除未挂载陪伴工具调用 mode=wire_projection reason=tool_not_in_request "
+                "where=%s tools=%s calls=%s results=%s emptied=%s declared=%s turn=%s event_ref=%s",
+                where,
+                ",".join(undeclared_report["names"]),
+                undeclared_report["calls"],
+                undeclared_report["results"],
+                undeclared_report["emptied"],
+                summarize_names(declared),
+                turn,
+                reference,
+            )
+
+    tool_results_condensed = 0
+    tool_result_chars_saved = 0
+    history_compacted = 0
+    history_summary_active = False
+    compaction_settings, active_runtime, session_key = _resolve_compaction_binding(
+        event, req, config, compaction_runtime,
+    )
+    if compaction_settings.any_enabled and active_runtime is not None:
+        try:
+            (
+                working,
+                tool_results_condensed,
+                tool_result_chars_saved,
+                history_compacted,
+                history_summary_active,
+            ) = _project_compact_completed_turns(
+                working,
+                settings=compaction_settings,
+                runtime=active_runtime,
+                session_key=session_key,
+                current_prompt=getattr(req, "prompt", None),
+                declared_tools=declared,
+            )
+            if tool_results_condensed or history_compacted:
+                logger.info(
+                    "[CompanionV2] 出站投影已应用已完成轮次压缩 mode=wire_projection where=%s "
+                    "tool_condensed=%s chars_saved=%s history_compacted=%s summary_active=%s event_ref=%s",
+                    where,
+                    tool_results_condensed,
+                    tool_result_chars_saved,
+                    history_compacted,
+                    history_summary_active,
+                    _event_ref(event),
+                )
+        except Exception:
+            logger.warning(
+                "[CompanionV2] 出站投影已完成轮次压缩失败，保留原样继续 where=%s event_ref=%s",
+                where, _event_ref(event), exc_info=True,
+            )
+            tool_results_condensed = 0
+            tool_result_chars_saved = 0
+            history_compacted = 0
+            history_summary_active = False
+
+    stats = WireProjectionStats(
+        reasoning_trimmed=reasoning_trimmed,
+        pc_instr_normalized=pc_instr_normalized,
+        pairing_filled=pairing_filled,
+        pairing_dropped_isolated=pairing_dropped,
+        undeclared_calls_dropped=int(undeclared_report.get("calls", 0) or 0),
+        undeclared_results_dropped=int(undeclared_report.get("results", 0) or 0),
+        undeclared_emptied=int(undeclared_report.get("emptied", 0) or 0),
+        undeclared_names=tuple(undeclared_report.get("names") or ()),
+        tool_results_condensed=tool_results_condensed,
+        tool_result_chars_saved=tool_result_chars_saved,
+        history_compacted=history_compacted,
+        history_summary_active=history_summary_active,
+    )
+    return working, stats
+
+
+def _record_projection_stats(event: Any, stats: WireProjectionStats) -> None:
+    getter = getattr(event, "get_extra", None)
+    if not callable(getter):
+        return
+    try:
+        state = getter(CORE_WIRE_PROJECTION_EXTRA)
+    except Exception:
+        return
+    if isinstance(state, dict):
+        state["last_stats"] = stats
+        state["invocations"] = int(state.get("invocations", 0) or 0) + 1
+        if stats.changed:
+            state["changed_invocations"] = int(state.get("changed_invocations", 0) or 0) + 1
+
+
+def install_core_reply_wire_projection(
+    event: Any,
+    run_context: Any,
+    *,
+    trim_historical_reasoning: bool = True,
+    config: Any = None,
+    compaction_runtime: WireCompactionRuntime | None = None,
+) -> bool:
+    """Install a read-only outbound wire projection wrapper on the active runner.
+
+    Returns ``True`` when the outbound wrapper is active (so callers must NOT mutate
+    ``run_context.messages`` in place), or ``False`` when no compatible runner hook
+    is available and callers should fall back to legacy repair.
+    """
+    if event is None or run_context is None:
+        return False
+    getter = getattr(event, "get_extra", None)
+    setter = getattr(event, "set_extra", None)
+    existing = getter(CORE_WIRE_PROJECTION_EXTRA) if callable(getter) else None
+    if isinstance(existing, dict) and existing.get("run_context") is run_context:
+        return True
+
+    try:
+        from .core_reply_tool_dispatch import active_core_runner
+        runner = active_core_runner(event, run_context)
+    except Exception:
+        runner = None
+    if runner is None:
+        return False
+
+    recorded = getattr(runner, "_recorded_responses", None)
+    if callable(recorded):
+        had_local = "_recorded_responses" in getattr(runner, "__dict__", {})
+        old_local = getattr(runner, "__dict__", {}).get("_recorded_responses")
+
+        async def projected_recorded_responses(payload, *, contexts, streaming, **kwargs):
+            func_tool = payload.get("func_tool", _UNSET) if isinstance(payload, Mapping) else _UNSET
+            projected, stats = project_wire_messages(
+                contexts,
+                event=event,
+                req=getattr(runner, "req", None),
+                trim_historical_reasoning=trim_historical_reasoning,
+                func_tool=func_tool,
+                where="runner._recorded_responses",
+                config=config,
+                compaction_runtime=compaction_runtime,
+            )
+            _record_projection_stats(event, stats)
+            async with aclosing(
+                recorded(payload, contexts=projected, streaming=streaming, **kwargs)
+            ) as responses:
+                async for response in responses:
+                    yield response
+
+        setattr(runner, "_recorded_responses", projected_recorded_responses)
+        state = {
+            "runner": runner,
+            "run_context": run_context,
+            "method": "_recorded_responses",
+            "had_local": had_local,
+            "old_local": old_local,
+            "wrapper": projected_recorded_responses,
+            "invocations": 0,
+            "changed_invocations": 0,
+            "last_stats": WireProjectionStats(),
+        }
+        if callable(setter):
+            try:
+                setter(CORE_WIRE_PROJECTION_EXTRA, state)
+            except Exception:
+                pass
+        return True
+
+    sanitizer = getattr(runner, "_sanitize_contexts_for_provider", None)
+    if callable(sanitizer):
+        had_local = "_sanitize_contexts_for_provider" in getattr(runner, "__dict__", {})
+        old_local = getattr(runner, "__dict__", {}).get("_sanitize_contexts_for_provider")
+
+        def projected_sanitize(contexts, *args, **kwargs):
+            projected, stats = project_wire_messages(
+                contexts,
+                event=event,
+                req=getattr(runner, "req", None),
+                trim_historical_reasoning=trim_historical_reasoning,
+                where="runner._sanitize_contexts_for_provider",
+                config=config,
+                compaction_runtime=compaction_runtime,
+            )
+            _record_projection_stats(event, stats)
+            return sanitizer(projected, *args, **kwargs)
+
+        setattr(runner, "_sanitize_contexts_for_provider", projected_sanitize)
+        state = {
+            "runner": runner,
+            "run_context": run_context,
+            "method": "_sanitize_contexts_for_provider",
+            "had_local": had_local,
+            "old_local": old_local,
+            "wrapper": projected_sanitize,
+            "invocations": 0,
+            "changed_invocations": 0,
+            "last_stats": WireProjectionStats(),
+        }
+        if callable(setter):
+            try:
+                setter(CORE_WIRE_PROJECTION_EXTRA, state)
+            except Exception:
+                pass
+        return True
+
+    return False
+
+
+def restore_core_reply_wire_projection(event: Any, run_context: Any = None) -> None:
+    """Restore the runner's original outbound method after a turn finishes."""
+    getter = getattr(event, "get_extra", None)
+    if not callable(getter):
+        return
+    try:
+        state = getter(CORE_WIRE_PROJECTION_EXTRA)
+    except Exception:
+        return
+    if not isinstance(state, dict):
+        return
+    if run_context is not None and state.get("run_context") is not run_context:
+        return
+    runner = state.get("runner")
+    method = state.get("method")
+    wrapper = state.get("wrapper")
+    if runner is not None and isinstance(method, str) and getattr(runner, method, None) is wrapper:
+        try:
+            if state.get("had_local"):
+                setattr(runner, method, state.get("old_local"))
+            else:
+                delattr(runner, method)
+        except Exception:
+            pass
+    setter = getattr(event, "set_extra", None)
+    if callable(setter):
+        try:
+            setter(CORE_WIRE_PROJECTION_EXTRA, None)
+            setter(CORE_WIRE_COMPACTION_EXTRA, None)
+        except Exception:
+            pass

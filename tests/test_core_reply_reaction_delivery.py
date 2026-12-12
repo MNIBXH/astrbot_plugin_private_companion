@@ -1,5 +1,6 @@
 """Native reaction attachments use owned originals and actual SDK wire formats."""
 
+import asyncio
 import json
 import unittest
 
@@ -11,9 +12,13 @@ from types import SimpleNamespace as NS
 
 from astrbot_host.core_reply import CORE_REPLY_CONTEXT_EXTRA, activate_core_reply_delivery_guard, prepare_core_reply_event
 from astrbot_host.core_reply_reaction_delivery import (
+    REACTION_RETRIEVAL_TIMEOUT_MARGIN_SECONDS,
+    _reaction_retrieval_timeout_seconds,
     capture_core_reaction_intent, observe_core_reaction_response, prepare_core_reaction_message,
+    prepare_reaction_turn,
 )
 from astrbot_host.core_reply_tools import inject_core_reply_tools
+from companion_v2.decision.turn_intent_bundle import parse_turn_intent_bundle
 from companion_v2.execution.models import TaskError, require
 from companion_v2.conversation.voice_reply import VoiceReplyPolicy
 from companion_v2.expression.reply_intent import authored_reply_decision, extract_reply_intent
@@ -40,6 +45,44 @@ class ReplyIntentTests(unittest.TestCase):
         text = '晚安。<PC-reaction-expression>{"intent":"温柔道晚安"}</pcc reaction_expression>'
         self.assertEqual(extract_reply_intent(text), ("晚安。", "温柔道晚安"))
 
+    def test_outer_retrieval_timeout_accounts_for_vision_review_and_fallback_budgets(self):
+        # Regression: timeout_seconds=5 with vision_review_timeout_seconds=15 previously
+        # hit outer wait_for(timeout=15s) before _review() could time out and fail open.
+        prod_settings = {
+            "timeout_seconds": 5,
+            "vision_review": True,
+            "vision_review_timeout_seconds": 15,
+            "vision_review_provider": "",
+            "analysis_provider": "primary-vision",
+            "vision_review_fallback_provider": "",
+        }
+        budget = _reaction_retrieval_timeout_seconds(
+            prod_settings,
+            reaction_settings=NS(vision_verify_mode="embedding", candidate_limit=6),
+        )
+        self.assertEqual(budget, 5 * 2 + 15 * 3 + REACTION_RETRIEVAL_TIMEOUT_MARGIN_SECONDS)
+
+        with_fallback = {**prod_settings, "vision_review_fallback_provider": "backup-vision"}
+        fallback_budget = _reaction_retrieval_timeout_seconds(
+            with_fallback,
+            reaction_settings=NS(vision_verify_mode="always", candidate_limit=6),
+        )
+        self.assertEqual(fallback_budget, 5 * 2 + 15 * 2 * 3 + REACTION_RETRIEVAL_TIMEOUT_MARGIN_SECONDS)
+
+        single_candidate = _reaction_retrieval_timeout_seconds(
+            prod_settings,
+            reaction_settings=NS(vision_verify_mode="embedding", candidate_limit=1),
+        )
+        self.assertEqual(single_candidate, 5 * 2 + 15 + REACTION_RETRIEVAL_TIMEOUT_MARGIN_SECONDS)
+
+        disabled_store = _reaction_retrieval_timeout_seconds({**prod_settings, "vision_review": False})
+        self.assertEqual(disabled_store, 15.0)
+        disabled_mode = _reaction_retrieval_timeout_seconds(
+            prod_settings,
+            reaction_settings=NS(vision_verify_mode="off", candidate_limit=6),
+        )
+        self.assertEqual(disabled_mode, 15.0)
+
 
 class CoreReplyReactionDeliveryTests(MultiFixture, unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
@@ -52,7 +95,7 @@ class CoreReplyReactionDeliveryTests(MultiFixture, unittest.IsolatedAsyncioTestC
         self.queued = []
         self.event_number = 0
 
-    async def prepare(self, *, mode="separate_after", text="你好", enabled=True, has_image=True):
+    async def prepare(self, *, mode="separate_after", text="你好", enabled=True, has_image=True, turn_intent_bundle=None):
         cfg = self.semantic.store.settings()
         self.semantic.store.configure({"reactions_delivery_mode": mode, "reactions_image_format": "qq_emoji",
                                       "reactions_enabled": enabled}, cfg["revision"])
@@ -61,6 +104,12 @@ class CoreReplyReactionDeliveryTests(MultiFixture, unittest.IsolatedAsyncioTestC
         event.get_platform_name = lambda: "aiocqhttp"
         prepared = require(await self.controller.prepare_core_reply(event))
         context = prepared["context"]
+        if turn_intent_bundle is not None:
+            prepared["turn_intent_bundle"] = turn_intent_bundle
+            prepare_reaction_turn(
+                self.semantic, context, prepared["native_input"], prepared["turn_id"],
+                turn_intent_bundle=turn_intent_bundle,
+            )
         self.original = animation()
         if has_image:
             self.semantic.reactions.import_image(self.semantic.ensure_reaction_catalog(context), self.original,
@@ -83,7 +132,9 @@ class CoreReplyReactionDeliveryTests(MultiFixture, unittest.IsolatedAsyncioTestC
     async def test_original_qq_sticker_is_sent_after_primary_and_usage_tracks_real_return(self):
         event, message = await self.prepare()
         self.assertFalse(event.get_extra("enable_streaming"))
-        self.assertIn("<pc_reaction_expression>", self.request.system_prompt)
+        self.assertNotIn("<pc_reaction_expression>", self.request.system_prompt)
+        self.assertIn("<pc_reaction_expression>",
+                      event.get_extra(CORE_REPLY_CONTEXT_EXTRA)["_turn_notes"]["reactions"])
         retrieval_started_after = []
         search_native = self.semantic.reactions.search_native
 
@@ -131,6 +182,73 @@ class CoreReplyReactionDeliveryTests(MultiFixture, unittest.IsolatedAsyncioTestC
         self.assertEqual(core["_reaction_reply"]["reason"], "intent_authored")
         self.assertFalse(core["_reaction_reply"].get("attempted", False))
 
+    async def test_final_reply_prefetch_runs_during_primary_send_and_is_used_once(self):
+        event, message = await self.prepare()
+        event.get_result = lambda: NS(result_content_type=NS(name="LLM_RESULT"), chain=message.chain)
+        core = event.get_extra(CORE_REPLY_CONTEXT_EXTRA)
+        primary_send = core["_original_send"]
+        search_native = self.semantic.reactions.search_native
+        began, allow_search = asyncio.Event(), asyncio.Event()
+        searched = []
+
+        async def search(*args, **kwargs):
+            searched.append(len(event.sent))
+            began.set()
+            await allow_search.wait()
+            return await search_native(*args, **kwargs)
+
+        async def send(chain):
+            if not event.sent:
+                await asyncio.wait_for(began.wait(), 2)
+                self.assertFalse(core["_reaction_reply"].get("attempted", False))
+                allow_search.set()
+            return await primary_send(chain)
+
+        self.semantic.reactions.search_native = search
+        core["_original_send"] = send
+        await event.send(message)
+        self.assertEqual(searched, [0])
+        self.assertEqual(len(event.sent), 2)
+        self.assertEqual(event.sent[0].get_plain_text(), "你好！")
+        wire = await AiocqhttpMessageEvent._parse_onebot_json(event.sent[1])
+        self.assertEqual(wire[0]["type"], "image")
+        self.assertEqual(wire[0]["data"]["sub_type"], 1)
+        self.assertEqual(len(self.queued), 1)
+        self.assertNotIn("prefetch_task", core["_reaction_reply"])
+
+    async def test_private_input_cancels_pending_reaction_prefetch(self):
+        event, message = await self.prepare()
+        event.get_result = lambda: NS(result_content_type=NS(name="LLM_RESULT"), chain=message.chain)
+        core = event.get_extra(CORE_REPLY_CONTEXT_EXTRA)
+        began, cancelled, interrupt = asyncio.Event(), asyncio.Event(), asyncio.Event()
+        primary_sent = asyncio.Event()
+        primary_send = core["_original_send"]
+        core["_private_input_signal"] = interrupt
+
+        async def search(*args, **kwargs):
+            began.set()
+            try:
+                await asyncio.Future()
+            finally:
+                cancelled.set()
+
+        async def send_primary(chain):
+            result = await primary_send(chain)
+            primary_sent.set()
+            return result
+
+        self.semantic.reactions.search_native = search
+        core["_original_send"] = send_primary
+        send = asyncio.create_task(event.send(message))
+        await asyncio.wait_for(began.wait(), 2)
+        await asyncio.wait_for(primary_sent.wait(), 2)
+        interrupt.set()
+        await asyncio.wait_for(send, 2)
+        await asyncio.wait_for(cancelled.wait(), 2)
+        self.assertEqual([type(item.chain[0]) for item in event.sent], [Plain])
+        self.assertEqual(self.queued, [])
+        self.assertNotIn("prefetch_task", core["_reaction_reply"])
+
     async def test_before_and_same_message_delivery_modes_keep_caption_once(self):
         for mode in ("separate_before", "same_message"):
             event, message = await self.prepare(mode=mode)
@@ -141,8 +259,9 @@ class CoreReplyReactionDeliveryTests(MultiFixture, unittest.IsolatedAsyncioTestC
             self.assertEqual(first_wire[0]["type"], "image" if mode == "separate_before" else "text")
 
     async def test_opt_out_and_disabled_feature_preserve_plain_reply(self):
-        for enabled, text in ((False, "你好"), (True, "不要发表情包")):
-            event, message = await self.prepare(enabled=enabled, text=text)
+        opt_out_bundle = parse_turn_intent_bundle({"sticker_pref_signal": "opt_out"})
+        for enabled, text, bundle in ((False, "你好", None), (True, "不要发表情包", opt_out_bundle)):
+            event, message = await self.prepare(enabled=enabled, text=text, turn_intent_bundle=bundle)
             await event.send(message)
             self.assertEqual([item.get_plain_text() for item in event.sent], ["你好！"])
             self.assertEqual(self.queued, [])
@@ -180,21 +299,46 @@ class CoreReplyReactionDeliveryTests(MultiFixture, unittest.IsolatedAsyncioTestC
         self.assertEqual(len(sent), 2)
 
     async def test_voice_and_sticker_share_the_native_reply_without_duplicate_text(self):
+        from astrbot_host.core_reply_segmentation import prepare_core_reply_segmentation
         from astrbot_host.core_reply_voice import prepare_core_reply_voice_message
         event, message = await self.prepare()
+        parts = [message.chain[0], Plain("再见！")]
+        event.get_result = lambda: NS(result_content_type=NS(name="LLM_RESULT"), chain=parts)
         core = event.get_extra(CORE_REPLY_CONTEXT_EXTRA)
-        core["prepared"]["voice_reply_policy"] = VoiceReplyPolicy(position="after_text")
+        search_started, voice_started = asyncio.Event(), asyncio.Event()
+        search_native = self.semantic.reactions.search_native
+
+        async def search(*args, **kwargs):
+            search_started.set()
+            return await search_native(*args, **kwargs)
+
+        self.semantic.reactions.search_native = search
+        core["prepared"]["voice_reply_policy"] = VoiceReplyPolicy(position="after_text", segment_mode="whole")
+        core["prepared"].setdefault("segmentation_settings", {})
+        rendered = []
+
         async def prepare(current, message, authorize, index, count):
-            message = await prepare_core_reaction_message(event, message, authorize=authorize)
-            async def render(*_, **__):
+            message = await prepare_core_reaction_message(event, message, authorize=authorize,
+                                                          segment_index=index, segment_count=count)
+            async def render(_context, text, **_options):
+                rendered.append(text)
+                voice_started.set()
+                await asyncio.wait_for(search_started.wait(), 2)
                 return {"type": "record", "data": {"file": "base64://YQ=="}}
             return await prepare_core_reply_voice_message(event, current, message,
-                renderer=render, delivery=None, authorize=authorize)
+                renderer=render, delivery=None, authorize=authorize,
+                segment_index=index, segment_count=count)
         core["prepare_send"] = prepare
-        await event.send(message)
-        self.assertEqual(len(event.sent), 3)
-        self.assertEqual([type(chain.chain[0]) for chain in event.sent[:2]], [Plain, Record])
-        self.assertEqual("".join(chain.get_plain_text() for chain in event.sent), "你好！")
+        prepare_core_reply_segmentation(event)
+        await event.send(MessageChain(chain=[parts[0]]))
+        await asyncio.wait_for(voice_started.wait(), 2)
+        await asyncio.wait_for(search_started.wait(), 2)
+        self.assertEqual([chain.get_plain_text() for chain in event.sent], ["你好！"])
+        await event.send(MessageChain(chain=[parts[1]]))
+        self.assertEqual(len(event.sent), 4)
+        self.assertEqual([type(chain.chain[0]) for chain in event.sent[:3]], [Plain, Plain, Record])
+        self.assertEqual("".join(chain.get_plain_text() for chain in event.sent), "你好！再见！")
+        self.assertEqual(rendered, ["你好！\n再见！"])
         self.assertEqual(len(self.queued), 1)
         wire = await AiocqhttpMessageEvent._parse_onebot_json(event.sent[-1])
         self.assertEqual(wire[0]["data"]["sub_type"], 1)
@@ -260,3 +404,41 @@ class CoreReplyReactionDeliveryTests(MultiFixture, unittest.IsolatedAsyncioTestC
             await event.send(message)
         self.assertEqual(event.sent, [])
         self.assertEqual(self.queued, [])
+
+    async def test_outer_timeout_allows_inner_vision_review_fail_open_to_deliver(self):
+        import asyncio
+        from unittest.mock import patch
+
+        event, message = await self.prepare(mode="separate_after")
+        orig_settings = self.semantic.store.settings()
+        # With timeout_seconds=0.10, the legacy timeout_seconds * 3 = 0.30s ceiling
+        # would cancel search (0.08s) + vision review timeout (0.25s) = 0.33s before
+        # _review() could fail open; the new budget includes vision_review_timeout_seconds.
+        fast_settings = {
+            **orig_settings,
+            "timeout_seconds": 0.10,
+            "vision_review": True,
+            "vision_review_timeout_seconds": 0.25,
+            "vision_review_provider": "slow-vision",
+            "vision_review_fallback_provider": "",
+        }
+        orig_embed = self.semantic.gateway.port.embed
+
+        async def delayed_embed(*args, **kwargs):
+            await asyncio.sleep(0.08)
+            return await orig_embed(*args, **kwargs)
+
+        async def hanging_analyze(provider_id, prompt, urls):
+            await asyncio.sleep(1.0)
+            return {"fit": True, "reason": "late"}
+
+        self.semantic.gateway.port.embed = delayed_embed
+        self.semantic.gateway.port.analyze = hanging_analyze
+        with patch.object(self.semantic.store, "settings", return_value=fast_settings):
+            await event.send(message)
+
+        self.assertEqual(len(event.sent), 2)
+        reaction = event.get_extra(CORE_REPLY_CONTEXT_EXTRA)["_reaction_reply"]
+        self.assertEqual(reaction["reason"], "prepared")
+        self.assertEqual(reaction["payload"]["items"][0]["review"]["state"], "unavailable")
+        self.assertEqual(reaction["payload"]["items"][0]["review"]["code"], "TimeoutError")

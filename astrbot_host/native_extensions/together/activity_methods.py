@@ -701,6 +701,9 @@ class TogetherActivityMethods:
             MemoryPushRecord,
             push_memory,
             push_memory_id,
+            resolve_push_user_name,
+            sanitize_memory_push_id,
+            sanitize_memory_push_name,
         )
 
         application = resolved.application if resolved is not None else None
@@ -713,34 +716,63 @@ class TogetherActivityMethods:
         native_scope_id = room.user_id
         bot_id = ''
         bot_account_id = ''
+        persona_id = ''
         if context is not None:
             platform = str(getattr(context.scope, 'platform', '') or '')
             raw_session_id = str(getattr(context.scope, 'session_id', '') or room.user_id)
             native_scope_id = str(getattr(context.scope, 'native_scope_id', '') or room.user_id)
             bot_id = str(getattr(context.scope, 'bot_id', '') or '')
             bot_account_id = str(getattr(context.scope, 'account_id', '') or '')
+            if room.native_v2 is not None:
+                persona_id = sanitize_memory_push_id(getattr(room.native_v2, 'persona_id', ''), limit=96)
         elif room.native_v2 is not None:
             platform = str(room.native_v2.platform or '')
             raw_session_id = str(room.native_v2.session_id or room.user_id)
             bot_id = str(room.native_v2.bot_id or '')
             bot_account_id = str(room.native_v2.account_id or '')
+            persona_id = sanitize_memory_push_id(getattr(room.native_v2, 'persona_id', ''), limit=96)
         else:
             platform_ids = self._astrbot_conversation_platform_ids()
             platform = platform_ids[0] if platform_ids else ''
+            persona_id = sanitize_memory_push_id(getattr(self, 'persona_id', ''), limit=96)
+        if persona_id == '[%None]':
+            persona_id = ''
         session_id = canonical_private_session_id(platform, raw_session_id, native_scope_id) or raw_session_id
         bot_name = ''
         room_bot_name = getattr(self, '_room_bot_name', None)
         if callable(room_bot_name):
             try:
-                bot_name = _single_line(room_bot_name(room), 60)
+                bot_name = sanitize_memory_push_name(_single_line(room_bot_name(room), 60))
             except Exception:
                 bot_name = ''
+        user_name = ''
+        if application is not None and context is not None:
+            user_name = resolve_push_user_name(getattr(application, 'runtime', None), context, at=now)
+        if not user_name:
+            user_name = sanitize_memory_push_name(_single_line(getattr(room, 'user_name', '') or '', 80))
         memory_type = {'watch': 'shared_watch', 'call': 'shared_call'}.get(room.mode, 'shared_experience')
         memory_id = (
             push_memory_id(PUSH_SHARED_EXPERIENCE, 'together_room', room.room_id)
             if epoch <= 0
             else push_memory_id(PUSH_SHARED_EXPERIENCE, 'together_room', room.room_id, f'epoch:{epoch}')
         )
+        metadata_items = [
+            ('source', 'together_room'),
+            ('visibility', 'private_owner'),
+            ('room_id', room.room_id),
+            ('watch_epoch', epoch),
+            ('mode', room.mode),
+            ('memory_type', memory_type),
+            ('user_id', room.user_id),
+            ('bot_id', bot_id),
+            ('bot_name', bot_name),
+            ('owner_bot_id', bot_account_id or bot_id),
+            ('visual_digest_count', len(getattr(room, 'visual_digest_ring', ()) or ())),
+        ]
+        if user_name:
+            metadata_items.append(('user_name', user_name))
+        if persona_id:
+            metadata_items.append(('persona_id', persona_id))
         record = MemoryPushRecord(
             memory_id=memory_id,
             content=summary,
@@ -751,19 +783,7 @@ class TogetherActivityMethods:
             occurred_at=now.isoformat(),
             tags=('shared_experience', room.mode, 'together_room'),
             visibility='private_owner',
-            metadata=(
-                ('source', 'together_room'),
-                ('visibility', 'private_owner'),
-                ('room_id', room.room_id),
-                ('watch_epoch', epoch),
-                ('mode', room.mode),
-                ('memory_type', memory_type),
-                ('user_id', room.user_id),
-                ('bot_id', bot_id),
-                ('bot_name', bot_name),
-                ('owner_bot_id', bot_account_id or bot_id),
-                ('visual_digest_count', len(getattr(room, 'visual_digest_ring', ()) or ())),
-            ),
+            metadata=tuple(metadata_items),
             confidence=0.9,
             importance=0.72,
             context=context,
@@ -840,6 +860,27 @@ class TogetherActivityMethods:
                 expected_revision=expected_rev,
             )
             room.shared_experience_revision = saved_rev
+            try:
+                from companion_v2.references.service import owner_key as role_owner_key
+                from companion_v2.role_work.shared_activity_seed import (
+                    build_together_diary_seed, local_date_for, record_shared_activity_diary_seed,
+                )
+                application, context = resolved
+                seed = build_together_diary_seed(
+                    owner_key=role_owner_key(context),
+                    scope_key=context.key,
+                    room_id=room.room_id,
+                    mode=room.mode,
+                    title=title,
+                    summary=summary,
+                    chapter_or_progress=short_topic,
+                    local_date=local_date_for(now, application=application, context=context),
+                    observed_at=now,
+                    epoch=epoch,
+                )
+                await asyncio.to_thread(record_shared_activity_diary_seed, application.runtime, seed)
+            except Exception:
+                logger.debug('[TogetherCompanion] 共同经历日记种子写入跳过', exc_info=True)
         await self._push_external_shared_experience(resolved, room, summary=summary, now=now, epoch=epoch)
         room.shared_experience_last_fingerprint = fingerprint
         room.shared_experience_epoch = epoch
@@ -931,16 +972,17 @@ class TogetherActivityMethods:
             if not isinstance(data, dict):
                 continue
             utterance = _single_line(data.get('utterance'), 500)
+            spoken_utterance = _single_line(data.get('spoken_utterance'), 600)
             speak_value = data.get('speak', False)
             speak = speak_value.strip().lower() in {'true', '1', 'yes', 'speak', '开口', '是'} if isinstance(speak_value, str) else bool(speak_value)
             action = 'hangup' if str(data.get('action') or '').strip().lower() == 'hangup' else 'continue'
             if not speak or not utterance:
-                return {'speak': False, 'utterance': '', 'action': 'continue'}
-            return {'speak': True, 'utterance': utterance, 'action': action}
-        return {'speak': False, 'utterance': '', 'action': 'continue'}
+                return {'speak': False, 'utterance': '', 'spoken_utterance': '', 'action': 'continue'}
+            return {'speak': True, 'utterance': utterance, 'spoken_utterance': spoken_utterance, 'action': action}
+        return {'speak': False, 'utterance': '', 'spoken_utterance': '', 'action': 'continue'}
 
     def _extract_call_action(self, room: RoomSession, value: Any) -> tuple[str, str]:
-        text = self._clean_model_text(value)
+        text = self._clean_model_text(value, preserve_voice=room.mode == 'call')
         marker = re.search('\\s*<together-call\\s+action="hangup"\\s+token="([A-Za-z0-9_-]{16,64})"\\s*/>\\s*$', text, flags=re.IGNORECASE)
         supplied_token = marker.group(1) if marker is not None else ''
         visible_source = text[:marker.start()] if marker is not None else text
@@ -950,8 +992,8 @@ class TogetherActivityMethods:
         valid = bool(marker is not None and visible and getattr(self, 'model_hangup_enabled', True) and room.call_active and secrets.compare_digest(supplied_token, room.call_action_token))
         return (visible, 'hangup' if valid else '')
 
-    def _extract_work_state(self, value: Any) -> tuple[str, dict[str, Any]]:
-        text = self._clean_model_text(value)
+    def _extract_work_state(self, value: Any, *, preserve_voice: bool=False) -> tuple[str, dict[str, Any]]:
+        text = self._clean_model_text(value, preserve_voice=preserve_voice)
         marker = re.search('<together-work-state\\b[^>]*>\\s*(\\{.*?\\})\\s*</together-work-state\\s*>', text, flags=re.IGNORECASE | re.DOTALL)
         state: dict[str, Any] = {}
         if marker is not None:
@@ -997,21 +1039,29 @@ class TogetherActivityMethods:
                 await send({'type': 'bot_text', 'text': visible_text, 'source': display_source})
             return False
         voice_policy = await asyncio.to_thread(self._companion_voice_policy, room)
-        provider = self._room_tts_provider(room, spoken_text=spoken, policy=voice_policy)
+        target_lang = self._effective_room_tts_language(room, policy=voice_policy)
+        source_speech = spoken
+        spoken = await self._prepare_call_spoken_text(room, spoken, target_lang=target_lang, policy=voice_policy)
+        translated_speech = spoken != source_speech
+        provider = self._room_tts_provider(room, spoken_text=spoken, policy=voice_policy, target_language=target_lang)
         # Native V2 Together owns provider selection and browser fallback.
         # Speech is kept inside this extension; no external voice facade is
         # consulted on the reply path.
-        voice_config = self._room_voice_config(room, spoken_text=spoken, policy=voice_policy)
+        voice_config = self._room_voice_config(room, spoken_text=spoken, policy=voice_policy, target_language=target_lang)
         browser_language = self._companion_tts_browser_language(voice_config)
         timeout_seconds = room.native_v2.tts_timeout_seconds if room.native_v2 is not None else _clamp_int(getattr(self, 'tts_timeout_seconds', 60), 60, 15, 180)
         if provider is None:
             await send(with_action({'type': 'tts_fallback', 'text': spoken, 'language': browser_language, 'display_text': visible_text, 'source': display_source}))
             return bool(action)
         synthesis_started_at = time.perf_counter()
-        logger.info('[TogetherCompanion] TTS 开始: room=%s mode=%s provider=%s language=%s text_source=%s spoken_chars=%s visible_chars=%s timeout=%ss', room.room_id[:10], room.mode, self._provider_label(provider), browser_language, 'llm_direct' if direct_model_speech else 'plain_reply', len(spoken), len(visible_text), timeout_seconds)
+        text_source = 'llm_direct' if direct_model_speech else 'translated' if translated_speech else 'plain_reply'
+        logger.info('[TogetherCompanion] TTS 开始: room=%s mode=%s provider=%s language=%s target=%s text_source=%s spoken_chars=%s visible_chars=%s timeout=%ss', room.room_id[:10], room.mode, self._provider_label(provider), browser_language, target_lang or 'auto', text_source, len(spoken), len(visible_text), timeout_seconds)
         await send({'type': 'status', 'state': 'speaking', 'text': '正在说话'})
+        tts_temp_path: Path | None = None
         try:
             audio_path = await asyncio.wait_for(provider.get_audio(spoken), timeout=timeout_seconds)
+            if audio_path:
+                tts_temp_path = Path(str(audio_path))
             if room.mode == 'watch' and (not room.watch_tts_enabled):
                 if visible_text:
                     await send({'type': 'bot_text', 'text': visible_text, 'source': display_source})
@@ -1054,15 +1104,46 @@ class TogetherActivityMethods:
             else:
                 await send(with_action({'type': 'tts_fallback', 'text': spoken, 'language': browser_language, 'display_text': visible_text, 'source': display_source}))
                 return bool(action)
+        finally:
+            if tts_temp_path is not None:
+                await self._cleanup_managed_tts_audio(tts_temp_path)
+
+    async def _cleanup_managed_tts_audio(self, path: Path | None) -> None:
+        """Delete a disposable TTS audio file only when it lives inside managed temp dirs."""
+        if path is None:
+            return
+        from ...subprocess_kit import unlink_win_safe
+
+        def _remove_if_managed() -> None:
+            try:
+                resolved = path.resolve(strict=True)
+            except OSError:
+                return
+            if not resolved.is_file():
+                return
+            managed_roots: list[Path] = []
+            temp_dir = getattr(self, 'temp_dir', None)
+            if temp_dir is not None:
+                try:
+                    managed_roots.append(Path(temp_dir).resolve())
+                except OSError:
+                    pass
+            try:
+                from astrbot.core.utils.astrbot_path import get_astrbot_temp_path
+                managed_roots.append(Path(get_astrbot_temp_path()).resolve())
+            except Exception:
+                pass
+            if any(resolved.is_relative_to(root) for root in managed_roots):
+                unlink_win_safe(resolved)
+
+        await asyncio.to_thread(_remove_if_managed)
 
     def _ffmpeg_path(self) -> Path | None:
-        executable = shutil.which('ffmpeg')
-        if executable:
-            return Path(executable)
-        filename = 'ffmpeg.exe' if __import__('os').name == 'nt' else 'ffmpeg'
-        candidates = [Path(get_astrbot_data_path()) / 'tools' / 'bin' / filename,
-                      self.data_dir.parent / 'screen' / 'bin' / filename]
-        return next((path for path in candidates if path.is_file()), None)
+        from ...subprocess_kit import resolve_media_binary
+
+        extra = [self.data_dir.parent / 'screen' / 'bin'] if getattr(self, 'data_dir', None) is not None else []
+        resolved = resolve_media_binary('ffmpeg', extra_dirs=extra)
+        return Path(resolved) if resolved else None
 
     @staticmethod
     def _normalize_frame_data_url(value: Any) -> str:

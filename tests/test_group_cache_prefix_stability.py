@@ -20,6 +20,7 @@ from astrbot_host.core_reply_tools import (
     close_core_reply_tools, inject_core_reply_tools, inject_core_turn_notes, native_tool_name,
 )
 from companion_v2.capabilities.models import CapabilityPackageDescriptor
+from companion_v2.capabilities.privacy import set_group_sensitive_tools_allowed
 from companion_v2.capabilities.reality_access import (
     ACTION as REALITY_SNAPSHOT_ACTION, EXTENSION as REALITY_EXTENSION, PACKAGE_ID as REALITY_PACKAGE_ID,
     RealitySnapshotAccess,
@@ -179,6 +180,25 @@ class GroupToolsHashStabilityTests(MessageFixture, unittest.IsolatedAsyncioTestC
         return json.loads(output[-1])
 
     def test_group_tools_hash_invariant_across_admin_and_member_for_all_profiles(self):
+        # By default public groups deny mounting sensitive peripheral tools identically for admin & member.
+        for profile in ("full", "standard", "lean"):
+            with self.subTest(default_deny_profile=profile):
+                _, req_admin = self._prepare_request(self.admin_context, profile=profile, event_id=f"def-a-{profile}")
+                _, req_member = self._prepare_request(self.member_context, profile=profile, event_id=f"def-m-{profile}")
+                admin_names = [tool.name for tool in req_admin.func_tool.tools]
+                member_names = [tool.name for tool in req_member.func_tool.tools]
+                self.assertEqual(admin_names, member_names)
+                self.assertEqual(
+                    _request_signature(req_admin)["tools_hash"],
+                    _request_signature(req_member)["tools_hash"],
+                )
+                self.assertNotIn(native_tool_name(SCREEN_ACTION), admin_names)
+                self.assertNotIn(native_tool_name("reality.camera.observe"), admin_names)
+                self.assertNotIn(native_tool_name("reality.snapshot.read"), admin_names)
+                self.assertNotIn(native_tool_name("reality.device.control"), admin_names)
+
+        # Explicitly opting in sensitive tools for this group mounts them identically for admin & member.
+        set_group_sensitive_tools_allowed(self.runtime, self.group_scope.native_scope_id, True)
         for profile in ("full", "standard", "lean"):
             with self.subTest(profile=profile):
                 _, req_admin = self._prepare_request(self.admin_context, profile=profile, event_id=f"admin-{profile}")
@@ -217,6 +237,7 @@ class GroupToolsHashStabilityTests(MessageFixture, unittest.IsolatedAsyncioTestC
                 self.assertNotIn(native_tool_name("reality.camera.observe"), admin_names)
 
     async def test_non_admin_group_member_strictly_refused_at_execution_time(self):
+        set_group_sensitive_tools_allowed(self.runtime, self.group_scope.native_scope_id, True)
         member_event, member_req = self._prepare_request(self.member_context, profile="full", event_id="member-exec")
         expected_codes = (
             (SCREEN_ACTION, "screen_scope_denied"),
@@ -243,6 +264,11 @@ class GroupToolsHashStabilityTests(MessageFixture, unittest.IsolatedAsyncioTestC
         self.assertEqual(self.invocations[0].descriptor.tool.action, SCREEN_ACTION)
 
     def test_screen_and_reality_access_status_reflect_actual_invokability(self):
+        # Default-deny: neither member nor admin can invoke sensitive tools in group until explicitly opted in.
+        default_admin_screen = ScreenAccess(self.app, self.admin_context, self.screen_descriptor).status(self.core, NOW)
+        self.assertFalse(default_admin_screen["invokable"])
+
+        set_group_sensitive_tools_allowed(self.runtime, self.group_scope.native_scope_id, True)
         member_screen = ScreenAccess(self.app, self.member_context, self.screen_descriptor).status(self.core, NOW)
         admin_screen = ScreenAccess(self.app, self.admin_context, self.screen_descriptor).status(self.core, NOW)
         self.assertFalse(member_screen["invokable"])
@@ -275,7 +301,7 @@ class ReactionSysHashStabilityTests(unittest.TestCase):
         inject_core_turn_notes(event, req)
         run_context = NS(messages=[
             Message(role="system", content=req.system_prompt),
-            Message(role="user", content="哈哈"),
+            Message(role="user", content="哈哈\n" + "\n".join(part.text for part in req.extra_user_content_parts)),
         ])
         finalize_core_reply_media_prompt(event, run_context)
         system_content = run_context.messages[0].content
@@ -297,10 +323,13 @@ class ReactionSysHashStabilityTests(unittest.TestCase):
                 self.assertEqual(sys_on.count(REACTION_INSTRUCTION), 1)
                 self.assertIn("本轮图库表情可用", notes_on)
                 self.assertIn("本轮不使用图库表情", notes_off)
+                self.assertIn("<pc_reaction_expression>", notes_on)
+                self.assertNotIn("<pc_reaction_expression>", notes_off)
+                self.assertNotIn("<pc_reaction_expression>", sys_off)
                 self.assertTrue(diag_on["reaction_enabled"])
                 self.assertTrue(diag_on["reaction_prompt_present"])
                 self.assertFalse(diag_off["reaction_enabled"])
-                self.assertTrue(diag_off["reaction_prompt_present"])
+                self.assertFalse(diag_off["reaction_prompt_present"])
 
     def test_reaction_incapable_window_omits_reaction_prompt_and_turn_note(self):
         sys_text, _, notes, diag = self._run_turn(capable=False, enabled=False, voice_policy=None)

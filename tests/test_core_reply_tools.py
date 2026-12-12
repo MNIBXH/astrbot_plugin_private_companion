@@ -13,10 +13,17 @@ from astrbot.core.agent.message import Message, ToolCall
 from astrbot.core.agent.tool import FunctionTool, ToolSet
 from astrbot.core.agent.hooks import BaseAgentRunHooks
 from astrbot.core.agent.runners.tool_loop_agent_runner import ToolLoopAgentRunner
-from astrbot.core.astr_agent_tool_exec import FunctionToolExecutor, call_local_llm_tool
-from astrbot.core.pipeline.process_stage.follow_up import _ACTIVE_AGENT_RUNNERS
 from astrbot.core.provider.entities import LLMResponse, ProviderRequest
 from mcp.types import CallToolResult
+
+from tests.astrbot_test_compat import (
+    bind_active_core_runner,
+    import_call_local_llm_tool,
+    import_function_tool_executor,
+)
+
+FunctionToolExecutor = import_function_tool_executor()
+call_local_llm_tool = import_call_local_llm_tool()
 
 try:  # google-genai 由宿主提供；缺依赖时该用例跳过而不是假装通过。
     from google.genai import types as genai_types
@@ -37,6 +44,7 @@ from companion_v2.foundation.refs import ScopeKind
 from companion_v2.model_gateway.models import MAX_TOOL_CATALOG, ToolCall as ExternalToolCall
 from companion_v2.qzone.capability import CAPABILITIES, EXTENSION, PUBLISH_ACTION, package_descriptor
 from companion_v2.qzone.service import QzoneService
+from companion_v2.role_work.state.maintenance import StateMaintenance
 from tests.test_astrbot_core_reply import FakeEvent
 from tests.test_external_tools import ExternalFixture, tool_call as external_tool_call
 from tests.test_management_access import SCOPE
@@ -137,26 +145,50 @@ class CoreReplyToolsTests(CoreReplyToolFixture, unittest.IsolatedAsyncioTestCase
         wrapper = NS(context=NS(event=event))
         step, dispatch = object(), object()
         runner = NS(run_context=wrapper, step=step, _handle_function_tools=dispatch)
-        _ACTIVE_AGENT_RUNNERS[event.unified_msg_origin] = runner
-        self.addCleanup(_ACTIVE_AGENT_RUNNERS.pop, event.unified_msg_origin, None)
-        self.assertIsNone(observe_core_tool_dispatch_begin(event, wrapper))
+        with bind_active_core_runner(event, wrapper, runner):
+            self.assertIsNone(observe_core_tool_dispatch_begin(event, wrapper))
         self.assertIs(runner.step, step)
         self.assertIs(runner._handle_function_tools, dispatch)
         self.assertIsNone(event.get_extra(CORE_TOOL_DISPATCH_EXTRA))
 
     async def test_native_agenda_command_replays_owner_receipt_without_reply_batch(self):
-        created = await self.call_native("memo.create", {"title": "散步", "body": "傍晚一起出去"})
+        created = await self.call_native("agenda.memo", {"action": "create", "title": "散步", "body": "傍晚一起出去"})
         self.assertEqual(created["state"], "succeeded")
         payload = created["payload"]
-        same = await self.call_native("memo.create", {"title": "散步", "body": "傍晚一起出去"})
+        same = await self.call_native("agenda.memo", {"action": "create", "title": "散步", "body": "傍晚一起出去"})
         self.assertEqual(same["operation_id"], created["operation_id"])
         self.assertTrue(same["replayed"])
-        read = await self.call_native("memo.read", {"memo_id": payload["object_id"]}, "read-memo")
+        read = await self.call_native("agenda.memo", {"action": "read", "memo_id": payload["object_id"]}, "read-memo")
         self.assertEqual(read["payload"]["body"], "傍晚一起出去")
-        changed = await self.call_native("memo.edit", {"memo_id": payload["object_id"], "expected_revision": 1,
-                                                   "changes": {"body": "饭后出去"}}, "edit-memo")
+        changed = await self.call_native("agenda.memo", {"action": "edit", "memo_id": payload["object_id"], "expected_revision": 1,
+                                                         "changes": {"body": "饭后出去"}}, "edit-memo")
         self.assertEqual(changed["payload"]["revision"], 2)
         self.assertEqual(self.runtime.read_one("SELECT COUNT(*) n FROM conversation_batches", ())["n"], 0)
+
+    async def test_native_state_review_set_replays_and_status_reads_latest_appointment(self):
+        service = StateMaintenance(self.runtime)
+        service.app = self.app
+        service.tasks = self.tasks
+        service.service = NS(access=Mock(), settings=lambda _: (
+            {"enabled": True, "planning_timezone": "Asia/Shanghai"}, "token"))
+        self.app.state_maintenance = service
+        self.app.notify = Mock()
+        event, request = self.prepare()
+
+        async def call(arguments, call_id):
+            return await self.call_native("schedule_state_review", arguments, call_id, request, event)
+
+        arguments = {"action": "set", "after_minutes": 30}
+        created = await call(arguments, "set")
+        self.assertEqual(created["state"], "succeeded")
+        self.assertTrue(created["payload"]["local_due_at"].endswith("+08:00"))
+        replayed = await call(arguments, "set")
+        self.assertTrue(replayed["replayed"])
+        self.assertEqual(service.review_status(self.context)["revision"], 1)
+        self.assertEqual((await call({"action": "status"}, "status"))["payload"]["due_at"],
+                         created["payload"]["due_at"])
+        self.assertEqual((await call({"action": "cancel"}, "cancel"))["effect"], "committed")
+        self.assertIsNone((await call({"action": "status"}, "status"))["payload"]["due_at"])
         self.assertEqual(self.runtime.read_one("SELECT COUNT(*) n FROM model_rounds", ())["n"], 0)
         self.assertEqual(self.native_event.sent, [])
 
@@ -177,6 +209,22 @@ class CoreReplyToolsTests(CoreReplyToolFixture, unittest.IsolatedAsyncioTestCase
         self.assertIn("设置 resume_checkout=true", request.system_prompt)
         create.assert_called_once_with(self.context, goal, delay_minutes=0, max_steps=None,
                                        shopping=True, resume_checkout=True)
+
+    async def test_phone_revision_updates_the_live_task_from_the_native_tool(self):
+        goal = "霸王茶姬青沫观音一杯，送公司，不要葡萄"
+        task = {"task_id": "phone-revised", "goal": goal, "state": "active", "revised": True}
+        create = Mock(return_value=task)
+        self.app.phone_actions = NS(available=lambda _context: True, create=create)
+        event, request = self.prepare("phone-revision-event")
+
+        result = await self.call_native("phone.task.start", {"goal": goal, "revise_current": True},
+                                        event=event, request=request)
+
+        self.assertEqual(result["state"], "queued")
+        self.assertTrue(result["payload"]["revised"])
+        self.assertIn("revise_current=true", request.system_prompt)
+        create.assert_called_once_with(self.context, goal, delay_minutes=None, max_steps=None,
+                                       shopping=False, resume_checkout=False, revise_current=True)
 
     async def test_phone_question_uses_the_screen_read_tool(self):
         create = Mock(return_value={"state": "active", "task_id": "phone-read"})
@@ -228,8 +276,8 @@ class CoreReplyToolsTests(CoreReplyToolFixture, unittest.IsolatedAsyncioTestCase
         self.extension_behavior = unknown
         result = await self.call_native("device.play", {"query": "music"})
         self.assertEqual(result["state"], "unknown")
-        lookup = await self.call_native("operation.lookup", {"operation_id": result["operation_id"]}, "wrong-owner-lookup")
-        self.assertEqual(lookup["code"], "invalid_agenda_id")
+        lookup = await self.call_native("agenda.memo", {"action": "lookup", "operation_id": result["operation_id"]}, "wrong-owner-lookup")
+        self.assertEqual(lookup["code"], "invalid_tool_arguments")
         self.assertEqual(lookup["state"], "failed")
         original = self.tools.external._row(result["invocation_id"])
         receipt, _ = self.tools.external.snapshot(original, self.context, self.clock.now())
@@ -404,11 +452,10 @@ class CoreReplyToolsTests(CoreReplyToolFixture, unittest.IsolatedAsyncioTestCase
 
         runner = ToolLoopAgentRunner()
         await runner.reset(provider, req, wrapper, FunctionToolExecutor(), Hooks(), tool_schema_mode=schema_mode)
-        _ACTIVE_AGENT_RUNNERS[event.unified_msg_origin] = runner
-        self.addCleanup(_ACTIVE_AGENT_RUNNERS.pop, event.unified_msg_origin, None)
         self.assertEqual([m for m in wrapper.messages if getattr(m, "tool_calls", None)], [])
-        for _ in range(2):
-            _responses = [item async for item in runner.step()]
+        with bind_active_core_runner(event, wrapper, runner):
+            for _ in range(2):
+                _responses = [item async for item in runner.step()]
         self.assertTrue(runner.done())
         self.assertEqual(len(self.extension_calls), 1)
         self.assertEqual(self.extension_calls[0].tool_call_id, expected_id)
@@ -628,8 +675,8 @@ class PrivateCatalogProviderSchemaTests(ExternalFixture, unittest.IsolatedAsynci
     def test_private_catalog_declarations_construct_in_the_google_genai_client(self):
         declarations = self.declarations()
         names = {declaration["name"] for declaration in declarations}
-        # 修复前正是这两个声明携带 schedule.fold 的整数 enum。
-        self.assertTrue({"companion_v2_memo_create", "companion_v2_reminder_reschedule"} <= names, names)
+        # 修复前正是议程声明携带 schedule.fold 的整数 enum（现合并为 agenda.memo / agenda.reminder）。
+        self.assertTrue({"companion_v2_agenda_memo", "companion_v2_agenda_reminder"} <= names, names)
         # gemini_source builds exactly this object before sending, so a schema a
         # provider client cannot construct fails the turn before any request.
         genai_types.Tool(function_declarations=declarations)
@@ -641,6 +688,81 @@ class PrivateCatalogProviderSchemaTests(ExternalFixture, unittest.IsolatedAsynci
     def test_every_stored_tool_schema_is_portable(self):
         for spec in self.tools.catalog:
             self.assert_portable(json.loads(spec.parameters_json), spec.action)
+
+
+class AutoSendGeneratedImageGuardTests(unittest.IsolatedAsyncioTestCase):
+    """Verify generated image auto_send obeys unified abort predicates, QQ pacing, and delivery recording."""
+
+    async def test_auto_send_aborts_on_recall_silent_barge_in_or_interrupt(self):
+        for flag in ("recall_aborted", "soft_barge_in_aborted", "silent_suppressed", "reply_interrupted"):
+            with self.subTest(flag=flag):
+                sent = []
+
+                async def fake_send(payload):
+                    sent.append(payload)
+
+                session = CoreReplyToolSession.__new__(CoreReplyToolSession)
+                session.event = NS(send=fake_send)
+                session.state = {flag: True, "_original_send": fake_send}
+                session.prepared = {}
+                session.context = NS(scope=NS(kind=ScopeKind.PRIVATE))
+                session.application = NS(runtime=None)
+
+                result = {"state": "succeeded"}
+                img = picture()
+                with patch(
+                    "companion_v2.conversation.media.output_settings.effective_settings",
+                    return_value={"image_delivery_mode": "auto_send", "inspect_generated_image": False},
+                ):
+                    encoded = await session._maybe_auto_send_generated_images("image.generate", "c-1", result, (img,))
+                self.assertEqual(sent, [])
+                parsed = json.loads(encoded)
+                self.assertFalse(parsed["delivered"])
+                self.assertTrue(parsed["aborted"])
+                self.assertEqual(parsed["abort_reason"], flag)
+
+    async def test_auto_send_uses_qq_pacing_and_records_delivery_when_allowed(self):
+        events_order = []
+
+        async def fake_pace(*, current_has_record=False):
+            events_order.append(("pace", current_has_record))
+
+        def fake_record_qq(*, had_record=False):
+            events_order.append(("record_qq", had_record))
+
+        async def fake_send(_payload):
+            events_order.append("send")
+
+        def fake_record_delivery(_event, _payload):
+            events_order.append("record_delivery")
+
+        session = CoreReplyToolSession.__new__(CoreReplyToolSession)
+        session.event = NS(send=fake_send, get_extra=lambda *_args, **_kwargs: None)
+        session.state = {
+            "_original_send": fake_send,
+            "_pace_qq_send": fake_pace,
+            "_record_qq_send": fake_record_qq,
+        }
+        session.prepared = {}
+        session.context = NS(scope=NS(kind=ScopeKind.PRIVATE))
+        session.application = NS(runtime=None)
+
+        result = {"state": "succeeded"}
+        img = picture()
+        with (
+            patch(
+                "companion_v2.conversation.media.output_settings.effective_settings",
+                return_value={"image_delivery_mode": "auto_send", "inspect_generated_image": False},
+            ),
+            patch(
+                "astrbot_host.core_reply_idempotency.record_core_reply_delivery",
+                side_effect=fake_record_delivery,
+            ),
+        ):
+            encoded = await session._maybe_auto_send_generated_images("image.generate", "c-2", result, (img,))
+        parsed = json.loads(encoded)
+        self.assertTrue(parsed["delivered"])
+        self.assertEqual(events_order, [("pace", False), "send", ("record_qq", False), "record_delivery"])
 
 
 if __name__ == "__main__":

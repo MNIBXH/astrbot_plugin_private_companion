@@ -1,17 +1,21 @@
 """Final and streaming group text keep native sends and per-part authorization."""
 
+import asyncio
 from dataclasses import asdict
+from datetime import datetime, timezone
 import json
 from types import SimpleNamespace as NS
 import unittest
 
-from astrbot.core.message.components import At, Image, Plain, Reply
+from astrbot.core.message.components import At, Image, Plain, Record, Reply
 from astrbot.core.message.message_event_result import MessageChain, MessageEventResult
 from astrbot_host.core_reply import (CORE_REPLY_CONTEXT_EXTRA, activate_core_reply_delivery_guard,
-                                    inject_core_reply_prompt, prepare_core_reply_event)
+                                    inject_core_reply_prompt, is_core_delivery_guard_active,
+                                    prepare_core_reply_event, track_private_reply_history)
 from astrbot_host.core_reply_segmentation import (
     prepare_core_reply_segmentation, prepare_core_reply_streaming_boundary, split_message,
 )
+from astrbot_host.core_reply_tool_dispatch import CORE_TOOL_DISPATCH_EXTRA, is_core_tool_batch_active
 from astrbot_host.core_reply_perception import inject_core_reply_perception_context
 from companion_v2.conversation.segment_control import LLM_SEGMENT_MARKER as MARKER
 from companion_v2.conversation.segmentation import SegmentationPolicy
@@ -114,6 +118,48 @@ class CoreGroupSegmentationTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual([args[0] for args, _ in event.sent],
                              [FIRST + SECOND, FIRST, SECOND])
 
+    async def test_same_private_window_input_ends_the_unsent_tail_and_keeps_delivered_history(self):
+        from astrbot.core.agent.message import Message, TextPart
+        from companion_v2.conversation.native_turns import note_private_window_input
+
+        event = self.prepare(channel="private")
+        core = event.get_extra(CORE_REPLY_CONTEXT_EXTRA)
+        runtime = NS()
+        scope = NS(platform="qq", account_id="account", bot_id="bot", session_id="friend")
+        core["application"] = NS(runtime=runtime)
+        core["prepared"]["context"] = NS(scope=scope)
+        core["_reply_segmentation"]["settings"]["part_gap_ms"] = 10000
+        first_sent = asyncio.Event()
+        original = core["_original_send"]
+
+        async def send(part, *args, **kwargs):
+            result = await original(part, *args, **kwargs)
+            first_sent.set()
+            return result
+
+        core["_original_send"] = send
+        activate_core_reply_delivery_guard(event)
+        # AstrBot appends the draft and runs on_agent_done before RespondStage starts.
+        response = NS(role="assistant", completion_text=FIRST + SECOND)
+        message = Message(role="assistant", content=[TextPart(text=response.completion_text)])
+        earlier = Message(role="assistant", content=[TextPart(text="旧的回复")])
+        track_private_reply_history(event, NS(messages=[earlier, message]), response)
+        self.assertEqual(response.completion_text, FIRST + SECOND)
+        sending = asyncio.create_task(event.send(MessageChain(chain=[Plain(FIRST + SECOND)])))
+        self.addCleanup(sending.cancel)
+        await asyncio.wait_for(first_sent.wait(), 1)
+        at = datetime.now(timezone.utc)
+        note_private_window_input(runtime, ("qq", "account", "bot", "other"), at)
+        await asyncio.sleep(0)
+        self.assertFalse(sending.done())
+        note_private_window_input(runtime, ("qq", "account", "bot", "friend"), at)
+        await asyncio.wait_for(sending, 1)
+        self.assertEqual([args[0].get_plain_text() for args, _ in event.sent], [FIRST])
+        self.assertEqual((core["send_attempts"], core["send_returns"]), (1, 1))
+        self.assertEqual(response.completion_text, FIRST)
+        self.assertEqual(message.content[0].text, FIRST)
+        self.assertEqual(earlier.content[0].text, "旧的回复")
+
     async def test_private_streaming_and_voice_messages_keep_host_delivery(self):
         streamed = self.prepare(channel="private", result_type="STREAMING_RESULT")
         activate_core_reply_delivery_guard(streamed)
@@ -121,13 +167,13 @@ class CoreGroupSegmentationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(streamed.sent, [((FIRST + SECOND,), {})])
 
         configured_stream = self.prepare(channel="private", streaming=True)
-        self.assertIs(configured_stream.get_extra("enable_streaming"), False)
+        self.assertIs(configured_stream.get_extra("enable_streaming"), True)
         activate_core_reply_delivery_guard(configured_stream)
         await configured_stream.send(FIRST + SECOND)
         self.assertEqual([args[0] for args, _ in configured_stream.sent], [FIRST, SECOND])
 
         disabled = self.prepare(channel="private", policy=SegmentationPolicy(enabled=False), streaming=True)
-        self.assertIsNone(disabled.get_extra("enable_streaming"))
+        self.assertIs(disabled.get_extra("enable_streaming"), True)
 
     async def test_disabled_segmentation_and_markdown_code_keep_complete_body(self):
         for policy, body in ((SegmentationPolicy(enabled=False), FIRST + SECOND),
@@ -307,7 +353,189 @@ class CoreGroupSegmentationTests(unittest.IsolatedAsyncioTestCase):
         request = NS(system_prompt="原人格", extra_user_content_parts=[])
         inject_core_reply_prompt(external_stream, request)
         await inject_core_reply_perception_context(external_stream, request)
-        self.assertNotIn(MARKER, request.extra_user_content_parts[0].text)
+        self.assertIn(MARKER, request.extra_user_content_parts[0].text)
+
+    async def test_streaming_external_tool_song_card_and_record_bypass_segmentation_and_preserve_llm_split(self):
+        from unittest.mock import AsyncMock, patch
+        from companion_v2.conversation.segmentation import DEFAULT_SPLIT_WORDS
+
+        song_card_text = "\n".join((
+            "……第 1 首",
+            "🎵 歌名：夜曲！",
+            "👤 歌手：周杰伦",
+            "💿 专辑：十一月的萧邦",
+            "⏱ 时长：03:46",
+            "✨ 音质：标准音质",
+        ))
+        cover = Image.fromURL("https://example.invalid/cover.jpg")
+        voice = Record(file="https://example.invalid/song.mp3")
+
+        for mode in ("buffered", "incremental"):
+            for with_batch_flag in (True, False):
+                with self.subTest(mode=mode, with_batch_flag=with_batch_flag):
+                    sent_callbacks = []
+                    prepare_send_calls = []
+                    event = FakeEvent()
+                    event.get_platform_name = lambda: "aiocqhttp"
+                    event.get_result = lambda: NS(result_content_type=NS(name="STREAMING_RESULT"))
+                    policy = SegmentationPolicy(
+                        enabled=True,
+                        llm_controlled=True,
+                        streaming_mode=mode,
+                        split_words=json.dumps([*DEFAULT_SPLIT_WORDS, "\n"], ensure_ascii=False),
+                        min_segment_chars=1,
+                        max_segments=6,
+                    )
+                    prepared = {
+                        "channel": "group",
+                        "event_id": "music-turn",
+                        "prompt_instruction": "背景",
+                        "segmentation_settings": {
+                            **asdict(policy),
+                            "streaming": True,
+                            "part_gap_mode": "fixed",
+                            "part_gap_ms": 0,
+                        },
+                    }
+
+                    async def allow(_):
+                        return Outcome.success(True)
+
+                    def on_sent(_prepared, text):
+                        sent_callbacks.append(text)
+
+                    def prepare_send(_prepared, message, _auth, seg_idx, seg_cnt):
+                        prepare_send_calls.append((seg_idx, seg_cnt, message.get_plain_text()))
+                        return message
+
+                    prepare_core_reply_event(
+                        event,
+                        prepared,
+                        authorize=allow,
+                        on_sent=on_sent,
+                        prepare_send=prepare_send,
+                    )
+                    prepare_core_reply_segmentation(event)
+                    prepare_core_reply_streaming_boundary(event)
+                    core = event.get_extra(CORE_REPLY_CONTEXT_EXTRA)
+
+                    gate_sources = []
+
+                    async def fake_gate(_ev, msg, *, source):
+                        gate_sources.append(source)
+                        return NS(blocked_count=0, message=msg)
+
+                    async def agent_stream():
+                        # Simulate tool plugin calling event.send(song_card) + event.send(Record)
+                        # inside the lazy agent generator before LLM text chunks arrive.
+                        if with_batch_flag:
+                            event.set_extra(CORE_TOOL_DISPATCH_EXTRA, {"batch_active": True})
+                            self.assertTrue(is_core_tool_batch_active(event))
+                        self.assertFalse(core.get("delivery_guard_active"))
+                        self.assertFalse(is_core_delivery_guard_active(event, core))
+                        await event.send(MessageChain(chain=[Plain(song_card_text), cover]))
+                        await event.send(MessageChain(chain=[voice]))
+                        if with_batch_flag:
+                            event.get_extra(CORE_TOOL_DISPATCH_EXTRA)["batch_active"] = False
+                            self.assertFalse(is_core_tool_batch_active(event))
+                        # Tool Record must NOT poison _native_voice_response.
+                        self.assertFalse(core.get("_native_voice_response", False))
+                        yield MessageChain(chain=[Plain("这首歌给你点好啦，\n" + MARKER)])
+                        yield MessageChain(chain=[Plain("\n你先听着，有想换的再告诉我。")])
+
+                    with patch(
+                        "astrbot_host.core_reply_image_review_gate.enforce_group_image_review_gate",
+                        new=AsyncMock(side_effect=fake_gate),
+                    ):
+                        await event.send_streaming(agent_stream())
+
+                    # Exactly 4 total sends: 1 intact song card, 1 voice record, 2 split LLM bubbles.
+                    self.assertEqual(len(event.sent), 4)
+                    card_msg = event.sent[0][0][0]
+                    record_msg = event.sent[1][0][0]
+                    bubble_1 = event.sent[2][0][0]
+                    bubble_2 = event.sent[3][0][0]
+
+                    self.assertEqual(card_msg.get_plain_text(), song_card_text)
+                    self.assertIn(cover, card_msg.chain)
+                    self.assertEqual(record_msg.chain, [voice])
+                    self.assertEqual(bubble_1.get_plain_text().strip(), "这首歌给你点好啦，")
+                    self.assertEqual(bubble_2.get_plain_text().strip(), "你先听着，有想换的再告诉我。")
+
+                    # Tool sends routed through external_tool_send, never counted as core reply sends.
+                    self.assertEqual(gate_sources[:2], ["external_tool_send", "external_tool_send"])
+                    self.assertEqual(gate_sources[2:], ["core_reply_final", "core_reply_final"])
+                    self.assertEqual((core["send_attempts"], core["send_returns"]), (2, 2))
+                    self.assertEqual(len(prepare_send_calls), 2)
+                    self.assertEqual([text.strip() for text in sent_callbacks],
+                                     ["这首歌给你点好啦，", "你先听着，有想换的再告诉我。"])
+                    self.assertFalse(core.get("_native_voice_response", False))
+                    self.assertIs(event.send.__func__, FakeEvent._send)
+
+    async def test_incremental_stream_concurrent_tool_send_during_gap_is_not_hijacked(self):
+        event = self.prepare(
+            channel="group",
+            policy=SegmentationPolicy(enabled=True, llm_controlled=True, streaming_mode="incremental"),
+            result_type="STREAMING_RESULT",
+        )
+        core = event.get_extra(CORE_REPLY_CONTEXT_EXTRA)
+        core["_reply_segmentation"]["settings"]["part_gap_ms"] = 40
+        entered_gap = asyncio.Event()
+        release_gap = asyncio.Event()
+
+        async def controlled_sleep(_delay):
+            entered_gap.set()
+            await release_gap.wait()
+
+        async def stream():
+            yield MessageChain(chain=[Plain("第一条气泡。\n" + MARKER + "\n第二条气泡。")])
+
+        from unittest.mock import patch
+
+        with patch("astrbot_host.core_reply_segmentation.asyncio.sleep", side_effect=controlled_sleep):
+            stream_task = asyncio.create_task(event.send_streaming(stream()))
+            await asyncio.wait_for(entered_gap.wait(), 2)
+            # While publish()/_send_part() is awaiting the inter-part gap, a concurrent
+            # external task calling event.send() must see delivery_guard_active=False
+            # and task-local _IN_MANAGED_CORE_DELIVERY unset, so it bypasses segmentation.
+            self.assertFalse(core.get("delivery_guard_active"))
+            self.assertFalse(is_core_delivery_guard_active(event, core))
+            concurrent_msg = MessageChain(chain=[Plain("工具推送第一句。工具推送第二句。")])
+            await event.send(concurrent_msg)
+            self.assertEqual((core["send_attempts"], core["send_returns"]), (1, 1))
+            release_gap.set()
+            await asyncio.wait_for(stream_task, 2)
+
+        texts = [args[0].get_plain_text().strip() for args, _ in event.sent]
+        self.assertEqual(texts, ["第一条气泡。", "工具推送第一句。工具推送第二句。", "第二条气泡。"])
+        self.assertEqual((core["send_attempts"], core["send_returns"]), (2, 2))
+
+    async def test_tool_batch_active_bypasses_segmentation_even_when_delivery_guard_is_set(self):
+        event = self.prepare(
+            channel="group",
+            policy=SegmentationPolicy(enabled=True, llm_controlled=True),
+            result_type="LLM_RESULT",
+        )
+        core = event.get_extra(CORE_REPLY_CONTEXT_EXTRA)
+        activate_core_reply_delivery_guard(event)
+        event.set_extra(CORE_TOOL_DISPATCH_EXTRA, {"batch_active": True})
+        self.assertTrue(is_core_tool_batch_active(event))
+        self.assertFalse(is_core_delivery_guard_active(event, core))
+
+        # External tool sends text with sentence punctuation + a Record while batch_active=True.
+        await event.send(MessageChain(chain=[Plain("工具消息第一句。工具消息第二句。")]))
+        await event.send(MessageChain(chain=[Record(file="https://example.invalid/audio.mp3")]))
+        self.assertEqual(len(event.sent), 2)
+        self.assertEqual(event.sent[0][0][0].get_plain_text(), "工具消息第一句。工具消息第二句。")
+        self.assertFalse(core.get("_native_voice_response", False))
+        self.assertEqual((core["send_attempts"], core["send_returns"]), (0, 0))
+
+        # After the tool batch ends, the real LLM reply still splits cleanly.
+        event.get_extra(CORE_TOOL_DISPATCH_EXTRA)["batch_active"] = False
+        await event.send(MessageChain(chain=[Plain(f"核心第一条。\n{MARKER}\n核心第二条。")]))
+        self.assertEqual([args[0].get_plain_text().strip() for args, _ in event.sent[2:]],
+                         ["核心第一条。", "核心第二条。"])
+        self.assertEqual((core["send_attempts"], core["send_returns"]), (2, 2))
 
 
 if __name__ == "__main__":

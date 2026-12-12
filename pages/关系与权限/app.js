@@ -7,6 +7,7 @@
     dashboard_identity_required: "请从已登录的 AstrBot 管理界面打开本页面。",
     staging_not_initialized: "角色数据尚未就绪，请在「账号与会话」保存角色映射；已保存可重新读取状态。",
     staging_host_terminated: "插件已经停止，请重新打开管理页面。",
+    storage_busy: "本地存储正在处理其他任务，请稍后重试。",
     core_access_required: "当前管理账号没有相识目录查看权限。",
     acquaintance_request_invalid: "目录请求不合法，请刷新页面重试。",
     account_config_running: "请先停止 V2，再修改群聊接入状态。",
@@ -86,7 +87,7 @@
   const personFilter = person => isPrivateUser(person) ? "stable"
     : person?.group_member ? "temporary" : person ? "discovered" : null;
   const accountPlatform = item => ({
-    telegram:"Telegram", wechat_native:"微信", weixin_oc:"微信",
+    telegram:"Telegram", wechat_native:"微信", weixin_oc:"微信", douyin:"抖音",
     default:"QQ", qq:"QQ", aiocqhttp:"QQ", onebot:"QQ", qq_official:"QQ", qq_official_webhook:"QQ",
   })[item.platform_name || item.platform_id || item.platform] || "账号";
   const peerLabel = item => {
@@ -248,7 +249,7 @@
       if (!matchesSearch(person)) return false;
       if (filter === "stable" && !isPrivateUser(person)) return false;
       if (filter === "temporary" && !person.group_member) return false;
-      if (filter === "discovered" && knownPerson(person)) return false;
+      if (filter === "discovered") return isIdleOrdinaryUser(person);
       if (isIdleOrdinaryUser(person)) return false;
       return true;
     });
@@ -554,14 +555,15 @@
     const visibilitySummary = $("people-visibility-summary");
     if (visibilitySummary) {
       visibilitySummary.textContent = filter === "discovered"
-        ? "仅在 AstrBot 中发现、且已有会话或配置的用户"
+        ? "AstrBot 已发现、尚无往来或人工配置的用户"
         : "无往来用户不会显示";
     }
     if (!people.length) {
       const empty = node("div", undefined, "empty-state");
       const title = data ? searchTerm ? "没有符合的往来用户" : "这里还没有符合的用户"
         : "正在读取用户目录…";
-      empty.append(node("strong", title), node("p", "无往来的普通用户不会出现在这里。"));
+      empty.append(node("strong", title));
+      if (filter !== "discovered") empty.append(node("p", "无往来的普通用户不会出现在这里。"));
       grid.append(empty);
       return;
     }

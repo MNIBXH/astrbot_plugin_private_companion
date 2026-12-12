@@ -6,6 +6,7 @@ import asyncio
 import base64
 import binascii
 import json
+import logging
 
 from astrbot.api.web import request
 
@@ -28,6 +29,7 @@ PREFIX = "/astrbot_plugin_private_companion/image-materials"
 MAX_BODY = 8192
 MAX_UPLOAD_BYTES = 12 * 1024 * 1024
 MAX_UPLOAD_BODY = ((MAX_UPLOAD_BYTES + 2) // 3) * 4 + 16 * 1024
+logger = logging.getLogger(__name__)
 
 
 class ImageMaterialsWebAPI:
@@ -42,6 +44,9 @@ class ImageMaterialsWebAPI:
             (PREFIX + "/album/export", self.export_album, ["POST"], "Export selected generated images as a ZIP archive"),
             (PREFIX + "/album/hide", self.hide_album, ["POST"], "Remove selected generated images from the album"),
             (PREFIX + "/album/open-folder", self.open_album_folder, ["POST"], "Open the role-scoped generated album folder"),
+            (PREFIX + "/album/copies/preview", self.preview_album_copies, ["POST"], "Preview removal of unchanged album copies"),
+            (PREFIX + "/album/copies/cleanup", self.cleanup_album_copies, ["POST"], "Remove confirmed unchanged album copies"),
+            (PREFIX + "/references/image", self.reference_image, ["GET"], "Read one full-resolution reference image"),
             (PREFIX + "/references/upload", self.upload_reference, ["POST"], "Upload one role-owned reference image"),
             (PREFIX + "/references", self.register_reference, ["POST"], "Register one explicit album image reference"),
             (PREFIX + "/references/update", self.update_reference, ["POST"], "Update one role image reference"),
@@ -49,21 +54,30 @@ class ImageMaterialsWebAPI:
             (PREFIX + "/references/withdraw", self.withdraw_reference, ["POST"], "Withdraw one role image reference"),
             (PREFIX + "/wardrobe", self.register_wardrobe, ["POST"], "Add one role wardrobe item"),
             (PREFIX + "/wardrobe/withdraw", self.withdraw_wardrobe, ["POST"], "Withdraw one role wardrobe item"),
+            (PREFIX + "/wardrobe/outfits", self.wardrobe_outfits, ["GET"], "List one role's named multi-slot wardrobe outfits"),
+            (PREFIX + "/wardrobe/outfits/register", self.register_wardrobe_outfit, ["POST"], "Add one named multi-slot wardrobe outfit"),
+            (PREFIX + "/wardrobe/outfits/withdraw", self.withdraw_wardrobe_outfit, ["POST"], "Withdraw one named wardrobe outfit"),
+            (PREFIX + "/wardrobe/starter", self.install_starter_wardrobe, ["POST"], "Install curated starter multi-slot wardrobe presets"),
             (PREFIX + "/daily-outfit", self.select_daily_outfit, ["POST"], "Choose today's role outfit"),
             (PREFIX + "/daily-outfit/photo", self.daily_outfit_photo, ["GET"], "Read today's generated outfit photo"),
             (PREFIX + "/daily-outfit/generate", self.generate_daily_outfit_photo, ["POST"], "Generate today's role outfit photo"),
         ]
 
-    def _snapshot(self, *, allowed_query=()):
-        controller = self.controller
+    @staticmethod
+    def _request_username(*, allowed_query=()):
         username = request.username
         if type(username) is not str or not username.strip() or username.startswith("api_key:"):
             raise TaskError("dashboard_identity_required", "sign in to the AstrBot Dashboard")
         query = request.query
         query_keys = tuple(query.keys())
-        if set(query_keys).difference(allowed_query) or any(
-                len(query.getlist(key)) != 1 for key in query_keys):
+        getlist = getattr(query, "getlist", None)
+        if set(query_keys).difference(allowed_query) or (
+                callable(getlist) and any(len(getlist(key)) != 1 for key in query_keys)):
             raise TaskError("image_material_request_invalid", "unexpected query fields")
+        return username
+
+    def _snapshot(self):
+        controller = self.controller
         if controller._terminated:
             raise TaskError("staging_host_terminated", "the plugin has stopped")
         session = controller.session or controller.last_session
@@ -75,7 +89,7 @@ class ImageMaterialsWebAPI:
             raise TaskError("reference_scope_invalid", "select a configured private target and role")
         if session.application.runtime is not runtime:
             raise TaskError("staging_profile_changed", "the selected profile no longer owns this V2 data root")
-        return username, session, runtime, context, controller.now()
+        return session, runtime, context, controller.now()
 
     @staticmethod
     def _authorize_material_access(username, session, runtime, context, at):
@@ -110,24 +124,37 @@ class ImageMaterialsWebAPI:
 
         controller = self.controller
         try:
+            username = self._request_username(allowed_query=query or ())
             async with controller._control_lock:
-                username, session, runtime, context, at = self._snapshot(allowed_query=query or ())
+                session, runtime, context, at = await asyncio.to_thread(self._snapshot)
+
+            resolved_ctx = context
+            resolved_at = at
 
             def execute():
+                nonlocal resolved_ctx, resolved_at
                 operator, ctx, observed_at, manager = self._authorize_material_access(
                     username, session, runtime, context, at)
+                resolved_ctx, resolved_at = ctx, observed_at
                 if action == "inventory":
                     return manager.inventory(operator, ctx, at=observed_at)
                 if action == "album":
                     return manager.album(operator, ctx, at=observed_at, **query)
                 if action == "album_image":
                     return manager.album_image(operator, ctx, at=observed_at, **query)
+                if action == "reference_image":
+                    return manager.reference_image(operator, ctx, at=observed_at, **query)
                 if action == "export_album":
                     return manager.export_album(operator, ctx, at=observed_at, image_ids=body["image_ids"])
                 if action == "hide_album":
                     return manager.hide_album_images(operator, ctx, at=observed_at, image_ids=body["image_ids"])
                 if action == "open_album_folder":
-                    return manager.open_album_folder(operator, ctx, at=observed_at, role_id=body.get("role_id"))
+                    return manager.open_album_folder(
+                        operator, ctx, at=observed_at, role_id=body.get("role_id"), sync=body.get("sync", True))
+                if action in {"preview_album_copies", "cleanup_album_copies"}:
+                    if action == "cleanup_album_copies" and type(body["confirmation_token"]) is not str:
+                        raise TaskError("generated_album_copy_preview_stale", "preview the album copies before removing them")
+                    return manager.album_copy_cleanup(operator, ctx, at=observed_at, **body)
                 if action == "register_reference":
                     return manager.register_from_album(operator, ctx, at=observed_at, **body)
                 if action == "upload_reference":
@@ -151,6 +178,14 @@ class ImageMaterialsWebAPI:
                     return manager.register_wardrobe_item(operator, ctx, at=observed_at, **body)
                 if action == "withdraw_wardrobe":
                     return manager.withdraw_wardrobe_item(operator, ctx, body["item_id"], at=observed_at)
+                if action == "wardrobe_outfits":
+                    return manager.list_wardrobe_outfits(operator, ctx, at=observed_at)
+                if action == "register_wardrobe_outfit":
+                    return manager.register_wardrobe_outfit(operator, ctx, at=observed_at, **body)
+                if action == "withdraw_wardrobe_outfit":
+                    return manager.withdraw_wardrobe_outfit(operator, ctx, body["outfit_id"], at=observed_at)
+                if action == "install_starter_wardrobe":
+                    return manager.install_starter_wardrobe(operator, ctx, at=observed_at, season=body.get("season"))
                 if action == "daily_outfit_photo":
                     return manager.daily_outfit_photo(operator, ctx, at=observed_at)
                 if action == "generate_daily_outfit_photo":
@@ -162,6 +197,28 @@ class ImageMaterialsWebAPI:
                 prepared, value = value
                 if prepared is not None:
                     session.application.daily_outfit._launch(*prepared)
+            elif action == "select_daily_outfit" and isinstance(value, dict):
+                try:
+                    from .external_memory import push_daily_outfit_memory
+                    outfit_name = str(value.get("name") or value.get("description") or value.get("item_id") or "").strip()
+                    local_day = str(value.get("local_date") or resolved_at.date().isoformat())
+                    if outfit_name:
+                        await push_daily_outfit_memory(
+                            session.application,
+                            resolved_ctx,
+                            local_date=local_day,
+                            outfit_summary=outfit_name,
+                            image_id=str(value.get("asset_id") or value.get("item_id") or ""),
+                            occurred_at=resolved_at.isoformat(),
+                        )
+                except (NameError, UnboundLocalError):
+                    raise
+                except Exception as error:  # noqa: BLE001 - side-channel memory push never fails selection
+                    logger.warning(
+                        "[ImageMaterialAPI] 推送每日穿搭记忆失败 error_type=%s",
+                        type(error).__name__,
+                        exc_info=True,
+                    )
             return outcome_response(Outcome.success(value))
         except (TaskError, ConfigurationError) as error:
             return outcome_response(Outcome.failed(error.code, str(error)))
@@ -184,10 +241,13 @@ class ImageMaterialsWebAPI:
 
     async def album(self):
         from .web_api import outcome_response
+        from companion_v2.references.management import ALBUM_ORIGIN_KINDS
 
         query = request.query
         query_keys = tuple(query.keys())
-        if set(query_keys) - {"cursor", "limit"} or any(len(query.getlist(key)) != 1 for key in query_keys):
+        getlist = getattr(query, "getlist", None)
+        if (set(query_keys) - {"cursor", "limit", "origin_kind", "origin_scope_id"}
+                or (callable(getlist) and any(len(getlist(key)) != 1 for key in query_keys))):
             return outcome_response(Outcome.failed("image_material_request_invalid", "unknown or repeated album query fields"))
         cursor = query.get("cursor")
         if cursor is not None and (type(cursor) is not str or not 8 <= len(cursor) <= 1024):
@@ -203,7 +263,22 @@ class ImageMaterialsWebAPI:
         if not 1 <= limit <= ALBUM_MAX_LIMIT:
             return outcome_response(Outcome.failed(
                 "generated_album_limit_invalid", "the album page size is outside its bounds"))
-        return await self._run("album", query={"cursor": cursor, "limit": limit})
+        album_query = {"cursor": cursor, "limit": limit}
+        if "origin_kind" in query:
+            origin_kind = query.get("origin_kind")
+            if type(origin_kind) is not str or origin_kind not in ALBUM_ORIGIN_KINDS:
+                return outcome_response(Outcome.failed(
+                    "generated_album_filter_invalid", "unsupported album origin filter"))
+            album_query["origin_kind"] = origin_kind
+        if "origin_scope_id" in query:
+            origin_scope_id = query.get("origin_scope_id")
+            if (type(origin_scope_id) is not str or len(origin_scope_id) > 128
+                    or origin_scope_id != origin_scope_id.strip()
+                    or any(ord(ch) < 32 for ch in origin_scope_id)):
+                return outcome_response(Outcome.failed(
+                    "generated_album_filter_invalid", "invalid album origin scope filter"))
+            album_query["origin_scope_id"] = origin_scope_id
+        return await self._run("album", query=album_query)
 
     async def album_image(self):
         from .web_api import outcome_response
@@ -218,6 +293,21 @@ class ImageMaterialsWebAPI:
             return outcome_response(Outcome.failed(
                 "generated_image_missing", "the selected album image is unavailable"))
         return await self._run("album_image", query={"image_id": image_id})
+
+    async def reference_image(self):
+        from .web_api import outcome_response
+
+        query = request.query
+        query_keys = tuple(query.keys())
+        getlist = getattr(query, "getlist", None)
+        if set(query_keys) != {"asset_id"} or (callable(getlist) and any(len(getlist(key)) != 1 for key in query_keys)):
+            return outcome_response(Outcome.failed(
+                "image_material_request_invalid", "asset_id query parameter is required"))
+        asset_id = query.get("asset_id")
+        if type(asset_id) is not str or not 1 <= len(asset_id) <= 180:
+            return outcome_response(Outcome.failed(
+                "reference_asset_missing", "the selected reference image is unavailable"))
+        return await self._run("reference_image", query={"asset_id": asset_id})
 
     @staticmethod
     def _decode_upload(data_url):
@@ -257,7 +347,13 @@ class ImageMaterialsWebAPI:
         return await self._post("hide_album", {"image_ids"})
 
     async def open_album_folder(self):
-        return await self._post("open_album_folder", set(), optional={"role_id"})
+        return await self._post("open_album_folder", set(), optional={"role_id", "sync"})
+
+    async def preview_album_copies(self):
+        return await self._post("preview_album_copies", {"image_ids"})
+
+    async def cleanup_album_copies(self):
+        return await self._post("cleanup_album_copies", {"image_ids", "confirmation_token"})
 
     async def register_reference(self):
         return await self._post("register_reference", {"image_id", "label", "roles", "operation_key"})
@@ -276,10 +372,33 @@ class ImageMaterialsWebAPI:
         return await self._post("withdraw_reference", {"asset_id", "expected_revision"})
 
     async def register_wardrobe(self):
-        return await self._post("register_wardrobe", {"operation_key", "name", "description", "tags", "asset_id"})
+        return await self._post(
+            "register_wardrobe",
+            {"operation_key", "name", "description", "tags", "asset_id"},
+            optional={"slot", "style_tags", "season_tags", "rotation_cooldown_days"},
+        )
 
     async def withdraw_wardrobe(self):
         return await self._post("withdraw_wardrobe", {"item_id"})
+
+    async def wardrobe_outfits(self):
+        if request.query:
+            from .web_api import outcome_response
+            return outcome_response(Outcome.failed("image_material_request_invalid", "unexpected query fields"))
+        return await self._run("wardrobe_outfits")
+
+    async def register_wardrobe_outfit(self):
+        return await self._post(
+            "register_wardrobe_outfit",
+            {"operation_key", "name", "slot_items"},
+            optional={"description", "style_tags", "season_tags", "weather_tags", "rotation_cooldown_days"},
+        )
+
+    async def withdraw_wardrobe_outfit(self):
+        return await self._post("withdraw_wardrobe_outfit", {"outfit_id"})
+
+    async def install_starter_wardrobe(self):
+        return await self._post("install_starter_wardrobe", set(), optional={"season"})
 
     async def select_daily_outfit(self):
         return await self._post("select_daily_outfit", {"item_id"})

@@ -22,11 +22,13 @@ batch without a code change.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+import asyncio
+from dataclasses import dataclass, replace
 from datetime import datetime, timedelta
 import json
 
-from companion_v2.execution.models import TaskContext, TaskError, digest, encode, stamp
+from companion_v2.conversation.scope_family import same_stable_group_scope
+from companion_v2.execution.models import TaskContext, TaskError, digest, encode, require, stamp
 from companion_v2.foundation.refs import RoleOwnerRef, ScopeKind, SourceRef, SubjectKind, VersionRef
 from companion_v2.identity_policy.group_audience import group_audience
 
@@ -241,6 +243,34 @@ class ExpressionSampleCatalog:
                                    row["input_sequence"]), reverse=True)
         return tuple(rows[:limit])
 
+    @staticmethod
+    def _authorize_durable_source(messages, original, at, *, durable: bool):
+        """Authorize a sample's originating context, tolerating ``/new`` fence revisions.
+
+        When AstrBot rotates a group's ``conversation_id`` via ``/new``,
+        ``GroupAuthority.select()`` increments the superseded window's persona
+        binding revision (keeping the exact same role) to fence in-flight reply
+        tasks. Durable evidence already cited by a learned rule stays bound to
+        the same group and role: if the old scope still resolves unambiguously
+        to that exact role, re-authorizing with the current ``RoleBinding``
+        preserves all identity, grant, route, audience and source checks.
+        """
+        if not durable or original.scope.kind is not ScopeKind.GROUP:
+            messages.authorize(original, at)
+            return original
+        try:
+            messages.authorize(original, at)
+            return original
+        except TaskError as error:
+            if error.code != "role_binding_changed":
+                raise
+        current_binding = require(messages.tasks.identity.resolve_role(original.scope, observed_at=at))
+        if current_binding.scope != original.scope or current_binding.role != original.role_binding.role:
+            raise TaskError("role_binding_changed", "original group sample role is no longer bound")
+        refreshed = replace(original, role_binding=current_binding)
+        messages.authorize(refreshed, at)
+        return refreshed
+
     def _input_text(self, row, context, at, *, durable=False, _authorized_keys=None):
         from companion_v2.conversation.messages import event_from_document
 
@@ -253,8 +283,23 @@ class ExpressionSampleCatalog:
                 event = event_from_document(json.loads(row["event_json"]), original)
         except (TypeError, ValueError, KeyError):
             raise TaskError("expression_sample_changed", "original conversation sample is invalid") from None
-        if (original.scope != context.scope or original.role_binding != context.role_binding
-                or event.scope != context.scope or event.principal != original.actor.principal
+        if durable and context.scope.kind is ScopeKind.GROUP:
+            scope_match = (
+                event.scope == original.scope
+                and same_stable_group_scope(
+                    original.scope,
+                    context.scope,
+                    left_role=original.role_binding.role,
+                    right_role=context.role_binding.role,
+                )
+            )
+        else:
+            scope_match = (
+                original.scope == context.scope
+                and original.role_binding == context.role_binding
+                and event.scope == context.scope
+            )
+        if (not scope_match or event.principal != original.actor.principal
                 or (context.scope.kind is ScopeKind.PRIVATE and
                     (original.actor.principal != context.actor.principal
                      or original.actor.subject != context.actor.subject))):
@@ -262,7 +307,7 @@ class ExpressionSampleCatalog:
         self._authorize(original, at)
         messages = self._owner()
         if _authorized_keys is None or original.key not in _authorized_keys:
-            messages.authorize(original, at)
+            self._authorize_durable_source(messages, original, at, durable=durable)
             if _authorized_keys is not None:
                 _authorized_keys.add(original.key)
         if "native_observation" in row.keys():
@@ -429,32 +474,33 @@ class ExpressionSampleCatalog:
             raise TaskError("expression_sample_changed", "stored expression sample source is invalid")
         if source_kind == INPUT_SAMPLE_SOURCE:
             with self.runtime.read_snapshot():
-                self._owner().authorize(context, at)
+                self._authorize_durable_source(self._owner(), context, at, durable=durable)
                 descriptions = {}
                 from .legacy_import import samples as legacy_samples
                 for sample in legacy_samples(self.runtime, context, opened_at=opened_at, closed_at=closed_at):
                     if sample.handle in known:
                         descriptions[sample.handle] = sample.text
                         known.discard(sample.handle)
-                for row in self._input_rows(context, opened_at, closed_at, limit=512):
-                    # ``sample_handle`` is the identifier this row would resolve to,
-                    # computed without re-reading the message behind it. A row that
-                    # cannot be one of the requested samples is skipped instead of
-                    # paying a source recheck per message in the window. Legacy rows
-                    # carry no identifier and keep the exact old path.
-                    reported = row["sample_handle"] if "sample_handle" in row.keys() else None
-                    if reported is not None and reported not in known:
-                        continue
-                    try:
-                        event, text = self._input_text(row, context, at, durable=durable)
-                    except TaskError:
-                        continue
-                    handle = self.input_handle(event)
-                    if handle in known:
-                        descriptions[handle] = text
-                        known.discard(handle)
-                    if not known:
-                        break
+                if known:
+                    for row in self._input_rows(context, opened_at, closed_at, limit=512):
+                        # ``sample_handle`` is the identifier this row would resolve to,
+                        # computed without re-reading the message behind it. A row that
+                        # cannot be one of the requested samples is skipped instead of
+                        # paying a source recheck per message in the window. Legacy rows
+                        # carry no identifier and keep the exact old path.
+                        reported = row["sample_handle"] if "sample_handle" in row.keys() else None
+                        if reported is not None and reported not in known:
+                            continue
+                        try:
+                            event, text = self._input_text(row, context, at, durable=durable)
+                        except TaskError:
+                            continue
+                        handle = self.input_handle(event)
+                        if handle in known:
+                            descriptions[handle] = text
+                            known.discard(handle)
+                        if not known:
+                            break
                 if known:
                     raise TaskError("expression_sample_changed", "original conversation samples are no longer available")
                 return [descriptions[handle] for handle in requested]
@@ -463,7 +509,7 @@ class ExpressionSampleCatalog:
         limit = min(MAX_SAMPLE_LIMIT, max(len(known) * 2, len(known) + 8))
         descriptions = {}
         with self.runtime.read_snapshot():
-            self._owner().authorize(context, at)
+            self._authorize_durable_source(self._owner(), context, at, durable=durable)
             for row in self._rows(context, opened_at, closed_at, scope_kind=scope_kind, sample_limit=limit):
                 handle = self.sample_handle(context, row["part_id"])
                 if handle not in known:
@@ -474,6 +520,59 @@ class ExpressionSampleCatalog:
             raise TaskError("expression_sample_changed",
                             "original expression samples are no longer available")
         return [descriptions[handle] for handle in requested]
+
+    async def describe_handles_async(self, handles, opened_at, closed_at, context, at, *,
+                                     source_kind=REPLY_SAMPLE_SOURCE, durable=False):
+        """Offload ``describe_handles`` SQLite evidence verification off the event loop."""
+        return await asyncio.to_thread(
+            self.describe_handles,
+            handles,
+            opened_at,
+            closed_at,
+            context,
+            at,
+            source_kind=source_kind,
+            durable=durable,
+        )
+
+    async def resolve_handles_async(self, handles, opened_at, closed_at, context, at, *,
+                                    source_kind=REPLY_SAMPLE_SOURCE):
+        """Offload ``resolve_handles`` evidence recheck off the event loop."""
+        return await asyncio.to_thread(
+            self.resolve_handles,
+            handles,
+            opened_at,
+            closed_at,
+            context,
+            at,
+            source_kind=source_kind,
+        )
+
+    async def new_inputs_async(self, context, at, *, after_sequence=0, window_hours=720, member_ids=None):
+        """Offload ``new_inputs`` SQLite scan off the event loop."""
+        return await asyncio.to_thread(
+            self.new_inputs,
+            context,
+            at,
+            after_sequence=after_sequence,
+            window_hours=window_hours,
+            member_ids=member_ids,
+        )
+
+    async def inspect_inputs_async(self, context, at, *, window_hours, sample_chars, member_ids=None):
+        """Offload ``inspect_inputs`` SQLite scan off the event loop."""
+        return await asyncio.to_thread(
+            self.inspect_inputs,
+            context,
+            at,
+            window_hours=window_hours,
+            sample_chars=sample_chars,
+            member_ids=member_ids,
+        )
+
+    async def collect_async(self, context, at, **kwargs):
+        """Offload ``collect`` SQLite sample collection off the event loop."""
+        return await asyncio.to_thread(self.collect, context, at, **kwargs)
 
     def catalogue(self, samples):
         return [{"handle": item.handle, "text": item.text} for item in samples.samples]
@@ -503,8 +602,12 @@ class ExpressionSampleCatalog:
                     original = TaskContext.restore(json.loads(resolve_context_json(self.runtime, row["context_json"])))
                 except (TypeError, ValueError, KeyError):
                     continue
-                if (original.key == key and original.scope == context.scope
-                        and original.role_binding == context.role_binding):
+                if original.key == key and same_stable_group_scope(
+                    original.scope,
+                    context.scope,
+                    left_role=original.role_binding.role,
+                    right_role=context.role_binding.role,
+                ):
                     return original
             raise TaskError("expression_sample_changed", "original sample belongs to another group or role")
         from .private_scope import current_private_context

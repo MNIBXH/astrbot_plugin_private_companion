@@ -35,7 +35,7 @@ def reference_key(ref):
     return ref["kind"], ref["observation_id"]
 
 
-def rows(runtime, context, *, start=None, end=None, kind=None, limit=32):
+def rows(runtime, context, *, start=None, end=None, kind=None, turn_id=None, limit=32):
     if not observations_available(runtime):
         return ()
     has_sends = table_exists(runtime, "conversation_native_sends")
@@ -50,10 +50,19 @@ def rows(runtime, context, *, start=None, end=None, kind=None, limit=32):
     if kind is not None:
         where.append("n.kind = ?")
         values.append(kind)
+    order = "n.effective_at DESC, n.rowid DESC"
+    if turn_id is not None:
+        where.append("n.turn_id = ?")
+        values.append(turn_id)
+        if has_sends:
+            order = "n.effective_at DESC, COALESCE(s.rowid, n.rowid) DESC"
     query = ("SELECT n.*, s.sent_at FROM conversation_native_observations n LEFT JOIN conversation_native_sends s USING(observation_id) "
              if has_sends else "SELECT n.*, NULL AS sent_at FROM conversation_native_observations n ")
-    query += "WHERE " + " AND ".join(where) + " ORDER BY n.effective_at DESC, n.rowid DESC LIMIT ?"
-    return resolve_rows_context(runtime, runtime.read_all(query, (*values, limit)))
+    query += "WHERE " + " AND ".join(where) + " ORDER BY " + order
+    if limit is not None:
+        query += " LIMIT ?"
+        values.append(limit)
+    return resolve_rows_context(runtime, runtime.read_all(query, tuple(values)))
 
 
 def _format_body(row, source, record, at, *, sent_at, has_sent_row):
@@ -120,12 +129,12 @@ def _can_use_batched_dialogue(messages):
 
 
 def _dialogue_batched(messages, context, at, *, start=None, end=None, limit=32, max_chars=8000,
-                      include_turns=False):
+                      include_turns=False, kind=None):
     runtime = messages.runtime
     observed_at = normalize_utc(at, field="observed_at")
     at_stamp = stamp(observed_at)
     with source_dependencies.validation_batch(runtime, observed_at):
-        obs_rows = rows(runtime, context, start=start, end=end, limit=limit)
+        obs_rows = rows(runtime, context, start=start, end=end, limit=limit, kind=kind)
         if not obs_rows:
             return ()
         if context.scope.installation_id != runtime.installation_id:
@@ -297,7 +306,7 @@ def _dialogue_batched(messages, context, at, *, start=None, end=None, limit=32, 
 
 
 def dialogue(messages, context, at, *, start=None, end=None, limit=32, max_chars=8000,
-             include_turns=False):
+             include_turns=False, kind=None):
     """Read a bounded, validated private native dialogue in chronological order.
 
     Only input observations and actual assistant send returns are exposed.  The
@@ -308,13 +317,13 @@ def dialogue(messages, context, at, *, start=None, end=None, limit=32, max_chars
         return ()
     if _can_use_batched_dialogue(messages):
         return _dialogue_batched(messages, context, at, start=start, end=end,
-                                 limit=limit, max_chars=max_chars, include_turns=include_turns)
+                                 limit=limit, max_chars=max_chars, include_turns=include_turns, kind=kind)
     result = []
     remaining = max_chars
     # Apply the text budget from the latest messages backwards. Reading in
     # chronological order first could spend the whole budget on older inputs
     # and silently omit the assistant's latest care/recovery feedback.
-    for row in rows(messages.runtime, context, start=start, end=end, limit=limit):
+    for row in rows(messages.runtime, context, start=start, end=end, limit=limit, kind=kind):
         if remaining <= 0:
             break
         try:
