@@ -438,6 +438,17 @@ class AstrBotStagingBootstrap:
             persona_snapshot_lookup=types.persona_snapshot_lookup,
             persona_selection_lookup=types.persona_selection_lookup)
         native = self.context.get_provider_by_id(config.provider_id)
+        if native is None:
+            # The provider was deleted or renamed in AstrBot after this staging
+            # profile was pinned. Say so explicitly: a fingerprint mismatch would
+            # send the operator looking for a changed model, while here there is
+            # no model at all to compare against.
+            raise TaskError(
+                "staging_provider_missing",
+                f"configured native provider '{config.provider_id}' was not found; "
+                "it may have been deleted or renamed in AstrBot — "
+                "rebind the model in 陪伴小屋 (host management)",
+            )
         if not types.is_text_provider(native) or provider_fingerprint(native) != config.provider_fingerprint:
             raise TaskError("staging_provider_mismatch", "configured native provider fingerprint does not match")
         provider = AstrBotTextProvider(self.context, bridge=bridge,
@@ -510,6 +521,7 @@ class AstrBotStagingBootstrap:
              qzone_transport=None,
              additional_providers=(), fallback_provider_id="", replacement_rules="[]",
              fallback_on_refusal=False, review_only=False, default_provider_resolver=None,
+             default_fallback_resolver=None, reasoning_policy_resolver=None,
              relay_tool_port_factory=None, search_port_factory=None) -> Outcome[AstrBotStagingSession]:
         """Read current authority and assemble; never initialize, grant or start work."""
         try:
@@ -518,7 +530,9 @@ class AstrBotStagingBootstrap:
                                                   weather_port, weather_alert_port, balance_port, news_port, solar_term_port, additional_providers,
                                                   fallback_provider_id, replacement_rules, fallback_on_refusal, review_only,
                                                   qzone_transport, default_provider_resolver, relay_tool_port_factory,
-                                                  search_port_factory))
+                                                  search_port_factory,
+                                                  default_fallback_resolver=default_fallback_resolver,
+                                                  reasoning_policy_resolver=reasoning_policy_resolver))
         except TaskError as error:
             return Outcome.failed(error.code, str(error))
         except Exception:
@@ -529,12 +543,20 @@ class AstrBotStagingBootstrap:
               additional_providers=(), fallback_provider_id="", replacement_rules="[]",
               fallback_on_refusal=False, review_only=False, qzone_transport=None,
               default_provider_resolver=None, relay_tool_port_factory=None,
-              search_port_factory=None) -> AstrBotStagingSession:
+              search_port_factory=None, *, default_fallback_resolver=None,
+              reasoning_policy_resolver=None) -> AstrBotStagingSession:
         if self._marker() is None:
             raise TaskError("staging_not_initialized", "use explicit initialization on a fresh staging store first")
         target = self._target(self._time())
         config = self.configuration
         native = self.context.get_provider_by_id(config.provider_id)
+        if native is None:
+            raise TaskError(
+                "staging_provider_missing",
+                f"configured native provider '{config.provider_id}' was not found; "
+                "it may have been deleted or renamed in AstrBot — "
+                "rebind the model in 陪伴小屋 (host management)",
+            )
         if not self.native_types.is_text_provider(native) or provider_fingerprint(native) != config.provider_fingerprint:
             raise TaskError("staging_provider_mismatch", "configured native provider fingerprint does not match")
         profile = StagingProfile(target=target,
@@ -552,6 +574,8 @@ class AstrBotStagingBootstrap:
             solar_term_port=solar_term_port,
             qzone_transport=qzone_transport,
             default_provider_resolver=default_provider_resolver,
+            default_fallback_resolver=default_fallback_resolver,
+            reasoning_policy_resolver=reasoning_policy_resolver,
             additional_providers=additional_providers,
             fallback_provider_id=fallback_provider_id, replacement_rules=replacement_rules,
             fallback_on_refusal=fallback_on_refusal, review_only=review_only,

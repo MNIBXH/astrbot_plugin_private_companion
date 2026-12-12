@@ -145,6 +145,28 @@ class ProactiveReactionTests(NativeImageFixture, ContactFixture, unittest.Isolat
         history = app.background_history.recent(self.contact_context()).unwrap()
         self.assertEqual([part["text"] for part in history], ["", "我在这里。"])
 
+    async def test_automatic_image_gate_explains_disabled_switch_without_blocking_text(self):
+        app = await self.enabled_reactions(proactive=False)
+        context = self.contact_context()
+        self.settings(app, {"automatic_enabled": True}).unwrap()
+        app.contact_schedule.validate_origin = Mock()
+        opportunity = self.opportunity("text-while-image-off")
+
+        async def respond(envelope):
+            self.assertNotIn("image_prompt", envelope.original.user_instruction)
+            return answered('{"decision":"send","text":"窗台上的光很柔。"}')
+
+        self.model_behavior = respond
+        task = (await app.proactive.contact(context, opportunity, (self.intent(opportunity),),
+            role_instruction="原角色", selection_seed="disabled-image", automatic_origin={
+                "batch_id": "image-off-batch", "role_hash": digest("原角色"),
+            })).unwrap().task
+        await self.delivery_state(app, task.task_id, "delivered")
+        status = app.proactive.observe(context, task.task_id).unwrap()
+        self.assertEqual(status["stage_metrics"]["image_generation"],
+                         {"state": "skipped", "code": "proactive_image_disabled"})
+        self.assertEqual([message.text for message in self.sent], ["窗台上的光很柔。"])
+
     async def test_new_image_uses_the_generation_route_only_after_persona_approval(self):
         registry = self.create_image_port(self.root.parent / "proactive-image-native", self.clock.now)
         context = self.contact_context()
@@ -162,6 +184,7 @@ class ProactiveReactionTests(NativeImageFixture, ContactFixture, unittest.Isolat
                 expected_revision=0, observed_at=now).unwrap()
         budget = BudgetPolicy(*(Amount(100000, 100000) for _ in range(5)), enabled=False)
         app = await self.enabled_reactions(proactive=False, judge=True, tool_port=registry, budget=budget)
+        self.settings(app, {"automatic_enabled": True}).unwrap()
         execute = self.image_backend.execute
 
         async def generate(invocation, references, before_dispatch):
@@ -169,8 +192,7 @@ class ProactiveReactionTests(NativeImageFixture, ContactFixture, unittest.Isolat
                 lambda dispatch: execute(invocation, references, dispatch), before_dispatch)
 
         async def respond(envelope):
-            if ("点评一条已写好的主动消息" in envelope.task_prompt
-                    or "score" in envelope.original.instruction):
+            if any(item.purpose == "proactive_draft" for item in envelope.original.context.materials):
                 self.assertEqual(self.image_backend.calls, [])
                 return answered('{"decision":"send","score":92,"reason":"语气自然"}')
             self.assertIn("image_prompt", envelope.original.user_instruction)
@@ -367,7 +389,7 @@ class ProactiveReactionTests(NativeImageFixture, ContactFixture, unittest.Isolat
         texts = ("我在这里。", "陪你一会儿。")
 
         async def respond(envelope):
-            if "主动消息复核" in envelope.task_prompt or "点评一条已写好的主动消息" in envelope.task_prompt or "score" in envelope.original.instruction:
+            if any(item.purpose == "proactive_draft" for item in envelope.original.context.materials):
                 return answered('{"decision":"send","score":92,"reason":"语气自然"}')
             return answered(json.dumps({"decision": "send", "text": "<<PRIVATE_COMPANION_SPLIT>>".join(texts),
                                         "reaction_intent": "安慰"}, ensure_ascii=False))

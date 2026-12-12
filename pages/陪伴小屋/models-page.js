@@ -17,7 +17,7 @@ window.CompanionModelsPage = (() => {
       ["conversation.poke_reply", "戳一戳回复", "收到戳一戳时生成简短自然的回应"],
       ["conversation.context_image_caption", "图片摘要", "为已授权的历史图片提取可见内容"],
       ["conversation.image_narration", "当前图片转述", "为本轮已授权图片生成简短文字描述"],
-      ["conversation.video_narration", "原生视频转述", "将原视频或压缩视频交给原生视频（如 Gemini）或 OpenAI 兼容视觉中转模型理解；支持主备降级与外置插件避让"]]],
+      ["conversation.video_narration", "原生视频转述", "可选任务：无视频模型时留空自动跳过，不影响日常聊天与测试。将原视频或压缩视频交给原生视频（如 Gemini）或 OpenAI 兼容视觉中转模型理解；支持主备降级与外置插件避让"]]],
     ["感知", [["screen.interpretation", "屏幕解读", "分析已授权截图与摄像头单帧，需要支持图片的模型"],
       ["conversation.image_review", "图片审核", "检查群聊成图的可见内容"],
       ["reality.text", "现实提醒文案", "现实提醒、唤醒回执和短回复的文字生成"]]],
@@ -31,7 +31,8 @@ window.CompanionModelsPage = (() => {
       ["role.expression.review", "回复表达复核", "发送前检查规则应用是否自然"],
       ["role.expression.contact_review", "主动表达复核", "主动消息发送前检查表达"],
       ["role.self_review", "每日复盘", "从近期执行记录提炼调整"]]],
-    ["内容工作", [["content.authoring.draft", "内容起草", "根据用户要求与已有素材创作或续写作品"]]],
+    ["内容工作", [["content.authoring.draft", "内容起草", "根据用户要求与已有素材创作或续写作品"],
+      ["image.prompt_authoring", "文生图文案与提示词润色", "将场景意图润色为文生图提示词与画面文案，与地图伴侣共用可回退模型槽位"]]],
   ];
   const names = new Map(groups.flatMap(([group, items]) => items.map(([kind, label, description]) => [kind, { group, label, description }])));
   const errors = {
@@ -57,9 +58,12 @@ window.CompanionModelsPage = (() => {
     model_image_store_failed: "生图开关保存失败，请检查插件数据目录权限。",
     model_image_output_unavailable: "生图扩展尚未提供配置接口。", model_image_output_conflict: "生图配置已在其他页面更新，请重新读取后再保存。",
     model_image_output_busy: "当前有生图任务正在执行，请稍后保存。", model_image_output_invalid: "生图配置未通过校验，请检查模型、地址、参数与优先级。",
+    model_image_output_idle_unload_invalid: "ComfyUI 空闲自动释放显存等待秒数仅支持 0（关闭）或 60–3600 秒的整数，请调整后再保存。",
     model_image_output_unconfigured: "还没有可用的生图模型：先添加并启用一个在线模型，或配置 ComfyUI / SD WebUI，再打开总开关。",
     model_image_output_store_failed: "配置已读取，但写不回插件数据目录。请检查目录权限或被其它程序占用后重试。",
     model_image_output_failed: "生图模型配置读取或保存失败。",
+    staging_session_still_stopping: "V2 当前会话仍在停止，请稍等片刻后再重连。",
+    staging_native_reconnect_failed: "V2 执行器重连失败，请查看 AstrBot 日志中的 CompanionV2 错误后再试。",
     model_request_invalid: "请求未通过校验，请刷新后重试。",
     staging_profile_conflict: "当前角色映射已变化，请在账号与会话重新读取。",
     tts_provider_invalid: "语音服务配置未通过校验，请核对必填项。", tts_provider_missing: "语音服务不存在，请刷新列表。",
@@ -110,12 +114,53 @@ window.CompanionModelsPage = (() => {
       localStorage.setItem(expandStorageKey(scopeKey), JSON.stringify(state.expOpen || {})); } catch { }
   }
   let root = null, path = null, taskPath = null, key = null, state = null, version = 0, windowAvailable = true, onTabChange = null;
-  let deferChangeRender = false, deferredRenderPending = false, pointerResetTimer = null;
+  let deferChangeRender = false, deferredRenderPending = false, pointerResetTimer = null, pointerGuardTimer = null, renderSeq = 0;
+  const POINTER_GUARD_MS = 1200;
+  const handledInsideClicks = new WeakSet();
+  let fbPortal = null, fbPopComposing = false, fbPointerDownInside = false, fbPosRaf = 0, fbDragIndex = -1, fbViewportListening = false;
   let wsShell = null, wsMain = null, wsDock = null, wsMask = null, wsDrawer = null, wsQuotaModalHost = null;
   let overlayCloseTimer = null, overlayWasOpen = false;
   let dockCloseTimer = null, dockWasOpen = false, dockHadReport = false, reportCloseTimer = null;
   let quickCloseTimer = null, advAnimTimer = null;
   const current = (ticket, s) => ticket === version && state === s && root?.isConnected;
+  function clearPointerTimers() {
+    if (pointerResetTimer) { clearTimeout(pointerResetTimer); pointerResetTimer = null; }
+    if (pointerGuardTimer) { clearTimeout(pointerGuardTimer); pointerGuardTimer = null; }
+  }
+  function resetPointerTransientState({ flushDeferred = true } = {}) {
+    clearPointerTimers();
+    deferChangeRender = false;
+    fbPointerDownInside = false;
+    if (flushDeferred && deferredRenderPending) {
+      deferredRenderPending = false;
+      if (root?.isConnected && state) render();
+    } else if (!flushDeferred) {
+      deferredRenderPending = false;
+    }
+  }
+  function armPointerGuard() {
+    if (pointerGuardTimer) { clearTimeout(pointerGuardTimer); pointerGuardTimer = null; }
+    if (typeof setTimeout === "function") {
+      pointerGuardTimer = setTimeout(() => {
+        pointerGuardTimer = null;
+        resetPointerTransientState({ flushDeferred: true });
+      }, POINTER_GUARD_MS);
+      if (typeof pointerGuardTimer?.unref === "function") pointerGuardTimer.unref();
+    }
+  }
+  function isPrimaryPointerEvent(event) {
+    if (!event) return true;
+    if (event.button !== undefined && event.button !== 0) return false;
+    if (event.isPrimary === false) return false;
+    return true;
+  }
+  function renderAfterChange() {
+    if (deferChangeRender) {
+      deferredRenderPending = true;
+      return;
+    }
+    render();
+  }
   const taskOf = (s, kind) => s.status?.tasks.find(task => task.kind === kind) || null;
   const configSource = source => ({ default: "插件默认", host_conversation: "AstrBot 会话", installation: "全局默认", role: "角色默认", window: "会话设置" }[source] || "上级配置");
   const windowLabel = () => "仅此会话";
@@ -144,13 +189,60 @@ window.CompanionModelsPage = (() => {
     return other.length ? [...known, ["其他任务", other]] : known;
   };
   const snapshot = s => s?.status?.tasks || [];
+  const fallbackList = value => [...new Set((Array.isArray(value) ? value : String(value || "").split("\n")).filter(Boolean))];
+  const fallbackText = value => fallbackList(value).join("\n");
+  const routeBackups = (value, primary) => fallbackList(value).filter(id => id !== primary);
+  const supportsFallbackChain = s => Array.isArray(s.status?.global_defaults?.fallback_provider_ids);
   const coreReply = task => task?.execution_path === "astrbot_core";
+  const nonCoreTasks = s => snapshot(s).filter(task => !coreReply(task));
   const taskFields = task => coreReply(task) ? ["prompt", "replacement_rules"] : fields;
   /* A cleared field still has a row saved on this layer, so it counts as
      "configured here" exactly like an explicit one; the editor card already
      treats it that way (its draft is not inherited). */
   const ownsField = (task, name) => !!(task.fields[name]?.explicit
     || task.fields[name]?.cleared || task.fields[name]?.replaced);
+  const isRouteFollowing = (task, draft) => {
+    if (coreReply(task)) return true;
+    if (draft) return Boolean(draft.inherited.provider && draft.inherited.fallback);
+    return !ownsField(task, "provider") && !ownsField(task, "fallback");
+  };
+  const isPrimaryFollowing = (task, draft) => {
+    if (coreReply(task)) return true;
+    return draft ? Boolean(draft.inherited.provider) : !ownsField(task, "provider");
+  };
+  function followStats(s) {
+    const list = nonCoreTasks(s);
+    let following = 0;
+    for (const task of list) {
+      if (isRouteFollowing(task, s.drafts.get(task.kind))) following++;
+    }
+    return { total: list.length, following, pinned: list.length - following };
+  }
+  function seedFollowMatrixDraft(s) {
+    const map = {};
+    for (const task of nonCoreTasks(s)) {
+      map[task.kind] = isRouteFollowing(task, s.drafts.get(task.kind));
+    }
+    return map;
+  }
+  function followMatrixChoice(s, task) {
+    if (s.followMatrixDraft && Object.hasOwn(s.followMatrixDraft, task.kind)) {
+      return Boolean(s.followMatrixDraft[task.kind]);
+    }
+    return isRouteFollowing(task, s.drafts.get(task.kind));
+  }
+  function followMatrixChanges(s) {
+    const toFollow = [], toPin = [];
+    for (const task of nonCoreTasks(s)) {
+      const draft = s.drafts.get(task.kind);
+      if (!draft || draft.pending || draft.stale) continue;
+      const currentFollowing = isRouteFollowing(task, draft);
+      const desiredFollowing = followMatrixChoice(s, task);
+      if (desiredFollowing && !currentFollowing) toFollow.push(task.kind);
+      else if (!desiredFollowing && currentFollowing) toPin.push(task.kind);
+    }
+    return { toFollow, toPin };
+  }
   const fallbackFor = task => {
     if (coreReply(task)) return "";
     const field = task.fields.fallback;
@@ -251,7 +343,7 @@ window.CompanionModelsPage = (() => {
      providers this task can be sent to. Replacement-rule targets count too,
      because routing may pick one of them for the same task. */
   const limitProviders = (s, task, draft) => [...new Set([
-      effective(task, draft, "provider"), effective(task, draft, "fallback"),
+      effective(task, draft, "provider"), ...fallbackList(effective(task, draft, "fallback")),
       ...ruleOf(s, task.kind).map(rule => String(rule.provider_id || ""))])]
     .filter(Boolean)
     .map(id => s.status.providers.find(provider => provider.id === id) || null);
@@ -326,7 +418,7 @@ window.CompanionModelsPage = (() => {
   const shown = (s, task) => { const info = taskName(task.kind), draft = s.drafts.get(task.kind);
     const custom = draft ? taskFields(task).some(name => !draft.inherited[name]) : taskFields(task).some(name => ownsField(task, name));
     const fb = rowFallback(task, draft);
-    return (!s.providerFilter || s.providerFilter === providerFor(task, draft) || s.providerFilter === fb)
+    return (!s.providerFilter || s.providerFilter === providerFor(task, draft) || fallbackList(fb).includes(s.providerFilter))
       && (!s.lane || s.lane === "all" || s.lane === task.lane)
       && (!s.custom
         || (s.custom === "custom" && custom)
@@ -390,7 +482,8 @@ window.CompanionModelsPage = (() => {
     // the host's model_fallback_duplicate guard; normalize it to "no fallback".
     const primary = draft.inherited.provider ? task.fields.provider.inherited_value : draft.values.provider;
     const fallback = draft.inherited.fallback ? task.fields.fallback.inherited_value : draft.values.fallback;
-    if (!draft.inherited.fallback && fallback && fallback === primary) changes.fallback = "";
+    if (!draft.inherited.fallback && fallbackList(fallback).includes(primary))
+      changes.fallback = routeBackups(fallback, primary).join("\n");
     return { changes, reset }; }
   const dirty = (task, draft) => { const p = patchFor(task, draft); return Object.keys(p.changes).length > 0 || p.reset.length > 0; };
   const sameField = (a, b) => JSON.stringify([a?.value, !!a?.explicit, a?.inherited_value, a?.source, a?.inherited_source])
@@ -466,14 +559,57 @@ window.CompanionModelsPage = (() => {
   function validateStatus(data) { if (!Array.isArray(data.tasks) || !Array.isArray(data.providers) || data.tasks.some(task =>
     typeof task.kind !== "string" || typeof task.edit_token !== "string" || task.edit_token.length !== 64
     || !task.fields || routing.some(name => !task.fields[name]) || routing.some(name => !Object.hasOwn(task.fields[name], "value")))) throw failure("invalid_response"); return data; }
+  const globalTextProviders = s => (s?.status?.providers || []).filter(p => (p.capabilities || []).includes("text"));
+  const REASONING_POLICY_OPTIONS = [
+    {
+      value: "inherit",
+      label: "跟随模型提供商设置",
+      badge: "推荐 · 默认",
+      badgeTone: "g",
+      desc: "后台任务完全沿用 AstrBot 模型提供商页面配置，绝不擅自降低或修改思考强度，也不重排用户指定的思考模型优先级。",
+    },
+    {
+      value: "smart",
+      label: "智能省流",
+      badge: "尊重显式配置",
+      badgeTone: "",
+      desc: "仅当后台任务自动复用主对话模型、且提供商页未显式手配思考键时才轻度降低思考强度；单独指定后台模型或手配思考参数的 100% 尊重绝不覆盖。",
+    },
+    {
+      value: "low",
+      label: "低思考省流",
+      badge: "覆盖提供商页",
+      badgeTone: "a",
+      desc: "后台结构化任务统一低思考（Gemini LOW / OpenAI low），显著降低后台延迟与 Token 消耗。",
+    },
+    {
+      value: "off",
+      label: "尽量关闭思考",
+      badge: "覆盖提供商页",
+      badgeTone: "a",
+      desc: "后台结构化任务尽量关闭或降至最低思考以节省 Token 与延迟（日记、梦境、写作等创作型任务仍沿用原配置）。",
+    },
+  ];
+  const REASONING_POLICY_SET = new Set(REASONING_POLICY_OPTIONS.map(o => o.value));
+  const normalizeReasoningPolicy = value => {
+    const raw = String(value ?? "").trim().toLowerCase();
+    if (raw === "minimal") return "low";
+    return REASONING_POLICY_SET.has(raw) ? raw : "inherit";
+  };
+  const reasoningPolicyOption = value => REASONING_POLICY_OPTIONS.find(o => o.value === normalizeReasoningPolicy(value)) || REASONING_POLICY_OPTIONS[0];
   function globalDefaultsInfo(s) {
     const raw = s.status?.global_defaults;
     if (raw && typeof raw === "object") {
       return {
         provider_id: String(raw.provider_id || ""),
-        fallback_provider_id: String(raw.fallback_provider_id || ""),
+        fallback_provider_id: fallbackText(raw.fallback_provider_ids ?? raw.fallback_provider_id),
         effective_provider_id: String(raw.effective_provider_id || raw.provider_id || ""),
-        effective_fallback_provider_id: String(raw.effective_fallback_provider_id || raw.fallback_provider_id || ""),
+        effective_fallback_provider_id: fallbackText(raw.effective_fallback_provider_ids
+          ?? (raw.effective_fallback_provider_id || raw.fallback_provider_id)),
+        /* null 表示留空：不写 temperature，沿用 Provider 默认。 */
+        conversation_temperature: raw.conversation_temperature == null ? null : Number(raw.conversation_temperature),
+        background_temperature_locked: raw.background_temperature_locked === true,
+        background_reasoning_policy: normalizeReasoningPolicy(raw.background_reasoning_policy),
         editable: raw.editable === true,
       };
     }
@@ -485,6 +621,9 @@ window.CompanionModelsPage = (() => {
       fallback_provider_id: inferredFb,
       effective_provider_id: inferred,
       effective_fallback_provider_id: inferredFb === inferred ? "" : inferredFb,
+      conversation_temperature: null,
+      background_temperature_locked: false,
+      background_reasoning_policy: "inherit",
       editable: false,
     };
   }
@@ -493,10 +632,40 @@ window.CompanionModelsPage = (() => {
     if (!g.editable || !s.globalDraft) return false;
     return s.globalDraft.provider_id !== g.provider_id || s.globalDraft.fallback_provider_id !== g.fallback_provider_id;
   }
+  /* 温度输入框是字符串，后端收到的是 null 或数字：统一成同一个比较基准，
+     否则"留空"与 null、"-1"与 null 会被判成一直有未保存改动。 */
+  const temperatureDraft = value => {
+    const text = String(value ?? "").trim();
+    if (text === "" || text === "-1") return null;
+    const parsed = Number(text);
+    return Number.isFinite(parsed) && parsed >= 0 && parsed <= 2 ? parsed : null;
+  };
+  /* 温度卡有自己的未保存状态：只改温度时不该让"全局默认"那张卡也亮起来。 */
+  function temperatureDirty(s) {
+    const g = globalDefaultsInfo(s);
+    if (!g.editable || !s.globalDraft) return false;
+    return temperatureDraft(s.globalDraft.conversation_temperature) !== g.conversation_temperature
+      || Boolean(s.globalDraft.background_temperature_locked) !== g.background_temperature_locked;
+  }
+  /* 后台思考强度卡也有独立未保存状态，避免与全局默认或温度互相干扰。 */
+  function reasoningPolicyDirty(s) {
+    const g = globalDefaultsInfo(s);
+    if (!g.editable || !s.globalDraft) return false;
+    return normalizeReasoningPolicy(s.globalDraft.background_reasoning_policy) !== g.background_reasoning_policy;
+  }
+  function makeGlobalDraft(g) {
+    return {
+      provider_id: g.provider_id,
+      fallback_provider_id: g.fallback_provider_id,
+      conversation_temperature: g.conversation_temperature === null ? "" : String(g.conversation_temperature),
+      background_temperature_locked: g.background_temperature_locked,
+      background_reasoning_policy: g.background_reasoning_policy,
+    };
+  }
   function syncGlobalDraft(s, force = false) {
     const g = globalDefaultsInfo(s);
-    if (force || !s.globalDraft || !globalDefaultsDirty(s)) {
-      s.globalDraft = { provider_id: g.provider_id, fallback_provider_id: g.fallback_provider_id };
+    if (force || !s.globalDraft || (!globalDefaultsDirty(s) && !temperatureDirty(s) && !reasoningPolicyDirty(s))) {
+      s.globalDraft = makeGlobalDraft(g);
     }
   }
   function setStatus(s, data) { s.status = validateStatus(normalize(data));
@@ -504,6 +673,7 @@ window.CompanionModelsPage = (() => {
       if (!draft) { s.drafts.set(task.kind, newDraft(task)); continue; }
       s.drafts.set(task.kind, reconcileDraft(task, draft)); }
     syncGlobalDraft(s);
+    if (data?.stale_report && typeof data.stale_report === "object") s.staleReport = data.stale_report;
     const kinds = new Set(data.tasks.map(task => task.kind)); s.selection = s.selection.filter(kind => kinds.has(kind));
     if (s.expanded && !kinds.has(s.expanded)) s.expanded = null; }
   const projected = (task, patch, name) => Object.hasOwn(patch.changes, name) ? patch.changes[name]
@@ -518,7 +688,9 @@ window.CompanionModelsPage = (() => {
     if (Object.hasOwn(p.changes, "refusal_terms") && (typeof p.changes.refusal_terms !== "string" || p.changes.refusal_terms.length > 4096)) return false;
     if (coreReply(task)) return Object.keys(p.changes).concat(p.reset).every(name => name === "prompt" || name === "replacement_rules");
     const primary = projected(task, p, "provider"), fallback = projected(task, p, "fallback"), limit = projected(task, p, "max_output_tokens");
-    const picked = [primary, ...(fallback ? [fallback] : [])], providers = picked.map(id => state.status.providers.find(provider => provider.id === id));
+    const backups = fallbackList(fallback);
+    const picked = [primary, ...routeBackups(backups, primary)];
+    const providers = picked.map(id => state.status.providers.find(provider => provider.id === id));
     const fallbackExplicit = Object.hasOwn(p.changes, "fallback")
       || (!p.reset.includes("fallback")
         && (task.fields.fallback.explicit || task.fields.fallback.replaced));
@@ -528,7 +700,7 @@ window.CompanionModelsPage = (() => {
     const limitDefault = !Object.hasOwn(p.changes, "max_output_tokens")
       && (p.reset.includes("max_output_tokens") || !task.fields.max_output_tokens.explicit)
       && limitIsDefault(task);
-    return (!fallbackExplicit || !fallback || fallback !== primary)
+    return (!fallbackExplicit || !backups.includes(primary))
       && providers.every(provider => providerSupportsTask(task, provider))
       && (limitDefault || limit <= limitFor(state, task, draft)); }
   /* ---------- functional markup (design alignment: MODEL_CONFIG_UI_UX_DESIGN_20260926) ---------- */
@@ -555,23 +727,1775 @@ window.CompanionModelsPage = (() => {
   const groupIcon = name => ({ "对话": ICONS.reply, "主动与整理": ICONS.memory, "生活与成长": ICONS.life, "私人书写": ICONS.write }[name] || ICONS.lane);
   const CAP_SHORT = { text: "文", image: "图", audio: "音", video: "视", tools: "具", embedding: "向", vision: "视", video_relay: "转视" };
   function topbar(s) {
+    const layerTrail = s.layer === "window"
+      ? `全局 → 角色 → ${windowLabel(s)}`
+      : "全局 → 角色通用默认";
     return `<div class="model-topbar"><span class="model-topbar-t">任务模型</span>${window.CompanionWorkbench.scopeHintMarkup(Object.entries(window.CompanionWorkbench.scopeObjectForEndpoint(PREFIX + taskPath)).filter(([name,value]) => value && (name !== "target" || windowAvailable)).map(([,value]) => value).join(" · ") || "当前配置", "查看任务模型配置对象")}
       <span class="model-pill ${s.status?.host_state === "running" ? "ok" : "warn"}">${esc(s.status?.host_state === "running" ? "运行中" : s.status?.host_state || "未连接")}</span>
       <span class="model-grow"></span>
-      <div class="model-switches" role="group" aria-label="配置作用域">${[["role", "角色默认"], ["window", windowLabel(s)]].map(([layer, label]) => `<button type="button" data-model-layer="${layer}" aria-pressed="${s.layer === layer}" class="${s.layer === layer ? "active" : ""}" ${s.busy || s.loading || layer === "window" && !windowAvailable ? "disabled" : ""}>${label}</button>`).join("")}${modelScopeHint(s)}</div>
-      <button type="button" class="button small" data-model-action="refresh" ${s.loading || s.busy ? "disabled" : ""}>刷新配置</button></div>`; }
+      <span class="model-layer-pill is-${esc(s.layer)}" data-model-active-layer="${esc(s.layer)}" title="由页面顶部「配置范围」栏统一驱动；全局默认 → 角色通用默认 → 具体会话专属覆盖">${esc(layerTrail)}</span>${modelScopeHint(s)}
+      <button type="button" class="button small" data-stale-scan ${s.loading || s.busy || s.staleBusy ? "disabled" : ""} title="全站扫描已删除或未加载的模型引用">${s.staleBusy ? "体检中…" : "全站模型体检"}</button>
+      <button type="button" class="button small" data-model-action="refresh" ${s.loading || s.busy || s.staleBusy ? "disabled" : ""}>刷新配置</button></div>`; }
+
+  /* ---------- stale model detection & 1-click replace (A -> B, SSOT) ---------- */
+  const loadedProviderIds = s => new Set((s.status?.providers || []).map(p => p.id));
+  const staleApiBase = () => path || "model";
+  const STALE_BANNER_PREF_KEY = "companion-model-stale-banner.v1";
+  const isRouteMissingErr = err => err?.code === "not_found" || err?.code === "route_not_found" || err?.code === "plugin_route_missing"
+    || err?.status === 404 || /404|not found|未找到该路由/i.test(String(err?.message || ""));
+  const STALE_ACTION_LABELS = {
+    replaced: "已替换",
+    deleted_to_inherit: "已恢复跟随上级",
+    disabled_rule: "已停用规则",
+    runtime_rebound: "已立即生效",
+    removed_duplicate: "已去重清理",
+  };
+  const STALE_DOMAIN_LABELS = {
+    tts: "语音合成 TTS",
+    stt: "语音识别 STT",
+    embedding: "向量模型",
+    rerank: "重排模型",
+    decision: "Laya 决策",
+  };
+  function readStaleBannerPref() {
+    try {
+      if (typeof localStorage === "undefined") return null;
+      const raw = localStorage.getItem(STALE_BANNER_PREF_KEY);
+      if (!raw) return null;
+      const parsed = JSON.parse(raw);
+      if (!parsed || (parsed.mode !== "collapsed" && parsed.mode !== "expanded")) return null;
+      return {
+        mode: parsed.mode,
+        seenWritableSig: typeof parsed.seenWritableSig === "string" ? parsed.seenWritableSig : "",
+      };
+    } catch {
+      return null;
+    }
+  }
+  function writeStaleBannerPref(pref) {
+    try {
+      if (typeof localStorage === "undefined") return;
+      localStorage.setItem(STALE_BANNER_PREF_KEY, JSON.stringify(pref));
+    } catch { }
+  }
+  function staleWritableSig(entries) {
+    return [...new Set((entries || []).map(e => String(e?.provider_id || "").trim()).filter(Boolean))].sort().join("|");
+  }
+  function isStaleBannerExpanded(s, entries, hasReadOnlyAlerts) {
+    const pref = s.staleBannerPref !== undefined ? s.staleBannerPref : (s.staleBannerPref = readStaleBannerPref());
+    if (entries.length > 0) {
+      const seen = new Set(String(pref?.seenWritableSig || "").split("|").filter(Boolean));
+      if (entries.some(e => !seen.has(String(e?.provider_id || "").trim()))) return true;
+      return pref?.mode !== "collapsed";
+    }
+    if (s.staleBannerManual) return pref?.mode === "expanded";
+    if (s.staleReceipt || s.staleBad) return true;
+    if (pref?.mode === "expanded") return true;
+    if (pref?.mode === "collapsed") return false;
+    // Healthy text models with only read-only alerts (or clean scan notice): collapse into a sleek single-row bar by default.
+    return false;
+  }
+  function toggleStaleBanner(s) {
+    if (!s) return;
+    const report = activeStaleReport(s);
+    const entries = collectStaleModelEntries(s);
+    const nonTextItems = Array.isArray(report?.non_text_items) ? report.non_text_items : [];
+    const metaAdvisories = Array.isArray(report?.metadata_advisories) ? report.metadata_advisories : [];
+    const advisories = Array.isArray(report?.astrbot_advisories) ? report.astrbot_advisories : [];
+    const hasReadOnlyAlerts = nonTextItems.length > 0 || metaAdvisories.length > 0 || advisories.length > 0;
+    const currentlyOpen = isStaleBannerExpanded(s, entries, hasReadOnlyAlerts);
+    const nextPref = {
+      mode: currentlyOpen ? "collapsed" : "expanded",
+      seenWritableSig: staleWritableSig(entries),
+    };
+    s.staleBannerPref = nextPref;
+    s.staleBannerManual = true;
+    writeStaleBannerPref(nextPref);
+    render();
+  }
+  function staleNonTextJumpHtml(item) {
+    const scope = String(item?.scope || "");
+    const descId = String(item?.descriptor_id || "");
+    const domain = String(item?.domain || "");
+    const nav = String(item?.nav_target || "");
+    if (scope === "together_speech" || descId.startsWith("ext.together.") || nav.startsWith("ext:together:")) {
+      const field = nav.startsWith("ext:together:")
+        ? nav.slice("ext:together:".length)
+        : (String(item?.field_id || "").replace(/^together\./, "") || (domain === "stt" ? "speech.stt_provider_id" : "speech.tts_provider_id"));
+      return `<button type="button" class="model-stale-locate" data-detail="cap-together" data-stale-ext-focus="together" data-stale-ext-field="${esc(field)}">去「一起房间」调整 ↗</button>`;
+    }
+    if (scope === "voice_tts" || domain === "tts" || nav === "model_tab:voice") {
+      return `<button type="button" class="model-stale-locate" data-model-tab="voice">去「语音模型」调整 ↗</button>`;
+    }
+    if (scope === "semantic_non_text" || domain === "embedding" || domain === "rerank" || nav === "manage:learning:semantic") {
+      return `<button type="button" class="model-stale-locate" data-go="manage" data-manage="learning" data-manage-subtab="semantic">去「语义目录」调整 ↗</button>`;
+    }
+    if (scope === "decision" || domain === "decision" || nav === "model_tab:laya") {
+      return `<button type="button" class="model-stale-locate" data-model-tab="laya">去「Laya 决策」调整 ↗</button>`;
+    }
+    return "";
+  }
+  function staleMetaJumpHtml(adv) {
+    if (!adv || typeof adv !== "object") return "";
+    const scope = String(adv.scope || "");
+    const nav = String(adv.nav_target || "");
+    if (scope === "pricing" || nav === "model_tab:pricing") {
+      return `<button type="button" class="model-stale-locate" data-model-tab="pricing">去「计价与汇率」查看 ↗</button>`;
+    }
+    if (scope === "quota" || scope === "service_balance" || nav === "model_tab:quota") {
+      return `<button type="button" class="model-stale-locate" data-model-tab="quota">去「额度与余额」查看 ↗</button>`;
+    }
+    return "";
+  }
+  async function requestStaleApi(method, suffix, body) {
+    const base = staleApiBase();
+    try {
+      return await api(method, base + suffix, body, TASK_CONFIG_TIMEOUT_MS);
+    } catch (err) {
+      if (base !== "model" && isRouteMissingErr(err)) {
+        return await api(method, "model" + suffix, body, TASK_CONFIG_TIMEOUT_MS);
+      }
+      throw err;
+    }
+  }
+  function formatStaleLocation(loc) {
+    if (!loc) return "";
+    if (typeof loc === "string") return loc;
+    if (typeof loc.display_label === "string" && loc.display_label.trim()) return loc.display_label.trim();
+    const primary = loc.location || loc.scope_label || loc.scope || loc.layer_label || loc.layer || "";
+    const detail = loc.task_label || loc.task_kind || loc.field_id || loc.field || "";
+    if (primary && detail && !String(primary).includes(String(detail))) return `${primary} · ${detail}`;
+    return String(primary || detail || "");
+  }
+  function activeStaleReport(s) {
+    if (s?.staleReport && typeof s.staleReport === "object") return s.staleReport;
+    if (s?.status?.stale_report && typeof s.status.stale_report === "object") return s.status.stale_report;
+    return null;
+  }
+  function collectStaleModelEntries(s) {
+    const byId = new Map();
+    const ensure = id => {
+      if (!byId.has(id)) {
+        byId.set(id, { provider_id: id, count: 0, locations: [], refs: [], fromBackend: false, hasVisionOrVideo: false });
+      }
+      return byId.get(id);
+    };
+    const recordRef = (pid, item, { fromBackend }) => {
+      if (!pid) return;
+      const entry = ensure(pid);
+      if (fromBackend) entry.fromBackend = true;
+      const label = formatStaleLocation(item);
+      const reqCaps = Array.isArray(item?.required_capabilities) ? item.required_capabilities : [];
+      if (reqCaps.includes("image") || reqCaps.includes("video")) entry.hasVisionOrVideo = true;
+      entry.count += 1;
+      entry.refs.push({
+        label,
+        layer_label: item?.layer_label || "",
+        task_kind: item?.task_kind || "",
+        scope: item?.scope || "",
+        storage_kind: item?.storage_kind || "",
+      });
+      if (label && !entry.locations.includes(label)) entry.locations.push(label);
+    };
+    const report = activeStaleReport(s);
+    if (report) {
+      // Backend SSOT report is authoritative: never synthesize phantom entries from in-memory task projections.
+      if (Array.isArray(report.items)) {
+        for (const item of report.items) {
+          if (item?.provider_id && item.writable !== false) recordRef(item.provider_id, item, { fromBackend: true });
+        }
+      } else if (report.by_provider && typeof report.by_provider === "object" && !Array.isArray(report.by_provider)) {
+        for (const [pid, list] of Object.entries(report.by_provider)) {
+          if (!pid || !Array.isArray(list)) continue;
+          for (const loc of list) recordRef(pid, loc, { fromBackend: true });
+        }
+      } else if (Array.isArray(report.remaining_stale)) {
+        for (const item of report.remaining_stale) {
+          if (!item?.provider_id) continue;
+          if (Array.isArray(item.locations) || typeof item.count === "number") {
+            const entry = ensure(item.provider_id);
+            entry.fromBackend = true;
+            const locs = Array.isArray(item.locations) ? item.locations : [];
+            const n = Math.max(Number(item.count) || 0, locs.length || 1);
+            entry.count += n;
+            for (const loc of locs) {
+              const text = formatStaleLocation(loc);
+              if (text && !entry.locations.includes(text)) entry.locations.push(text);
+            }
+          } else {
+            recordRef(item.provider_id, item, { fromBackend: true });
+          }
+        }
+      } else if (Array.isArray(report.stale_providers)) {
+        for (const item of report.stale_providers) {
+          if (!item?.provider_id) continue;
+          if (Array.isArray(item.locations) || typeof item.count === "number") {
+            const entry = ensure(item.provider_id);
+            entry.fromBackend = true;
+            const locs = Array.isArray(item.locations) ? item.locations : [];
+            const n = Math.max(Number(item.count) || 0, locs.length || 1);
+            entry.count += n;
+            for (const loc of locs) {
+              const text = formatStaleLocation(loc);
+              if (text && !entry.locations.includes(text)) entry.locations.push(text);
+            }
+          } else {
+            recordRef(item.provider_id, item, { fromBackend: true });
+          }
+        }
+      }
+      return [...byId.values()];
+    }
+    // Legacy compatibility fallback only when backend has not returned a stale_report yet:
+    // inspect persisted explicit overrides (never read unsaved drafts or default-inherited rows).
+    if (s?.status) {
+      const loaded = loadedProviderIds(s);
+      const seenKey = new Set();
+      const addLegacy = (pid, key, label, taskKind = "") => {
+        if (!pid || loaded.has(pid) || seenKey.has(`${pid}|${key}`)) return;
+        seenKey.add(`${pid}|${key}`);
+        recordRef(pid, { display_label: label, task_kind: taskKind }, { fromBackend: false });
+      };
+      const g = globalDefaultsInfo(s);
+      if (g.provider_id) addLegacy(g.provider_id, "global:provider", "插件全局默认 · 主模型");
+      for (const fb of fallbackList(g.fallback_provider_id)) {
+        addLegacy(fb, `global:fallback:${fb}`, "插件全局默认 · 备用模型");
+      }
+      for (const task of snapshot(s)) {
+        if (coreReply(task)) continue;
+        const label = taskName(task.kind).label;
+        const pField = task.fields?.provider;
+        if (pField?.value && (pField.explicit || (pField.source && pField.source !== "default" && pField.source !== "host_conversation"))) {
+          addLegacy(pField.value, `task:${task.kind}:provider`, `${label} · 主模型`, task.kind);
+        }
+        const fField = task.fields?.fallback;
+        if (fField?.value && (fField.explicit || (fField.source && fField.source !== "default" && fField.source !== "host_conversation"))) {
+          for (const fb of fallbackList(fField.value)) {
+            addLegacy(fb, `task:${task.kind}:fallback:${fb}`, `${label} · 备用模型`, task.kind);
+          }
+        }
+      }
+    }
+    return [...byId.values()];
+  }
+  async function scanStaleModels(s) {
+    if (!s || s.staleBusy || s.loading) return;
+    const ticket = version;
+    s.staleBusy = true;
+    s.staleNotice = "";
+    s.staleBad = false;
+    render();
+    try {
+      const data = await requestStaleApi("GET", "/stale-report", undefined);
+      if (!current(ticket, s)) return;
+      s.staleReport = data || { items: [], by_provider: {}, stale_provider_ids: [], stale_count: 0, non_text_items: [], metadata_advisories: [], astrbot_advisories: [] };
+      s.staleScanned = true;
+      const entries = collectStaleModelEntries(s);
+      const nonTextCount = (s.staleReport.non_text_items || []).length;
+      const metaCount = (s.staleReport.metadata_advisories || []).length;
+      const advCount = (s.staleReport.astrbot_advisories || []).length;
+      const readOnlyTotal = nonTextCount + metaCount + advCount;
+      if (!entries.length && !readOnlyTotal) {
+        s.staleNotice = "扫描完成：未发现已失效或未加载的模型引用。";
+      } else if (entries.length) {
+        const total = entries.reduce((sum, e) => sum + (e.count || 0), 0);
+        s.staleNotice = `扫描完成：发现 ${total} 处已失效模型引用（涉及 ${entries.length} 个模型）。`;
+      } else {
+        s.staleNotice = `扫描完成：文本模型全部正常，另有 ${readOnlyTotal} 条只读提示。`;
+      }
+    } catch (err) {
+      if (!current(ticket, s)) return;
+      s.staleScanned = true;
+      const localEntries = collectStaleModelEntries(s);
+      if (isRouteMissingErr(err)) {
+        s.staleNotice = localEntries.length
+          ? `当前后端暂未提供全站扫描接口，已在当前作用域检测到 ${localEntries.length} 个未加载模型引用。`
+          : "当前作用域未发现未加载模型引用。";
+      } else {
+        s.staleBad = true;
+        s.staleBannerManual = false;
+        s.staleNotice = fail(err, "全站模型体检暂不可用，请稍后重试。");
+      }
+    } finally {
+      s.staleBusy = false;
+      if (current(ticket, s)) render();
+    }
+  }
+  async function replaceStaleModel(s) {
+    if (!s || s.staleBusy || s.busy || s.loading) return;
+    const entries = collectStaleModelEntries(s);
+    const fromId = (entries.some(e => e.provider_id === s.staleFrom) ? s.staleFrom : entries[0]?.provider_id) || "";
+    const toId = s.staleTo || "";
+    if (!fromId) return;
+    if (!toId) {
+      s.staleBad = true;
+      s.staleBannerManual = false;
+      s.staleNotice = "请先选择要替换成的目标模型提供方，或选择「清空失效项 / 恢复跟随上级」。";
+      render();
+      return;
+    }
+    const targetProvider = toId === "__clear__" ? "" : toId;
+    const ticket = version;
+    s.staleBusy = true;
+    s.staleBad = false;
+    s.staleBannerManual = false;
+    s.staleReceipt = null;
+    s.staleNotice = `正在替换「${fromId}」→「${targetProvider || "清空 / 恢复跟随上级"}」并复检…`;
+    render();
+    try {
+      const result = await requestStaleApi("POST", "/replace-stale", {
+        from_provider_id: fromId,
+        to_provider_id: targetProvider,
+      });
+      if (!current(ticket, s)) return;
+      const count = Number(result?.updated_count ?? result?.replaced_count) || 0;
+      const details = Array.isArray(result?.updated_details)
+        ? result.updated_details
+        : (Array.isArray(result?.details) ? result.details : []);
+      const skipped = Array.isArray(result?.skipped_details)
+        ? result.skipped_details
+        : (Array.isArray(result?.skipped) ? result.skipped : []);
+      const remaining = Array.isArray(result?.remaining_stale) ? result.remaining_stale : [];
+      const nextReport = result?.stale_report && typeof result.stale_report === "object"
+        ? result.stale_report
+        : {
+            items: remaining,
+            remaining_stale: remaining,
+            stale_provider_ids: Array.isArray(result?.remaining_stale_provider_ids) ? result.remaining_stale_provider_ids : [],
+            non_text_items: Array.isArray(result?.non_text_items) ? result.non_text_items : (activeStaleReport(s)?.non_text_items || []),
+            metadata_advisories: Array.isArray(result?.metadata_advisories) ? result.metadata_advisories : (activeStaleReport(s)?.metadata_advisories || []),
+            astrbot_advisories: Array.isArray(result?.astrbot_advisories) ? result.astrbot_advisories : (activeStaleReport(s)?.astrbot_advisories || []),
+          };
+      s.staleReport = nextReport;
+      s.staleScanned = true;
+      s.staleReceipt = {
+        from_provider_id: fromId,
+        to_provider_id: targetProvider,
+        updated_count: count,
+        updated_details: details,
+        skipped_details: skipped,
+        runtime_rebound_count: Number(result?.runtime_rebound_count) || 0,
+        diagnostic_code: String(result?.diagnostic_code || ""),
+        diagnostic_message: String(result?.diagnostic_message || ""),
+      };
+      s.staleReceiptOpen = details.length > 0 || skipped.length > 0;
+      if (count > 0) {
+        s.staleFrom = "";
+        s.staleBad = false;
+        s.staleNotice = skipped.length
+          ? `已完成全站替换：共更新 ${count} 处引用，另有 ${skipped.length} 处因能力或只读约束跳过。`
+          : `已完成全站替换：共更新 ${count} 处引用。`;
+      } else {
+        // Never pretend success when 0 references were updated.
+        s.staleBad = true;
+        s.staleNotice = String(result?.diagnostic_message || "").trim()
+          || (skipped.length
+            ? `未写入任何变更（更新 0 处）：共 ${skipped.length} 处因目标模型能力不符或只读限制跳过。`
+            : `未写入任何变更（更新 0 处）：当前插件配置中未匹配到「${fromId}」，请点击「重新扫描」核对最新状态。`);
+      }
+      await refresh({ allowStaleBusy: true });
+    } catch (err) {
+      if (!current(ticket, s)) return;
+      if (!isRouteMissingErr(err)) {
+        s.staleBad = true;
+        s.staleNotice = fail(err, "替换未完成：已保留原配置，请检查目标模型状态后重试。");
+        return;
+      }
+      // Graceful fallback when older backend does not expose /replace-stale:
+      // apply replacement cleanly to current scope drafts without auto-saving.
+      let touched = 0;
+      const skipped = [];
+      const toObj = targetProvider ? (s.status?.providers || []).find(p => p.id === targetProvider) : null;
+      for (const task of snapshot(s)) {
+        if (coreReply(task)) continue;
+        const draft = s.drafts.get(task.kind);
+        if (!draft || draft.pending || draft.stale) continue;
+        const curMain = providerFor(task, draft);
+        const curFb = rowFallback(task, draft);
+        let changed = false;
+        if (curMain === fromId) {
+          if (!targetProvider) {
+            draft.inherited.provider = true; delete draft.chosen.provider; changed = true;
+          } else if (providerSupportsTask(task, toObj)) {
+            draft.inherited.provider = false; draft.values.provider = targetProvider; changed = true;
+          } else {
+            skipped.push(`${taskName(task.kind).label}（主模型能力不符）`);
+          }
+        }
+        const curFbList = fallbackList(curFb);
+        if (curFbList.includes(fromId)) {
+          const nextMain = providerFor(task, draft);
+          if (!targetProvider || nextMain === targetProvider) {
+            draft.inherited.fallback = false;
+            draft.values.fallback = fallbackText(curFbList.filter(id => id !== fromId));
+            changed = true;
+          } else if (providerSupportsTask(task, toObj)) {
+            draft.inherited.fallback = false;
+            draft.values.fallback = fallbackText(curFbList.map(id => (id === fromId ? targetProvider : id)).filter(id => id !== nextMain));
+            changed = true;
+          } else {
+            skipped.push(`${taskName(task.kind).label}（备用能力不符）`);
+          }
+        }
+        if (changed) { draft.touched = true; fitLimit(s, task, draft); touched++; }
+      }
+      if (touched > 0) {
+        s.staleBad = false;
+        s.staleNotice = `已在当前作用域草稿中替换 ${touched} 项任务${skipped.length ? `（跳过 ${skipped.length} 项：${skipped.join("、")}）` : ""}，请点击「全部保存」使改动生效。`;
+      } else {
+        s.staleBad = true;
+        s.staleNotice = fail(err, skipped.length ? `替换受阻：${skipped.join("、")}。` : "一键替换接口暂不可用，请手动修改后保存。");
+      }
+    } finally {
+      s.staleBusy = false;
+      if (current(ticket, s)) render();
+    }
+  }
+  function staleReceiptMarkup(s) {
+    const rec = s.staleReceipt;
+    if (!rec) return "";
+    const updated = Array.isArray(rec.updated_details) ? rec.updated_details : [];
+    const skipped = Array.isArray(rec.skipped_details) ? rec.skipped_details : [];
+    const isZero = rec.updated_count === 0;
+    const toneClass = isZero ? " is-diag" : (skipped.length ? " is-warn" : " is-ok");
+    const targetText = rec.to_provider_id || "清空 / 恢复跟随上级";
+    const summaryTitle = isZero
+      ? "未写入任何变更（更新 0 处）"
+      : (skipped.length
+        ? `替换完成：已更新 ${rec.updated_count} 处，跳过 ${skipped.length} 处`
+        : `替换完成：已更新 ${rec.updated_count} 处${rec.runtime_rebound_count ? `（立即生效 ${rec.runtime_rebound_count} 处）` : ""}`);
+    const hasList = updated.length > 0 || skipped.length > 0;
+    const expanded = s.staleReceiptOpen !== false;
+    return `<div class="model-stale-receipt${toneClass}" data-stale-receipt role="status" aria-live="polite">
+      <div class="model-stale-receipt-head">
+        <strong>${esc(summaryTitle)}</strong>
+        <div class="model-stale-receipt-actions">
+          ${rec.diagnostic_code && isZero ? `<span class="model-stale-badge is-warn">${esc(rec.diagnostic_code)}</span>` : ""}
+          ${hasList ? `<button type="button" class="model-stale-locate" data-stale-receipt-toggle aria-expanded="${expanded ? "true" : "false"}">${expanded ? "收起明细" : `展开明细（${updated.length + skipped.length}）`}</button>` : ""}
+          ${isZero ? `<button type="button" class="model-stale-locate" data-stale-scan ${s.staleBusy ? "disabled" : ""}>重新扫描</button>` : ""}
+        </div>
+      </div>
+      ${isZero && rec.diagnostic_message ? `<p class="model-stale-diag-copy">${esc(rec.diagnostic_message)}</p>` : ""}
+      ${hasList && expanded ? `<div class="model-stale-receipt-body">
+        ${updated.length ? `<ul class="model-stale-detail-list">${updated.map(item => {
+          const act = STALE_ACTION_LABELS[item.action] || "已更新";
+          const label = formatStaleLocation(item);
+          const locate = item.task_kind && taskOf(s, item.task_kind)
+            ? `<button type="button" class="model-stale-locate" data-stale-locate="${esc(item.task_kind)}">定位 ↗</button>` : "";
+          return `<li class="model-stale-detail-item">
+            <span class="model-stale-badge is-ok">${esc(act)}</span>
+            ${item.layer_label ? `<span class="model-stale-badge">${esc(item.layer_label)}</span>` : ""}
+            <span class="model-stale-detail-label">${esc(label)}</span>
+            <span class="model-stale-detail-diff">${esc(item.from_provider_id || rec.from_provider_id)} → ${esc(item.to_provider_id || targetText)}</span>
+            ${locate}
+          </li>`;
+        }).join("")}</ul>` : ""}
+        ${skipped.length ? `<div class="model-stale-skipped-block">
+          <span class="model-stale-subhead">已跳过项（保护配置不被破坏）：</span>
+          <ul class="model-stale-detail-list">${skipped.map(item => {
+            const label = formatStaleLocation(item);
+            const locate = item.task_kind && taskOf(s, item.task_kind)
+              ? `<button type="button" class="model-stale-locate" data-stale-locate="${esc(item.task_kind)}">定位调整 ↗</button>` : "";
+            return `<li class="model-stale-detail-item is-skip">
+              <span class="model-stale-badge is-warn">已跳过</span>
+              <span class="model-stale-detail-label">${esc(label)}</span>
+              <span class="model-stale-detail-reason">${esc(item.reason_label || item.reason || "受能力或只读约束跳过")}</span>
+              ${locate}
+            </li>`;
+          }).join("")}</ul>
+        </div>` : ""}
+      </div>` : ""}
+    </div>`;
+  }
+  function staleHealthBanner(s) {
+    const report = activeStaleReport(s);
+    const entries = collectStaleModelEntries(s);
+    const nonTextItems = Array.isArray(report?.non_text_items) ? report.non_text_items : [];
+    const metaAdvisories = Array.isArray(report?.metadata_advisories) ? report.metadata_advisories : [];
+    const advisories = Array.isArray(report?.astrbot_advisories) ? report.astrbot_advisories : [];
+    if (!entries.length && !nonTextItems.length && !metaAdvisories.length && !advisories.length && !s.staleNotice && !s.staleReceipt) return "";
+    const loadedProviders = (s.status?.providers || []).filter(p => !Array.isArray(p.capabilities) || !p.capabilities.length || p.capabilities.includes("text"));
+    const selectedFrom = entries.some(e => e.provider_id === s.staleFrom) ? s.staleFrom : (entries[0]?.provider_id || "");
+    const selectedEntry = entries.find(e => e.provider_id === selectedFrom) || null;
+    const selectedTo = s.staleTo || "";
+    const disabled = s.busy || s.loading || s.staleBusy;
+    const totalRefs = entries.reduce((sum, e) => sum + (e.count || 1), 0);
+    const readOnlyCount = nonTextItems.length + metaAdvisories.length + advisories.length;
+    const hasReadOnlyAlerts = readOnlyCount > 0;
+    const hasDetails = entries.length > 0 || hasReadOnlyAlerts || Boolean(s.staleReceipt) || s.staleBad;
+    const expanded = hasDetails && isStaleBannerExpanded(s, entries, hasReadOnlyAlerts);
+    const bannerClass = (entries.length ? " is-warn" : (s.staleBad ? " is-diag" : " is-ok")) + (expanded ? "" : " is-collapsed");
+    const headline = entries.length
+      ? `发现 ${totalRefs} 处已失效模型引用`
+      : (hasReadOnlyAlerts ? `文本模型配置正常（含 ${readOnlyCount} 条只读提示）` : "全部模型配置正常");
+    const previewHint = selectedEntry && selectedTo
+      ? (selectedTo === "__clear__"
+        ? `将清理 ${selectedEntry.count} 处失效设置（单独改过的任务会自动恢复为跟随上级默认）。`
+        : `将统一替换为新模型共 ${selectedEntry.count} 处并立即生效${selectedEntry.hasVisionOrVideo ? "（涉及识图或视频的任务会自动核对能力支持）" : ""}。`)
+      : "";
+    const scanButton = `<button type="button" class="button small" data-stale-scan ${disabled ? "disabled" : ""}>${s.staleBusy ? `<span class="model-stale-spin" aria-hidden="true"></span>扫描中…` : "重新扫描"}</button>`;
+
+    if (!expanded) {
+      const compactSummary = entries.length
+        ? `发现 ${totalRefs} 处已失效模型引用`
+        : (hasReadOnlyAlerts ? "文本模型全部正常" : (s.staleNotice || "文本模型全部正常"));
+      const toggleLabel = entries.length ? "展开修复" : "展开详情";
+      return `<section class="model-stale-banner${bannerClass}" data-model-stale-banner data-stale-collapsed="true" role="region" aria-label="模型健康巡检">
+        <div class="model-stale-bar">
+          <div class="model-stale-bar-main">
+            <span class="model-stale-bar-label">模型健康巡检</span>
+            <span class="model-stale-bar-sep" aria-hidden="true">·</span>
+            <span class="model-stale-bar-summary">${esc(compactSummary)}</span>
+            ${hasReadOnlyAlerts ? `<span class="model-stale-bar-sep" aria-hidden="true">·</span><span class="model-stale-bar-count">含 ${readOnlyCount} 条只读提示</span>` : ""}
+            ${hasReadOnlyAlerts && s.staleScanned && !s.staleBad ? `<span class="model-stale-badge is-ok">刚刚复检</span>` : ""}
+          </div>
+          <div class="model-stale-head-actions">
+            ${hasDetails ? `<button type="button" class="button small model-stale-toggle" data-stale-banner-toggle aria-expanded="false">${esc(toggleLabel)} <span class="model-stale-chev" aria-hidden="true">▾</span></button>` : ""}
+            ${scanButton}
+          </div>
+        </div>
+      </section>`;
+    }
+
+    return `<section class="model-stale-banner${bannerClass}" data-model-stale-banner data-stale-collapsed="false" role="region" aria-label="模型健康巡检">
+      <div class="model-stale-head">
+        <div class="model-grow">
+          <span class="model-eb">模型健康巡检</span>
+          <h4>${esc(headline)}</h4>
+        </div>
+        <div class="model-stale-head-actions">
+          ${hasDetails ? `<button type="button" class="button small model-stale-toggle" data-stale-banner-toggle aria-expanded="true">收起 <span class="model-stale-chev is-open" aria-hidden="true">▴</span></button>` : ""}
+          ${scanButton}
+        </div>
+      </div>
+      <div class="model-stale-body" data-stale-body>
+        ${entries.length ? `<div class="model-stale-section" data-stale-writable-section>
+          <div class="model-stale-section-title">
+            <strong>可一键替换的模型设置</strong>
+            <span class="model-stale-badge is-warn">共 ${totalRefs} 处</span>
+          </div>
+          <ul class="model-stale-list">${entries.map(item => {
+            const firstTask = (item.refs || []).find(r => r.task_kind && taskOf(s, r.task_kind))?.task_kind || "";
+            return `<li class="model-stale-row">
+              <span class="model-tag r">${esc(item.provider_id)}</span>
+              <span class="model-stale-locs">${esc(item.locations.slice(0, 4).join("、"))}${item.locations.length > 4 ? ` 等 ${item.locations.length} 处` : ""}</span>
+              ${firstTask ? `<button type="button" class="model-stale-locate" data-stale-locate="${esc(firstTask)}" title="定位到受影响任务">定位 ↗</button>` : ""}
+              <em>${item.count} 处</em>
+            </li>`;
+          }).join("")}</ul>
+          <div class="model-stale-replace-bar">
+            <label class="model-stale-field"><span>失效模型 A</span><select data-stale-from aria-label="选择要替换的失效模型" ${disabled ? "disabled" : ""}>${entries.map(item =>
+              `<option value="${esc(item.provider_id)}" ${item.provider_id === selectedFrom ? "selected" : ""}>${esc(item.provider_id)}（${item.count} 处）</option>`).join("")}</select></label>
+            <span class="model-rrow-arrow" aria-hidden="true">→</span>
+            <label class="model-stale-field"><span>替换为可用模型 B</span><select data-stale-to aria-label="选择目标可用模型提供方" ${disabled ? "disabled" : ""}>
+              <option value="" ${!selectedTo ? "selected" : ""}>请选择替换目标…</option>
+              <option value="__clear__" ${selectedTo === "__clear__" ? "selected" : ""}>清空失效项 / 恢复跟随上级</option>
+              ${loadedProviders.map(p => `<option value="${esc(p.id)}" ${p.id === selectedTo ? "selected" : ""}>${esc(providerLabel(p))}</option>`).join("")}
+            </select></label>
+            <button type="button" class="button small primary" data-stale-replace ${disabled || !selectedFrom || !selectedTo ? "disabled" : ""}>${s.staleBusy ? `<span class="model-stale-spin" aria-hidden="true"></span>正在替换并复检…` : "一键全部替换并清理"}</button>
+          </div>
+          ${previewHint ? `<p class="model-stale-preview">${esc(previewHint)}</p>` : ""}
+        </div>` : ""}
+        ${staleReceiptMarkup(s)}
+        ${s.staleNotice ? `<div class="model-notice${s.staleBad ? " error" : ""}" role="status">${esc(s.staleNotice)}</div>` : ""}
+        ${nonTextItems.length ? `<div class="model-stale-subblock is-domain" data-stale-non-text-section>
+          <strong>语音 / 检索 / 决策专用模型提醒（不参与上方文本模型一键替换，请按项前往调整）：</strong>
+          <ul class="model-stale-alert-list">${nonTextItems.map(item => `<li class="model-stale-alert-row">
+            <div class="model-stale-alert-main">
+              <span class="model-stale-badge">${esc(STALE_DOMAIN_LABELS[item.domain] || item.domain_label || item.domain || "专用模型")}</span>
+              <span class="model-tag r">${esc(item.provider_id)}</span>
+              <span class="model-stale-alert-loc">${esc(formatStaleLocation(item))}</span>
+              ${item.detail ? `<span class="model-stale-alert-detail">${esc(item.detail)}</span>` : ""}
+            </div>
+            ${staleNonTextJumpHtml(item)}
+          </li>`).join("")}</ul>
+        </div>` : ""}
+        ${metaAdvisories.length ? `<div class="model-stale-subblock is-meta" data-stale-metadata-section>
+          <strong>计价与额度绑定提醒（涉及站点计费归属，请前往对应页核对）：</strong>
+          <ul class="model-stale-alert-list">${metaAdvisories.map(adv => `<li class="model-stale-alert-row">
+            <div class="model-stale-alert-main">${esc(typeof adv === "string" ? adv : adv.message || `${adv.display_label || adv.location}：${adv.provider_id}`)}</div>
+            ${staleMetaJumpHtml(adv)}
+          </li>`).join("")}</ul>
+        </div>` : ""}
+        ${advisories.length ? `<div class="model-stale-advisories" data-stale-host-advisories>
+          <strong>AstrBot 主程序设置提醒（需在左侧「配置文件」手动修改，插件不代改主配置）：</strong>
+          <ul class="model-stale-alert-list">${advisories.map(adv => {
+            const text = typeof adv === "string" ? adv : adv.message || adv.detail || JSON.stringify(adv);
+            const guide = adv && typeof adv === "object" && adv.guide ? String(adv.guide) : "";
+            return `<li class="model-stale-alert-row">
+              <div class="model-stale-alert-main">${esc(text)}</div>
+              ${guide ? `<span class="model-stale-guide-pill">${esc(guide)}</span>` : ""}
+            </li>`;
+          }).join("")}</ul>
+        </div>` : ""}
+      </div>
+    </section>`;
+  }
   function notice(s) { const text = s.notice || (s.loading ? "正在读取任务配置…" : "点击任意任务行即可在右侧抽屉精调；改动保存后在下一次任务生效。");
     return `<div class="model-notice ${s.bad ? "error" : ""}" role="status" aria-live="polite">${esc(text)}</div>`; }
+  const MAX_FALLBACK_CHAIN = 8;
+  const providerSourceOf = provider => {
+    if (!provider) return "默认来源";
+    const explicit = String(provider.source || provider.provider_source || provider.provider_type || "").trim();
+    if (explicit) return explicit;
+    const id = String(provider.id || "");
+    const slash = id.indexOf("/");
+    return slash > 0 ? id.slice(0, slash) : "默认来源";
+  };
+  const formatCompactTokens = value => {
+    const n = Number(value);
+    if (!Number.isFinite(n) || n <= 0) return "";
+    if (n >= 1000000) return `${Math.round(n / 100000) / 10}M`;
+    if (n >= 1000) return `${Math.round(n / 1000)}K`;
+    return String(n);
+  };
+  function fuzzyTokenBoundaryMatch(target, needle) {
+    if (!needle || needle.length > target.length) return false;
+    let qi = 0;
+    let lastMatch = -2;
+    for (let ti = 0; ti < target.length && qi < needle.length; ti++) {
+      if (target[ti] !== needle[qi]) continue;
+      const prev = ti > 0 ? target[ti - 1] : "";
+      const isBoundary = ti === 0 || prev === "/" || prev === "-" || prev === "_" || prev === "." || prev === ":" || prev === " "
+        || (/[a-z]/.test(prev) && /[0-9]/.test(target[ti]))
+        || (/[0-9]/.test(prev) && /[a-z]/.test(target[ti]));
+      if (ti === lastMatch + 1 || isBoundary) {
+        lastMatch = ti;
+        qi++;
+      }
+    }
+    return qi === needle.length;
+  }
+  function matchesProviderQuery(provider, rawQuery) {
+    const query = String(rawQuery || "").trim().toLowerCase();
+    if (!query) return true;
+    const hay = `${provider.id || ""} ${provider.model || ""} ${provider.name || ""} ${providerSourceOf(provider)}`.toLowerCase();
+    const tokens = query.split(/\s+/).filter(Boolean);
+    if (tokens.every(tok => hay.includes(tok))) return true;
+    if (tokens.length === 1 && query.length >= 2) {
+      const compactTarget = `${provider.id || ""} ${provider.model || ""}`.toLowerCase();
+      return fuzzyTokenBoundaryMatch(compactTarget, query);
+    }
+    return false;
+  }
+  const cssEscape = value => globalThis.CSS?.escape?.(value) || String(value).replace(/["\\]/g, "\\$&");
+  function fbPopoverContext(s, scope) {
+    if (!s || !s.status || !scope) return null;
+    if (scope === "global") {
+      const g = globalDefaultsInfo(s);
+      const providers = globalTextProviders(s);
+      const primary = s.globalDraft?.provider_id ?? g.provider_id;
+      const value = s.globalDraft?.fallback_provider_id ?? g.fallback_provider_id;
+      const disabled = s.busy || s.loading || s.denied || s.globalBusy || !g.editable;
+      return { scope, inline: false, kind: "", providers, primary, current: routeBackups(value, primary), disabled };
+    }
+    const colon = scope.indexOf(":");
+    const kind = colon >= 0 ? scope.slice(colon + 1) : "";
+    const task = kind ? taskOf(s, kind) : null, draft = task && s.drafts.get(kind);
+    if (!task || !draft) return null;
+    const primary = providerFor(task, draft);
+    const value = effective(task, draft, "fallback");
+    const disabled = s.busy || s.loading || s.denied || !!draft.pending;
+    return { scope, inline: true, kind, task, draft, providers: available(s, task), primary, current: routeBackups(value, primary), disabled };
+  }
+  function fbPopoverSelectable(providers, primary, current, disabled, sourceFilter, query) {
+    const sources = Array.from(new Set(providers.map(providerSourceOf))).sort((a, b) => a.localeCompare(b));
+    const activeSource = sourceFilter && sources.includes(sourceFilter) ? sourceFilter : "";
+    const filtered = providers.filter(p => {
+      if (activeSource && providerSourceOf(p) !== activeSource) return false;
+      return matchesProviderQuery(p, query);
+    });
+    const grouped = new Map();
+    for (const p of filtered) {
+      const src = providerSourceOf(p);
+      if (!grouped.has(src)) grouped.set(src, []);
+      grouped.get(src).push(p);
+    }
+    const selectableIds = [];
+    for (const items of grouped.values()) {
+      for (const p of items) {
+        const isSelected = current.includes(p.id);
+        const isPrimary = Boolean(primary) && p.id === primary;
+        const atLimit = !isSelected && current.length >= MAX_FALLBACK_CHAIN;
+        if (!(disabled || isPrimary || atLimit)) selectableIds.push(p.id);
+      }
+    }
+    return { sources, activeSource, filtered, grouped, selectableIds };
+  }
+  function fbOpButton(action, index, label, shown, disabled = false, blocked = false, extraClass = "") {
+    return `<button type="button" class="model-fb-op${extraClass ? " " + extraClass : ""}" data-fallback-chain-action="${action}" data-fallback-chain-index="${index}" aria-label="${esc(label)}" title="${esc(label)}" ${disabled || blocked ? "disabled" : ""}>${shown}</button>`;
+  }
+  function fbSummaryMeta(scope, current, providers) {
+    const first = current[0] || "";
+    const firstProvider = first ? providers.find(item => item.id === first) : null;
+    const emptyLabel = scope === "global" ? "不使用全局备用模型" : "未设置备用模型";
+    const summaryText = current.length === 0
+      ? emptyLabel
+      : current.length === 1
+        ? `已选 1 个备用 · ${firstProvider ? firstProvider.id : first}`
+        : `已选 ${current.length} / ${MAX_FALLBACK_CHAIN} 个备用模型`;
+    const dotColor = first ? pillColor(first) : "var(--m-line2)";
+    return { summaryText, dotColor };
+  }
+  function fbPinnedRowsHtml(current, providers, disabled) {
+    if (!current.length) {
+      return '<li class="model-fb-pop-empty-sel">尚未选择备用模型，点击下方目录或按 ↑↓ / Enter 加入</li>';
+    }
+    const canDrag = !disabled && current.length > 1;
+    return current.map((pid, idx) => {
+      const provider = providers.find(item => item.id === pid);
+      const name = provider ? providerLabel(provider) : `${pid} · 当前不可用`;
+      return `<li class="model-fb-pop-sel-row${!provider ? " is-warn" : ""}" data-fb-pop-slot="${idx}"${canDrag ? ' draggable="true"' : ""}>
+        ${canDrag ? '<span class="model-fb-drag-handle" aria-hidden="true" title="拖拽调整顺位">⠿</span>' : ""}
+        <span class="model-fb-rank">#${idx + 1}</span>
+        <i class="model-fb-dot" style="background:${pillColor(pid)}"></i>
+        <span class="model-fb-pop-sel-name" title="${esc(name)}">${esc(name)}</span>
+        <span class="model-fb-ops">
+          ${fbOpButton("up", idx, `提高 ${name} 的优先级`, "↑", disabled, idx === 0)}
+          ${fbOpButton("down", idx, `降低 ${name} 的优先级`, "↓", disabled, idx === current.length - 1)}
+          ${fbOpButton("remove", idx, `移除 ${name}`, "×", disabled, false, "danger")}
+        </span></li>`;
+    }).join("");
+  }
+  function fbCatalogGroupsHtml(grouped, sources, current, primary, disabled, selectableIds, activeProviderId, query) {
+    if (!grouped.size) {
+      return `<div class="model-fb-pop-empty"><span>未找到匹配的模型提供方</span>${query ? '<button type="button" class="model-fb-pop-clear" data-fb-pop-search-clear>清空搜索</button>' : ""}</div>`;
+    }
+    return Array.from(grouped.entries()).map(([src, items]) => `<div class="model-fb-pop-group">
+      ${sources.length > 1 || src !== "默认来源" ? `<div class="model-fb-pop-group-head">${esc(src)}</div>` : ""}
+      <div class="model-fb-pop-group-list" role="listbox" aria-label="备选模型目录">${items.map(p => {
+        const rankIdx = current.indexOf(p.id);
+        const isSelected = rankIdx >= 0;
+        const isPrimary = Boolean(primary) && p.id === primary;
+        const atLimit = !isSelected && current.length >= MAX_FALLBACK_CHAIN;
+        const optDisabled = disabled || isPrimary || atLimit;
+        const navIdx = optDisabled ? -1 : selectableIds.indexOf(p.id);
+        const isActive = !optDisabled && p.id === activeProviderId;
+        const capChips = (p.capabilities || []).filter(cap => cap !== "text").map(cap =>
+          `<span class="model-fb-pop-cap">${esc(CAP_SHORT[cap] || capabilityLabel(cap))}</span>`).join("");
+        const tok = formatCompactTokens(p.max_output_tokens);
+        const optTitle = isPrimary
+          ? "已选作主模型，无需重复添加为备用"
+          : atLimit
+            ? `已达 ${MAX_FALLBACK_CHAIN} 个备用上限，可先取消任一项再换选`
+            : "";
+        return `<button type="button"${navIdx >= 0 ? ` id="fb-pop-opt-${navIdx}"` : ""} class="model-fb-pop-opt${isSelected ? " is-selected" : ""}${isPrimary ? " is-primary" : ""}${isActive ? " is-active" : ""}" data-fb-pop-toggle="${esc(p.id)}" role="option" aria-selected="${isSelected ? "true" : "false"}" aria-pressed="${isSelected ? "true" : "false"}"${isActive ? ' data-fb-pop-active="true"' : ""}${optTitle ? ` title="${esc(optTitle)}"` : ""} ${optDisabled ? "disabled" : ""}>
+          <i class="model-fb-dot" style="background:${pillColor(p.id)}"></i>
+          <span class="model-fb-pop-opt-copy">
+            <strong>${esc(p.id)}</strong>
+            <small>${p.model ? `<span class="model-fb-pop-model">${esc(p.model)}</span>` : ""}${capChips}${tok ? `<span class="model-fb-pop-tok">${esc(tok)}</span>` : ""}</small>
+          </span>
+          <span class="model-fb-pop-opt-end">${isPrimary ? '<span class="model-fb-pop-badge">主模型</span>' : isSelected ? `<span class="model-fb-pop-rank">#${rankIdx + 1}</span><span class="model-fb-pop-check" aria-hidden="true">✓</span>` : '<span class="model-fb-pop-plus" aria-hidden="true">+</span>'}</span>
+        </button>`;
+      }).join("")}</div></div>`).join("");
+  }
+  function fbPopoverStateMeta(s, providers, primary, current, disabled) {
+    const query = s?.fbPop?.query || "";
+    const source = s?.fbPop?.source || "";
+    const info = fbPopoverSelectable(providers, primary, current, disabled, source, query);
+    let activeIdx = Number.isInteger(s?.fbPop?.activeIndex) ? s.fbPop.activeIndex : 0;
+    if (!info.selectableIds.length) activeIdx = -1;
+    else activeIdx = ((activeIdx % info.selectableIds.length) + info.selectableIds.length) % info.selectableIds.length;
+    if (s?.fbPop) s.fbPop.activeIndex = activeIdx;
+    const activeProviderId = activeIdx >= 0 ? info.selectableIds[activeIdx] : "";
+    const activeDomId = activeIdx >= 0 ? `fb-pop-opt-${activeIdx}` : "";
+    return { ...info, query, activeIdx, activeProviderId, activeDomId };
+  }
+  function fbPopoverShellHtml(s, { scope, providers, primary, current, disabled, inline, portal = false }) {
+    const meta = fbPopoverStateMeta(s, providers, primary, current, disabled);
+    const pinnedRows = fbPinnedRowsHtml(current, providers, disabled);
+    const catalogGroups = fbCatalogGroupsHtml(
+      meta.grouped, meta.sources, current, primary, disabled, meta.selectableIds, meta.activeProviderId, meta.query,
+    );
+    const limitReached = current.length >= MAX_FALLBACK_CHAIN;
+    const headAction = current.length
+      ? '<button type="button" class="model-fb-pop-clear" data-fallback-chain-action="clear" data-fallback-chain-index="-1">清空全部</button>'
+      : "";
+    return `<div class="model-fb-popover${portal ? " is-portal" : (inline ? " is-inline" : "")}" role="dialog" aria-label="选择备用模型提供方" data-fb-popover="${esc(scope)}" data-fallback-chain="${esc(scope)}">
+      <div class="model-fb-pop-bar">
+        ${meta.sources.length > 1
+          ? `<select class="model-fb-pop-source" data-fb-pop-source aria-label="按来源筛选"><option value="">全部来源</option>${meta.sources.map(src => `<option value="${esc(src)}" ${meta.activeSource === src ? "selected" : ""}>${esc(src)}</option>`).join("")}</select>`
+          : '<span class="model-fb-pop-source-pill">已加载目录</span>'}
+        <span class="model-fb-pop-search-wrap">
+          <span class="model-fb-pop-search-ic" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg></span>
+          <input type="search" class="model-fb-pop-search" data-fb-pop-search role="combobox" aria-autocomplete="list" aria-expanded="true"${meta.activeDomId ? ` aria-activedescendant="${esc(meta.activeDomId)}"` : ""} value="${esc(meta.query)}" placeholder="搜索提供方或模型名…" aria-label="搜索备用模型提供方">
+          <button type="button" class="model-fb-pop-search-clear${meta.query ? "" : " is-hidden"}" data-fb-pop-search-clear aria-label="清空搜索" title="清空搜索">×</button>
+        </span>
+      </div>
+      <div class="model-fb-pop-selected-head" data-fb-pop-selected-head>
+        <span>已选顺位 <b>${current.length} / ${MAX_FALLBACK_CHAIN}</b>${limitReached ? '<em class="model-fb-pop-limit-note"> · 已达上限</em>' : ""}</span>
+        ${headAction}
+      </div>
+      <ol class="model-fb-pop-pinned" data-fb-pop-pinned>${pinnedRows}</ol>
+      <div class="model-fb-pop-catalog" data-fb-pop-catalog>${catalogGroups}</div>
+      <div class="model-fb-pop-foot">
+        <span class="model-fb-pop-foot-count" data-fb-pop-foot-count>共 ${meta.filtered.length} / ${providers.length} 个可用提供方</span>
+        <span class="model-fb-pop-foot-end">
+          <span class="model-fb-pop-kbd">Esc 收起 · ↑↓ 切换 · Enter 勾选</span>
+          <button type="button" class="button small" data-fb-pop-close>完成</button>
+        </span>
+      </div>
+    </div>`;
+  }
+  function fbChipRailHtml({ scope, current, providers, disabled, inline }) {
+    if (!current.length) return "";
+    return `<div class="model-fb-rail${inline ? " is-compact" : ""}" data-fb-rail>
+      ${!inline ? '<span class="model-fb-rail-label">回退顺位</span>' : ""}
+      <ol class="model-fb-chips">${current.map((providerId, index) => {
+        const provider = providers.find(item => item.id === providerId);
+        const name = provider ? providerLabel(provider) : `${providerId} · 当前不可用`;
+        return `<li class="model-fb-chip${!provider ? " is-warn" : ""}"><span class="model-fb-rank">#${index + 1}</span>
+          <i class="model-fb-dot" style="background:${pillColor(providerId)}"></i>
+          <span class="model-fb-name" title="${esc(name)}">${esc(name)}</span>
+          <span class="model-fb-ops">
+            ${fbOpButton("up", index, `提高 ${name} 的优先级`, "↑", disabled, index === 0)}
+            ${fbOpButton("down", index, `降低 ${name} 的优先级`, "↓", disabled, index === current.length - 1)}
+            ${fbOpButton("remove", index, `移除 ${name}`, "×", disabled, false, "danger")}
+          </span></li>`;
+      }).join("")}</ol>
+      ${!disabled && current.length < MAX_FALLBACK_CHAIN ? `<button type="button" class="model-fb-chip-add" data-fb-pop-open="${esc(scope)}" data-fb-pop-mode="ensure">+ 添加备选</button>` : ""}
+    </div>`;
+  }
+  function fallbackEditor({scope, value, providers, primary, disabled, id = ""}) {
+    const s = state;
+    const current = routeBackups(value, primary);
+    const isOpen = Boolean(s?.fbPop && s.fbPop.key === scope && !disabled);
+    const inline = scope !== "global";
+    const { summaryText, dotColor } = fbSummaryMeta(scope, current, providers);
+    const popoverMarkup = isOpen && !useLiveDom()
+      ? fbPopoverShellHtml(s, { scope, providers, primary, current, disabled, inline, portal: false })
+      : "";
+    const chipRail = fbChipRailHtml({ scope, current, providers, disabled, inline });
+    return `<div class="model-fallback-chain model-fb-picker${isOpen ? " is-open" : ""}" data-fallback-chain="${esc(scope)}" data-fb-picker="${esc(scope)}">
+      <div class="model-fb-anchor">
+        <button type="button"${id ? ` id="${esc(id)}"` : ""} class="model-fb-trigger${current.length ? " has-items" : ""}" data-fb-pop-open="${esc(scope)}" aria-haspopup="dialog" aria-expanded="${isOpen ? "true" : "false"}" ${disabled ? "disabled" : ""}>
+          <i class="model-fb-dot" style="background:${dotColor}"></i>
+          <span class="model-fb-trigger-text" title="${esc(summaryText)}">${esc(summaryText)}</span>
+          <span class="model-fb-trigger-cta">${isOpen ? "收起" : "点击管理"}<span class="model-fb-chev" aria-hidden="true">▾</span></span>
+        </button>
+        ${popoverMarkup}
+      </div>
+      ${chipRail}
+    </div>`;
+  }
+  function findFbPickerEl(scope) {
+    if (!root || !scope) return null;
+    const sel = `[data-fb-picker="${cssEscape(scope)}"]`;
+    return wsDrawer?.querySelector?.(sel) || wsMain?.querySelector?.(sel) || root.querySelector?.(sel) || null;
+  }
+  function findFbTriggerEl(scope) {
+    const picker = findFbPickerEl(scope);
+    return picker?.querySelector?.(".model-fb-trigger") || null;
+  }
+  function syncFbTriggerOpenState(scope, isOpen) {
+    if (!useLiveDom() || !root) return;
+    const picker = findFbPickerEl(scope);
+    if (!picker) return;
+    picker.classList.toggle("is-open", isOpen);
+    const trigger = picker.querySelector?.(".model-fb-trigger");
+    if (trigger) {
+      trigger.setAttribute("aria-expanded", isOpen ? "true" : "false");
+      const cta = trigger.querySelector?.(".model-fb-trigger-cta");
+      if (cta) cta.innerHTML = `${isOpen ? "收起" : "点击管理"}<span class="model-fb-chev" aria-hidden="true">▾</span>`;
+    }
+  }
+  function syncAllFbTriggersClosed(exceptScope = "") {
+    if (!useLiveDom() || !root?.querySelectorAll) return;
+    root.querySelectorAll("[data-fb-picker].is-open").forEach(picker => {
+      const sc = picker.dataset?.fbPicker || "";
+      if (exceptScope && sc === exceptScope) return;
+      picker.classList.remove("is-open");
+      const trigger = picker.querySelector?.(".model-fb-trigger");
+      if (trigger) {
+        trigger.setAttribute("aria-expanded", "false");
+        const cta = trigger.querySelector?.(".model-fb-trigger-cta");
+        if (cta) cta.innerHTML = '点击管理<span class="model-fb-chev" aria-hidden="true">▾</span>';
+      }
+    });
+  }
+  function getFloatingPipRect() {
+    if (typeof document === "undefined") return null;
+    const shell = document.getElementById?.("homeShell");
+    if (shell && shell.dataset?.away !== "true") return null;
+    const stage = document.querySelector?.('#homeShell[data-away="true"] .stage-region');
+    if (!stage) return null;
+    if (stage.dataset?.roleCardDocked === "true") return null;
+    const cs = typeof getComputedStyle === "function" ? getComputedStyle(stage) : null;
+    if (cs && (cs.display === "none" || cs.visibility === "hidden" || Number(cs.opacity) === 0)) return null;
+    const rect = stage.getBoundingClientRect?.();
+    if (!rect || rect.width <= 0 || rect.height <= 0) return null;
+    return { left: rect.left, top: rect.top, right: rect.right, bottom: rect.bottom, width: rect.width, height: rect.height };
+  }
+  function rectsOverlap(a, b, pad = 0) {
+    if (!a || !b) return false;
+    return a.left < (b.right + pad) && a.right > (b.left - pad)
+      && a.top < (b.bottom + pad) && a.bottom > (b.top - pad);
+  }
+  function measurePopoverChrome(pop) {
+    const bar = pop.querySelector?.(".model-fb-pop-bar");
+    const head = pop.querySelector?.("[data-fb-pop-selected-head]");
+    const foot = pop.querySelector?.(".model-fb-pop-foot");
+    const cs = typeof getComputedStyle === "function" ? getComputedStyle(pop) : null;
+    const padTop = cs ? (parseFloat(cs.paddingTop) || 0) : 12;
+    const padBottom = cs ? (parseFloat(cs.paddingBottom) || 0) : 12;
+    const borderTop = cs ? (parseFloat(cs.borderTopWidth) || 0) : 1;
+    const borderBottom = cs ? (parseFloat(cs.borderBottomWidth) || 0) : 1;
+    const rowGap = cs ? (parseFloat(cs.rowGap) || parseFloat(cs.gap) || 0) : 8;
+    const boxFrame = Math.ceil(padTop + padBottom + borderTop + borderBottom + rowGap * 4);
+    const fixedH = Math.ceil((bar?.offsetHeight || 34) + (head?.offsetHeight || 22) + (foot?.offsetHeight || 38) + boxFrame);
+    return { fixedH, boxFrame };
+  }
+  function clampCatalogMaxHeight(pop, maxPopH) {
+    const catalog = pop.querySelector?.("[data-fb-pop-catalog]");
+    if (!catalog) return;
+    const pinned = pop.querySelector?.("[data-fb-pop-pinned]");
+    const { fixedH } = measurePopoverChrome(pop);
+    const availForLists = Math.max(96, Math.floor(maxPopH - fixedH));
+    const minCatTarget = Math.min(116, Math.max(72, Math.floor(availForLists * 0.58)));
+    const pinnedMax = Math.max(44, Math.min(136, Math.floor(availForLists - minCatTarget), Math.floor(availForLists * 0.42)));
+    if (pinned) pinned.style.maxHeight = `${pinnedMax}px`;
+    const pinnedCs = pinned && typeof getComputedStyle === "function" ? getComputedStyle(pinned) : null;
+    const pinnedBorder = pinnedCs ? Math.ceil((parseFloat(pinnedCs.borderTopWidth) || 0) + (parseFloat(pinnedCs.borderBottomWidth) || 0)) : 2;
+    const pinnedH = pinned ? Math.min((pinned.scrollHeight || 0) + pinnedBorder, pinnedMax) : 0;
+    const catMax = Math.max(48, Math.floor(availForLists - pinnedH));
+    catalog.style.maxHeight = `${catMax}px`;
+  }
+  function getFbClipContainers(trigger, scrollTarget = null) {
+    const containers = [];
+    const inspBody = trigger?.closest?.(".model-insp-body");
+    if (inspBody) containers.push(inspBody);
+    if (scrollTarget
+        && scrollTarget !== document
+        && scrollTarget !== document.documentElement
+        && scrollTarget !== document.body
+        && scrollTarget !== inspBody
+        && typeof scrollTarget.getBoundingClientRect === "function"
+        && scrollTarget.contains?.(trigger)) {
+      containers.push(scrollTarget);
+    }
+    return containers;
+  }
+  function isFbTriggerClippedOut(trigger, scrollTarget = null) {
+    if (!trigger || !trigger.isConnected) return true;
+    const tr = trigger.getBoundingClientRect?.();
+    if (!tr || (tr.width <= 0 && tr.height <= 0)) return false;
+    const vw = window.visualViewport?.width || window.innerWidth || 1280;
+    const vh = window.visualViewport?.height || window.innerHeight || 800;
+    const pad = 4;
+    if (tr.bottom < -pad || tr.top > vh + pad || tr.right < -pad || tr.left > vw + pad) {
+      return true;
+    }
+    for (const box of getFbClipContainers(trigger, scrollTarget)) {
+      const cr = box.getBoundingClientRect?.();
+      if (!cr || cr.width <= 0 || cr.height <= 0) continue;
+      if (tr.bottom <= cr.top + pad || tr.top >= cr.bottom - pad
+          || tr.right <= cr.left + pad || tr.left >= cr.right - pad) {
+        return true;
+      }
+    }
+    return false;
+  }
+  function positionFallbackPopover() {
+    if (!fbPortal || !state?.fbPop || !root?.isConnected) return;
+    const pop = fbPortal.querySelector?.("[data-fb-popover]");
+    const trigger = findFbTriggerEl(state.fbPop.key);
+    if (!pop || !trigger || !trigger.isConnected || isFbTriggerClippedOut(trigger)) {
+      closeFallbackPopover(state, { restoreFocus: false, silent: true });
+      return;
+    }
+    const vw = window.visualViewport?.width || window.innerWidth || 1280;
+    const vh = window.visualViewport?.height || window.innerHeight || 800;
+    const layoutVh = window.innerHeight || vh;
+    const margin = 8, gap = 6, pipPad = 8;
+    const rawTr = trigger.getBoundingClientRect();
+    let tr = { left: rawTr.left, top: rawTr.top, right: rawTr.right, bottom: rawTr.bottom };
+    const inspBody = trigger.closest?.(".model-insp-body");
+    if (inspBody && (rawTr.width > 0 || rawTr.height > 0)) {
+      const cr = inspBody.getBoundingClientRect?.();
+      if (cr && cr.width > 0 && cr.height > 0) {
+        const clampedLeft = Math.max(tr.left, cr.left);
+        const clampedTop = Math.max(tr.top, cr.top);
+        const clampedRight = Math.min(tr.right, cr.right);
+        const clampedBottom = Math.min(tr.bottom, cr.bottom);
+        if (clampedRight > clampedLeft && clampedBottom > clampedTop) {
+          tr = { left: clampedLeft, top: clampedTop, right: clampedRight, bottom: clampedBottom };
+        }
+      }
+    }
+    const pip = getFloatingPipRect();
+    const isSheet = vw <= 640;
+    fbPortal.classList.toggle("is-sheet", isSheet);
+    pop.classList.toggle("is-sheet", isSheet);
+    if (isSheet) {
+      pop.classList.remove("is-above");
+      state.fbPop.placedSide = "";
+      const sheetW = Math.max(240, vw - margin * 2);
+      pop.style.width = `${sheetW}px`;
+      pop.style.left = `${margin}px`;
+      pop.style.right = "auto";
+      let maxH = Math.min(Math.max(Math.round(vh * 0.72), Math.min(340, vh - margin * 2)), vh - margin * 2);
+      let topPos = null;
+      let bottomPos = margin;
+      if (pip) {
+        if (pip.top >= vh * 0.45 && (pip.top - pipPad - margin) >= 180) {
+          bottomPos = Math.max(margin, Math.ceil(layoutVh - pip.top + pipPad));
+          maxH = Math.min(maxH, Math.floor(pip.top - pipPad - margin));
+        } else if ((vh - pip.bottom - pipPad - margin) >= 180) {
+          topPos = Math.ceil(pip.bottom + pipPad);
+          bottomPos = null;
+          maxH = Math.min(maxH, Math.floor(vh - topPos - margin));
+        } else {
+          bottomPos = Math.max(margin, Math.ceil(layoutVh - pip.top + pipPad));
+          maxH = Math.max(140, Math.floor(pip.top - pipPad - margin));
+        }
+      }
+      pop.style.maxHeight = `${Math.max(140, maxH)}px`;
+      if (topPos !== null) {
+        pop.style.top = `${topPos}px`;
+        pop.style.bottom = "auto";
+      } else {
+        pop.style.top = "auto";
+        pop.style.bottom = `${bottomPos}px`;
+      }
+      clampCatalogMaxHeight(pop, Math.max(140, maxH));
+      return;
+    }
+    const popW = Math.min(440, Math.max(280, vw - margin * 2));
+    pop.style.width = `${popW}px`;
+    pop.style.right = "auto";
+    pop.style.bottom = "auto";
+    const clampLeft = x => Math.max(margin, Math.min(x, vw - popW - margin));
+    const prefLeft = clampLeft(tr.right >= popW + margin ? tr.right - popW : tr.left);
+    const maxCap = Math.min(480, vh - margin * 2);
+    clampCatalogMaxHeight(pop, maxCap);
+    pop.style.maxHeight = `${maxCap}px`;
+    const { fixedH } = measurePopoverChrome(pop);
+    const pinnedEl = pop.querySelector?.("[data-fb-pop-pinned]");
+    const pinnedBaseH = pinnedEl ? Math.min((pinnedEl.scrollHeight || 40) + 2, 80) : 40;
+    const minUsablePopH = Math.min(maxCap, Math.max(280, fixedH + pinnedBaseH + 116));
+    const naturalH = Math.min(maxCap, Math.max(220, pop.scrollHeight || 360));
+    const evaluatePlacement = (side, leftVal) => {
+      const lx = clampLeft(leftVal);
+      if (side === "below") {
+        let top = Math.max(margin, Math.round(tr.bottom + gap));
+        let avail = Math.floor(vh - margin - top);
+        if (pip && lx < pip.right + pipPad && (lx + popW) > pip.left - pipPad) {
+          if (top < pip.bottom + pipPad && (top + Math.min(naturalH, Math.max(0, avail))) > pip.top - pipPad) {
+            if (pip.top - pipPad > top + 120) avail = Math.min(avail, Math.floor(pip.top - pipPad - top));
+            else avail = 0;
+          }
+        }
+        const h = Math.min(naturalH, Math.max(0, avail));
+        return { side, left: lx, top, anchorBottom: null, maxH: Math.max(0, avail), height: h, fits: avail >= naturalH };
+      }
+      let safeBottom = tr.top - gap;
+      if (pip && lx < pip.right + pipPad && (lx + popW) > pip.left - pipPad) {
+        const estTop = Math.max(margin, Math.round(safeBottom - Math.min(naturalH, Math.max(0, Math.floor(safeBottom - margin)))));
+        if (estTop < pip.bottom + pipPad && safeBottom > pip.top - pipPad) {
+          if (pip.top - pipPad > margin + 120) safeBottom = Math.min(safeBottom, pip.top - pipPad);
+          else safeBottom = margin;
+        }
+      }
+      const avail = Math.max(0, Math.floor(safeBottom - margin));
+      const h = Math.min(naturalH, avail);
+      const top = Math.max(margin, Math.round(safeBottom - h));
+      return { side, left: lx, top, anchorBottom: Math.round(safeBottom), maxH: avail, height: h, fits: avail >= naturalH };
+    };
+    const placedSide = state.fbPop.placedSide;
+    const sideOrder = placedSide === "above" ? ["above", "below"] : ["below", "above"];
+    const candidates = [evaluatePlacement(sideOrder[0], prefLeft), evaluatePlacement(sideOrder[1], prefLeft)];
+    if (pip) {
+      const leftOfPip = pip.left - popW - pipPad;
+      if (leftOfPip >= margin) {
+        candidates.push(evaluatePlacement(sideOrder[0], leftOfPip));
+        candidates.push(evaluatePlacement(sideOrder[1], leftOfPip));
+      }
+      const rightOfPip = pip.right + pipPad;
+      if (rightOfPip + popW <= vw - margin) {
+        candidates.push(evaluatePlacement(sideOrder[0], rightOfPip));
+        candidates.push(evaluatePlacement(sideOrder[1], rightOfPip));
+      }
+    }
+    let chosen = candidates.find(c => c.fits)
+      || (placedSide ? candidates.find(c => c.side === placedSide && c.height >= minUsablePopH) : null)
+      || candidates.reduce((best, cur) => (cur.height > best.height ? cur : best), candidates[0]);
+    if (!chosen || chosen.height < minUsablePopH) {
+      let safeLeft = prefLeft;
+      if (pip && safeLeft < pip.right + pipPad && (safeLeft + popW) > pip.left - pipPad) {
+        if (pip.left - popW - pipPad >= margin) safeLeft = clampLeft(pip.left - popW - pipPad);
+        else if (pip.right + pipPad + popW <= vw - margin) safeLeft = clampLeft(pip.right + pipPad);
+      }
+      const overlapsPipX = Boolean(pip && safeLeft < pip.right + pipPad && (safeLeft + popW) > pip.left - pipPad);
+      let safeMax = maxCap;
+      let floatTop = margin;
+      if (overlapsPipX) {
+        const abovePip = Math.floor(pip.top - pipPad - margin);
+        const belowPip = Math.floor(vh - margin - (pip.bottom + pipPad));
+        if (abovePip >= belowPip) {
+          safeMax = Math.max(140, Math.min(maxCap, abovePip));
+          floatTop = margin;
+        } else {
+          safeMax = Math.max(140, Math.min(maxCap, belowPip));
+          floatTop = Math.ceil(pip.bottom + pipPad);
+        }
+      } else {
+        const estH = Math.min(naturalH, safeMax);
+        const trigMid = (tr.top + tr.bottom) / 2;
+        floatTop = Math.max(margin, Math.min(Math.round(trigMid - estH / 2), Math.round(vh - margin - estH)));
+      }
+      chosen = { side: "float", left: safeLeft, top: floatTop, anchorBottom: null, maxH: Math.min(maxCap, safeMax), height: Math.min(naturalH, safeMax) };
+    }
+    const finalMaxH = Math.max(140, Math.min(maxCap, chosen.maxH));
+    const isAbove = chosen.side === "above";
+    state.fbPop.placedSide = isAbove ? "above" : (chosen.side === "below" ? "below" : "");
+    pop.classList.toggle("is-above", isAbove);
+    let layoutLeft = Math.round(chosen.left);
+    pop.style.left = `${layoutLeft}px`;
+    pop.style.maxHeight = `${finalMaxH}px`;
+    clampCatalogMaxHeight(pop, finalMaxH);
+    if (isAbove) {
+      const anchorBottom = Math.min(vh - margin, Math.max(margin + finalMaxH, Math.round(chosen.anchorBottom ?? (tr.top - gap))));
+      pop.style.top = "auto";
+      pop.style.bottom = `${Math.max(margin, Math.round(layoutVh - anchorBottom))}px`;
+    } else {
+      pop.style.bottom = "auto";
+      const renderedH = Math.min(finalMaxH, Math.ceil(pop.offsetHeight || chosen.height));
+      const finalTop = Math.max(margin, Math.min(Math.round(chosen.top), Math.round(vh - margin - renderedH)));
+      pop.style.top = `${finalTop}px`;
+    }
+    if (pip) {
+      const pr = pop.getBoundingClientRect?.();
+      const resting = pr && pr.width > 0 && pr.height > 0
+        ? { left: pr.left, top: pr.top, right: pr.right, bottom: pr.bottom }
+        : { left: layoutLeft, top: margin, right: layoutLeft + popW, bottom: margin + finalMaxH };
+      if (rectsOverlap(resting, pip, 2)) {
+        if (pip.left - popW - pipPad >= margin) {
+          layoutLeft = Math.round(pip.left - popW - pipPad);
+          pop.style.left = `${layoutLeft}px`;
+        } else if (pip.right + pipPad + popW <= vw - margin) {
+          layoutLeft = Math.round(pip.right + pipPad);
+          pop.style.left = `${layoutLeft}px`;
+        } else if (pip.top - pipPad - margin >= 140) {
+          const safeH = Math.min(finalMaxH, Math.floor(pip.top - pipPad - margin));
+          pop.style.maxHeight = `${safeH}px`;
+          clampCatalogMaxHeight(pop, safeH);
+          pop.style.top = "auto";
+          pop.style.bottom = `${Math.max(margin, Math.ceil(layoutVh - (pip.top - pipPad)))}px`;
+        } else {
+          const top2 = Math.ceil(pip.bottom + pipPad);
+          const safeH = Math.max(140, Math.floor(vh - margin - top2));
+          pop.style.bottom = "auto";
+          pop.style.top = `${top2}px`;
+          pop.style.maxHeight = `${safeH}px`;
+          clampCatalogMaxHeight(pop, safeH);
+        }
+      }
+    }
+  }
+  function scheduleFbPosition() {
+    if (fbPosRaf) { cancelAnimationFrame(fbPosRaf); fbPosRaf = 0; }
+    if (typeof requestAnimationFrame === "function") {
+      fbPosRaf = requestAnimationFrame(() => {
+        fbPosRaf = 0;
+        positionFallbackPopover();
+      });
+    } else {
+      positionFallbackPopover();
+    }
+  }
+  function handleFbViewportChange(event) {
+    if (!state?.fbPop || !fbPortal) return;
+    if (event?.type === "scroll" && event.target && fbPortal.contains?.(event.target)) return;
+    if (event?.type === "scroll") {
+      const trigger = findFbTriggerEl(state.fbPop.key);
+      if (trigger && isFbTriggerClippedOut(trigger, event.target)) {
+        closeFallbackPopover(state, { restoreFocus: false });
+        return;
+      }
+    }
+    scheduleFbPosition();
+  }
+  function setFbViewportListeners(active) {
+    if (typeof window === "undefined" || typeof window.addEventListener !== "function") return;
+    if (active && !fbViewportListening) {
+      window.addEventListener("resize", handleFbViewportChange, { passive: true });
+      window.addEventListener("scroll", handleFbViewportChange, true);
+      fbViewportListening = true;
+    } else if (!active && fbViewportListening) {
+      window.removeEventListener("resize", handleFbViewportChange);
+      window.removeEventListener("scroll", handleFbViewportChange, true);
+      fbViewportListening = false;
+    }
+  }
+  function clearFbDropClasses() {
+    fbPortal?.querySelectorAll?.(".is-dragging, .is-drop-before, .is-drop-after").forEach(el => {
+      el.classList.remove("is-dragging", "is-drop-before", "is-drop-after");
+    });
+  }
+  function handleFbPortalPointerDown(event) {
+    if (!isPrimaryPointerEvent(event)) return;
+    fbPointerDownInside = true;
+    if (pointerResetTimer) { clearTimeout(pointerResetTimer); pointerResetTimer = null; }
+    if (event.target?.closest?.(POINTER_DEFER_SELECTOR)) {
+      deferChangeRender = true;
+    }
+    armPointerGuard();
+  }
+  function handleFbPortalClick(event) {
+    handledInsideClicks.add(event);
+    clearPointerTimers();
+    const wasDeferred = deferredRenderPending;
+    const seqBefore = renderSeq;
+    deferChangeRender = false;
+    deferredRenderPending = false;
+    fbPointerDownInside = false;
+    const s = state;
+    if (!s || !s.fbPop || !root?.isConnected) return;
+    const t = event.target;
+    if (t.matches?.("[data-fb-backdrop]")) {
+      closeFallbackPopover(s, { restoreFocus: true });
+    } else if (t.closest?.("[data-fb-pop-close]")) {
+      closeFallbackPopover(s, { restoreFocus: true });
+    } else if (t.closest?.("[data-fb-pop-search-clear]")) {
+      s.fbPop.query = "";
+      s.fbPop.activeIndex = 0;
+      const searchEl = fbPortal?.querySelector?.("[data-fb-pop-search]");
+      if (searchEl) searchEl.value = "";
+      patchFbPopoverInPlace(s);
+      searchEl?.focus?.({ preventScroll: true });
+    } else {
+      const popToggle = t.closest?.("[data-fb-pop-toggle]");
+      if (popToggle) {
+        const viaKeyboard = event.detail === 0;
+        const toggleId = popToggle.dataset.fbPopToggle;
+        if (viaKeyboard && toggleId && s.fbPop) {
+          const ctx = fbPopoverContext(s, s.fbPop.key);
+          if (ctx && !ctx.disabled) {
+            const { selectableIds } = fbPopoverSelectable(
+              ctx.providers, ctx.primary, ctx.current, ctx.disabled, s.fbPop.source || "", s.fbPop.query || "",
+            );
+            const matchIdx = selectableIds.indexOf(toggleId);
+            if (matchIdx >= 0) s.fbPop.activeIndex = matchIdx;
+          }
+        }
+        fallbackChainInput(s, popToggle, "toggle", toggleId, s.fbPop.key, {
+          fromPopover: true,
+          preserveToggleFocus: viaKeyboard ? toggleId : "",
+        });
+      } else {
+        const backupAction = t.closest?.("[data-fallback-chain-action]");
+        if (backupAction) {
+          fallbackChainInput(s, backupAction, backupAction.dataset.fallbackChainAction, backupAction.dataset.fallbackChainIndex, s.fbPop.key, { fromPopover: true });
+        }
+      }
+    }
+    if (wasDeferred && renderSeq === seqBefore && root?.isConnected && state === s) {
+      render();
+    }
+  }
+  function handleFbPortalInput(event) {
+    const s = state;
+    if (!s || !s.fbPop || !root?.isConnected) return;
+    const target = event.target;
+    if (target.matches?.("[data-fb-pop-search]")) {
+      if (fbPopComposing) return;
+      if (event.type === "change" && target.value === (s.fbPop.query || "")) return;
+      s.fbPop.query = target.value;
+      s.fbPop.activeIndex = 0;
+      patchFbPopoverInPlace(s);
+      return;
+    }
+    if (target.matches?.("[data-fb-pop-source]")) {
+      if (event.type !== "change") return;
+      s.fbPop.source = target.value;
+      s.fbPop.activeIndex = 0;
+      patchFbPopoverInPlace(s);
+    }
+  }
+  function handleFbPortalCompositionStart(event) {
+    if (event.target?.matches?.("[data-fb-pop-search]")) fbPopComposing = true;
+  }
+  function handleFbPortalCompositionEnd(event) {
+    if (!event.target?.matches?.("[data-fb-pop-search]")) return;
+    fbPopComposing = false;
+    const s = state;
+    if (!s || !s.fbPop) return;
+    s.fbPop.query = event.target.value;
+    s.fbPop.activeIndex = 0;
+    patchFbPopoverInPlace(s);
+  }
+  function handleFbPortalDragStart(event) {
+    const row = event.target?.closest?.(".model-fb-pop-sel-row[draggable='true']");
+    if (!row) return;
+    fbDragIndex = Number(row.dataset.fbPopSlot);
+    if (!Number.isInteger(fbDragIndex) || fbDragIndex < 0) { fbDragIndex = -1; return; }
+    row.classList.add("is-dragging");
+    try {
+      event.dataTransfer.effectAllowed = "move";
+      event.dataTransfer.setData("text/plain", String(fbDragIndex));
+    } catch {}
+  }
+  function handleFbPortalDragOver(event) {
+    if (fbDragIndex < 0) return;
+    const row = event.target?.closest?.(".model-fb-pop-sel-row");
+    if (!row) return;
+    event.preventDefault();
+    try { event.dataTransfer.dropEffect = "move"; } catch {}
+    const rect = row.getBoundingClientRect();
+    const after = (event.clientY - rect.top) > rect.height / 2;
+    fbPortal?.querySelectorAll?.(".is-drop-before, .is-drop-after").forEach(el => {
+      if (el !== row) el.classList.remove("is-drop-before", "is-drop-after");
+    });
+    row.classList.toggle("is-drop-before", !after);
+    row.classList.toggle("is-drop-after", after);
+  }
+  function handleFbPortalDragLeave(event) {
+    const row = event.target?.closest?.(".model-fb-pop-sel-row");
+    if (row && !row.contains(event.relatedTarget)) {
+      row.classList.remove("is-drop-before", "is-drop-after");
+    }
+  }
+  function handleFbPortalDrop(event) {
+    if (fbDragIndex < 0) return;
+    const row = event.target?.closest?.(".model-fb-pop-sel-row");
+    const from = fbDragIndex;
+    fbDragIndex = -1;
+    clearFbDropClasses();
+    if (!row || !state?.fbPop) return;
+    event.preventDefault();
+    const rawTarget = Number(row.dataset.fbPopSlot);
+    if (!Number.isInteger(rawTarget) || rawTarget < 0) return;
+    const rect = row.getBoundingClientRect();
+    const after = (event.clientY - rect.top) > rect.height / 2;
+    let to = after ? rawTarget + 1 : rawTarget;
+    if (from < to) to -= 1;
+    if (to !== from) {
+      fallbackChainInput(state, null, "move", { from, to }, state.fbPop.key, { fromPopover: true });
+    }
+  }
+  function handleFbPortalDragEnd() {
+    fbDragIndex = -1;
+    clearFbDropClasses();
+  }
+  function ensureFbPortal() {
+    if (!useLiveDom() || typeof document === "undefined" || !document.body) return null;
+    if (fbPortal && fbPortal.isConnected) return fbPortal;
+    fbPortal = document.createElement("div");
+    fbPortal.className = "model-fb-portal";
+    fbPortal.setAttribute("data-model-fb-portal", "");
+    fbPortal.setAttribute("aria-hidden", "true");
+    fbPortal.addEventListener("pointerdown", handleFbPortalPointerDown);
+    fbPortal.addEventListener("click", handleFbPortalClick);
+    fbPortal.addEventListener("input", handleFbPortalInput);
+    fbPortal.addEventListener("change", handleFbPortalInput);
+    fbPortal.addEventListener("compositionstart", handleFbPortalCompositionStart);
+    fbPortal.addEventListener("compositionend", handleFbPortalCompositionEnd);
+    fbPortal.addEventListener("dragstart", handleFbPortalDragStart);
+    fbPortal.addEventListener("dragover", handleFbPortalDragOver);
+    fbPortal.addEventListener("dragleave", handleFbPortalDragLeave);
+    fbPortal.addEventListener("drop", handleFbPortalDrop);
+    fbPortal.addEventListener("dragend", handleFbPortalDragEnd);
+    document.body.appendChild(fbPortal);
+    return fbPortal;
+  }
+  function destroyFbPortal() {
+    if (fbPosRaf) { cancelAnimationFrame(fbPosRaf); fbPosRaf = 0; }
+    setFbViewportListeners(false);
+    fbPopComposing = false;
+    fbPointerDownInside = false;
+    fbDragIndex = -1;
+    if (fbPortal) {
+      fbPortal.removeEventListener("pointerdown", handleFbPortalPointerDown);
+      fbPortal.removeEventListener("click", handleFbPortalClick);
+      fbPortal.removeEventListener("input", handleFbPortalInput);
+      fbPortal.removeEventListener("change", handleFbPortalInput);
+      fbPortal.removeEventListener("compositionstart", handleFbPortalCompositionStart);
+      fbPortal.removeEventListener("compositionend", handleFbPortalCompositionEnd);
+      fbPortal.removeEventListener("dragstart", handleFbPortalDragStart);
+      fbPortal.removeEventListener("dragover", handleFbPortalDragOver);
+      fbPortal.removeEventListener("dragleave", handleFbPortalDragLeave);
+      fbPortal.removeEventListener("drop", handleFbPortalDrop);
+      fbPortal.removeEventListener("dragend", handleFbPortalDragEnd);
+      fbPortal.remove?.();
+      fbPortal = null;
+    }
+  }
+  function syncFbActiveOptionInPlace(s, { focusOption = false } = {}) {
+    if (!useLiveDom() || !fbPortal || !s?.fbPop) return false;
+    const pop = fbPortal.querySelector?.("[data-fb-popover]");
+    if (!pop) return false;
+    const prev = pop.querySelector?.('[data-fb-pop-active="true"]');
+    if (prev) {
+      prev.classList.remove("is-active");
+      prev.removeAttribute("data-fb-pop-active");
+    }
+    const idx = Number.isInteger(s.fbPop.activeIndex) ? s.fbPop.activeIndex : -1;
+    const next = idx >= 0 ? pop.querySelector?.(`#fb-pop-opt-${idx}`) : null;
+    const searchEl = pop.querySelector?.("[data-fb-pop-search]");
+    if (next) {
+      next.classList.add("is-active");
+      next.setAttribute("data-fb-pop-active", "true");
+      if (searchEl) searchEl.setAttribute("aria-activedescendant", next.id);
+      next.scrollIntoView?.({ block: "nearest" });
+      if (focusOption) next.focus?.({ preventScroll: true });
+    } else if (searchEl) {
+      searchEl.removeAttribute("aria-activedescendant");
+    }
+    return true;
+  }
+  function patchFbPopoverInPlace(s) {
+    if (!useLiveDom() || !fbPortal || !s?.fbPop) return false;
+    const pop = fbPortal.querySelector?.(`[data-fb-popover="${cssEscape(s.fbPop.key)}"]`);
+    if (!pop) return false;
+    const ctx = fbPopoverContext(s, s.fbPop.key);
+    if (!ctx || ctx.disabled) {
+      closeFallbackPopover(s, { restoreFocus: false });
+      return true;
+    }
+    const meta = fbPopoverStateMeta(s, ctx.providers, ctx.primary, ctx.current, ctx.disabled);
+    const catalog = pop.querySelector?.("[data-fb-pop-catalog]");
+    const pinned = pop.querySelector?.("[data-fb-pop-pinned]");
+    const prevCatScroll = catalog?.scrollTop || 0;
+    const prevPinScroll = pinned?.scrollTop || 0;
+    const head = pop.querySelector?.("[data-fb-pop-selected-head]");
+    if (head) {
+      const limitReached = ctx.current.length >= MAX_FALLBACK_CHAIN;
+      head.innerHTML = `<span>已选顺位 <b>${ctx.current.length} / ${MAX_FALLBACK_CHAIN}</b>${limitReached ? '<em class="model-fb-pop-limit-note"> · 已达上限</em>' : ""}</span>${ctx.current.length ? '<button type="button" class="model-fb-pop-clear" data-fallback-chain-action="clear" data-fallback-chain-index="-1">清空全部</button>' : ""}`;
+    }
+    if (pinned) {
+      pinned.innerHTML = fbPinnedRowsHtml(ctx.current, ctx.providers, ctx.disabled);
+      pinned.scrollTop = prevPinScroll;
+    }
+    if (catalog) {
+      catalog.innerHTML = fbCatalogGroupsHtml(
+        meta.grouped, meta.sources, ctx.current, ctx.primary, ctx.disabled, meta.selectableIds, meta.activeProviderId, meta.query,
+      );
+      catalog.scrollTop = prevCatScroll;
+    }
+    const footCount = pop.querySelector?.("[data-fb-pop-foot-count]");
+    if (footCount) footCount.textContent = `共 ${meta.filtered.length} / ${ctx.providers.length} 个可用提供方`;
+    const clearBtn = pop.querySelector?.("[data-fb-pop-search-clear]");
+    if (clearBtn) clearBtn.classList.toggle("is-hidden", !meta.query);
+    const searchEl = pop.querySelector?.("[data-fb-pop-search]");
+    if (searchEl) {
+      if (meta.activeDomId) searchEl.setAttribute("aria-activedescendant", meta.activeDomId);
+      else searchEl.removeAttribute("aria-activedescendant");
+    }
+    positionFallbackPopover();
+    if (pinned) pinned.scrollTop = prevPinScroll;
+    if (catalog) catalog.scrollTop = prevCatScroll;
+    return true;
+  }
+  function syncGlobalCardActionsInPlace(s) {
+    if (!root || !s?.status) return;
+    const card = root.querySelector?.(".model-global-card");
+    if (!card) return;
+    const g = globalDefaultsInfo(s);
+    const dirtyGlobal = globalDefaultsDirty(s);
+    const locked = s.globalBusy || s.loading || s.denied;
+    const resetBtn = card.querySelector?.("[data-global-default-reset]");
+    const saveBtn = card.querySelector?.("[data-global-default-save]");
+    if (resetBtn) resetBtn.disabled = locked || !dirtyGlobal;
+    if (saveBtn) saveBtn.disabled = locked || !dirtyGlobal;
+    const badgeHost = card.querySelector?.(".model-eb .st");
+    if (badgeHost) {
+      badgeHost.innerHTML = s.globalRestartRequired
+        ? '<span class="model-tag a">已保存 · 重启插件后完全生效</span>'
+        : dirtyGlobal
+          ? '<span class="model-tag a">有未保存改动</span>'
+          : g.editable
+            ? '<span class="model-tag g">全局同步</span>'
+            : '<span class="model-tag n">只读预览</span>';
+    }
+  }
+  function patchFallbackPickerSummaryInPlace(s, scope) {
+    if (!useLiveDom() || !root) return false;
+    const picker = findFbPickerEl(scope);
+    const ctx = fbPopoverContext(s, scope);
+    if (!picker || !ctx) return false;
+    const { summaryText, dotColor } = fbSummaryMeta(scope, ctx.current, ctx.providers);
+    const trigger = picker.querySelector?.(".model-fb-trigger");
+    if (trigger) {
+      trigger.classList.toggle("has-items", ctx.current.length > 0);
+      const dot = trigger.querySelector?.(".model-fb-dot");
+      if (dot) dot.style.background = dotColor;
+      const text = trigger.querySelector?.(".model-fb-trigger-text");
+      if (text) { text.textContent = summaryText; text.title = summaryText; }
+    }
+    const existingRail = picker.querySelector?.("[data-fb-rail], .model-fb-rail");
+    const nextRailHtml = fbChipRailHtml({ scope, current: ctx.current, providers: ctx.providers, disabled: ctx.disabled, inline: ctx.inline });
+    if (nextRailHtml) {
+      const tpl = document.createElement("div");
+      tpl.innerHTML = nextRailHtml;
+      const nextRail = tpl.firstElementChild;
+      if (existingRail) existingRail.replaceWith(nextRail);
+      else picker.appendChild(nextRail);
+    } else if (existingRail) {
+      existingRail.remove();
+    }
+    if (scope === "global") {
+      syncGlobalCardActionsInPlace(s);
+    } else if (ctx.kind) {
+      syncInput(ctx.kind);
+      syncPolicySaveButton(s, ctx.kind);
+      const preview = wsDrawer?.querySelector?.(".model-insp-route-preview .model-mono");
+      if (preview && s.expanded === ctx.kind) {
+        preview.textContent = [ctx.primary || "未设置", ...ctx.current].join(" → ");
+      }
+      if (scope.startsWith("refusal:")) {
+        const refTag = root.querySelector?.(".model-pol-card .model-st2 .model-tag");
+        if (refTag) {
+          const hasFb = ctx.current.length > 0;
+          refTag.className = `model-tag ${hasFb ? "g" : "a"}`;
+          refTag.textContent = hasFb ? "已启用" : "已开启 · 没有备用链路";
+        }
+      }
+    }
+    return true;
+  }
+  function syncFbPortal(s, { focusSearch = false, forceRebuild = false } = {}) {
+    if (!useLiveDom()) return false;
+    if (!s || !s.fbPop || s.tab !== "fn" || !root?.isConnected) {
+      setFbViewportListeners(false);
+      if (fbPosRaf) { cancelAnimationFrame(fbPosRaf); fbPosRaf = 0; }
+      if (fbPortal) {
+        fbPortal.innerHTML = "";
+        fbPortal.classList.remove("is-open", "is-sheet");
+        fbPortal.setAttribute("aria-hidden", "true");
+      }
+      syncAllFbTriggersClosed();
+      return true;
+    }
+    const scope = s.fbPop.key;
+    const ctx = fbPopoverContext(s, scope);
+    const trigger = findFbTriggerEl(scope);
+    if (!ctx || ctx.disabled || !trigger) {
+      s.fbPop = null;
+      return syncFbPortal(s);
+    }
+    syncAllFbTriggersClosed(scope);
+    syncFbTriggerOpenState(scope, true);
+    const portal = ensureFbPortal();
+    if (!portal) return false;
+    const existing = portal.querySelector?.(`[data-fb-popover="${cssEscape(scope)}"]`);
+    if (existing && !forceRebuild) {
+      patchFbPopoverInPlace(s);
+      if (focusSearch) portal.querySelector?.("[data-fb-pop-search]")?.focus?.({ preventScroll: true });
+      return true;
+    }
+    portal.innerHTML = `<div class="model-fb-backdrop" data-fb-backdrop aria-hidden="true"></div>${fbPopoverShellHtml(s, { ...ctx, portal: true })}`;
+    portal.classList.add("is-open");
+    portal.setAttribute("aria-hidden", "false");
+    setFbViewportListeners(true);
+    positionFallbackPopover();
+    scheduleFbPosition();
+    if (focusSearch) portal.querySelector?.("[data-fb-pop-search]")?.focus?.({ preventScroll: true });
+    return true;
+  }
+  function openFallbackPopover(s, scope, { mode = "toggle" } = {}) {
+    if (!s || !scope) return;
+    const ctx = fbPopoverContext(s, scope);
+    if (!ctx || ctx.disabled) return;
+    if (s.fbPop?.key === scope) {
+      if (mode === "ensure") {
+        const searchEl = (useLiveDom() ? fbPortal : root)?.querySelector?.("[data-fb-pop-search]");
+        if (searchEl) {
+          searchEl.focus?.({ preventScroll: true });
+          if (!isReducedMotion()) {
+            searchEl.classList.remove("is-focus-pulse");
+            void searchEl.offsetWidth;
+            searchEl.classList.add("is-focus-pulse");
+          }
+        }
+        return;
+      }
+      closeFallbackPopover(s, { restoreFocus: true });
+      return;
+    }
+    s.fbPop = { key: scope, query: "", source: "", activeIndex: 0, placedSide: "" };
+    if (useLiveDom()) {
+      syncFbPortal(s, { focusSearch: true, forceRebuild: true });
+    } else {
+      render();
+      root.querySelector?.("[data-fb-pop-search]")?.focus?.();
+    }
+  }
+  function closeFallbackPopover(s, { restoreFocus = false, silent = false } = {}) {
+    if (!s || !s.fbPop) return;
+    const prevKey = s.fbPop.key || "";
+    s.fbPop = null;
+    fbPopComposing = false;
+    if (useLiveDom()) {
+      syncFbPortal(s);
+    } else if (!silent) {
+      render();
+    }
+    if (restoreFocus && prevKey) {
+      (findFbTriggerEl(prevKey) || root?.querySelector?.(`[data-fb-pop-open="${cssEscape(prevKey)}"]`))?.focus?.({ preventScroll: true });
+    }
+  }
+  function fallbackChainInput(s, target, action, value, explicitScope = "", options = {}) {
+    const container = target?.closest?.("[data-fallback-chain]");
+    const scope = explicitScope || container?.dataset?.fallbackChain || "";
+    if (!scope || s.busy || s.loading || s.denied) return;
+    const global = scope === "global";
+    const kind = global ? "" : scope.slice(scope.indexOf(":") + 1);
+    const task = kind ? taskOf(s, kind) : null, draft = task && s.drafts.get(kind);
+    if (global ? s.globalBusy || !s.globalDraft : !draft || draft.pending) return;
+    const primary = global ? s.globalDraft.provider_id : providerFor(task, draft);
+    const current = routeBackups(global ? s.globalDraft.fallback_provider_id : effective(task, draft, "fallback"), primary);
+    let focusIndex = Number(value);
+    if (action === "toggle") {
+      if (!value || value === primary) return;
+      const existing = current.indexOf(value);
+      if (existing >= 0) current.splice(existing, 1);
+      else if (current.length < MAX_FALLBACK_CHAIN) current.push(value);
+      else return;
+    } else if (action === "add") {
+      if (!value || value === primary || current.includes(value) || current.length >= MAX_FALLBACK_CHAIN) return;
+      current.push(value);
+    } else if (action === "clear") {
+      current.length = 0;
+    } else if (action === "move" && value && Number.isInteger(value.from) && Number.isInteger(value.to)) {
+      if (value.from < 0 || value.from >= current.length || value.to < 0 || value.to >= current.length || value.from === value.to) return;
+      const [moved] = current.splice(value.from, 1);
+      current.splice(value.to, 0, moved);
+      focusIndex = value.to;
+    } else if (focusIndex >= 0 && focusIndex < current.length) {
+      if (action === "remove") current.splice(focusIndex, 1);
+      else {
+        const next = focusIndex + (action === "up" ? -1 : 1);
+        if (next < 0 || next >= current.length) return;
+        [current[focusIndex], current[next]] = [current[next], current[focusIndex]];
+        focusIndex = next;
+      }
+    } else return;
+    const encoded = current.join("\n");
+    let adjusted = null;
+    if (global) {
+      s.globalDraft.fallback_provider_id = encoded;
+      s.globalNotice = ""; s.globalBad = false;
+    } else {
+      draft.values.fallback = encoded;
+      draft.inherited.fallback = false;
+      draft.chosen.fallback = true;
+      draft.touched = true;
+      adjusted = fitLimit(s, task, draft);
+      if (adjusted) { s.notice = limitNotice(task, draft, adjusted); s.bad = false; }
+    }
+    if (useLiveDom() && !adjusted && patchFallbackPickerSummaryInPlace(s, scope)) {
+      const popOpenSame = s.fbPop?.key === scope;
+      if (popOpenSame) patchFbPopoverInPlace(s);
+      if (options.fromKeyboard) {
+        fbPortal?.querySelector?.("[data-fb-pop-search]")?.focus?.({ preventScroll: true });
+      } else if (options.preserveToggleFocus && popOpenSame && fbPortal) {
+        const focusedOpt = fbPortal.querySelector?.(`[data-fb-pop-toggle="${cssEscape(options.preserveToggleFocus)}"]:not([disabled])`);
+        (focusedOpt || fbPortal.querySelector?.("[data-fb-pop-search]"))?.focus?.({ preventScroll: true });
+      } else if (options.fromPopover && popOpenSame && fbPortal) {
+        if (action === "up" || action === "down" || action === "remove") {
+          const ordered = fbPortal.querySelector?.(`[data-fallback-chain-action="${action}"][data-fallback-chain-index="${focusIndex}"]:not([disabled])`);
+          const alt = fbPortal.querySelector?.(`[data-fallback-chain-index="${focusIndex}"]:not([disabled])`);
+          (ordered || alt || fbPortal.querySelector?.("[data-fb-pop-search]"))?.focus?.({ preventScroll: true });
+        } else if (action === "clear") {
+          fbPortal.querySelector?.("[data-fb-pop-search]")?.focus?.({ preventScroll: true });
+        }
+      } else if (!options.fromPopover) {
+        const next = findFbPickerEl(scope);
+        const ordered = next?.querySelector?.(`[data-fallback-chain-action="${action}"][data-fallback-chain-index="${focusIndex}"]:not([disabled])`);
+        const alt = next?.querySelector?.(`[data-fallback-chain-index="${focusIndex}"]:not([disabled])`);
+        (ordered || alt || next?.querySelector?.("[data-fb-pop-open], [data-fallback-add]"))?.focus?.({ preventScroll: true });
+      }
+      return;
+    }
+    render();
+    const next = root.querySelector(`[data-fallback-chain="${scope}"]`);
+    const ordered = next?.querySelector(`[data-fallback-chain-action="${action}"][data-fallback-chain-index="${focusIndex}"]:not([disabled])`);
+    const alternative = next?.querySelector(`[data-fallback-chain-index="${focusIndex}"]:not([disabled])`);
+    (ordered || alternative || next?.querySelector("[data-fb-pop-search], [data-fb-pop-open], [data-fallback-add]"))?.focus();
+  }
+  function followMatrixPanel(s, locked) {
+    if (!s.followMatrixOpen) return "";
+    const grouped = taskGroups(s)
+      .map(([group, items]) => [group, items.map(([kind]) => taskOf(s, kind)).filter(t => t && !coreReply(t))])
+      .filter(([, list]) => list.length > 0);
+    if (!grouped.length) return "";
+    const { toFollow, toPin } = followMatrixChanges(s);
+    const diffCount = toFollow.length + toPin.length;
+    const groupsHtml = grouped.map(([group, list]) => {
+      const checkedCount = list.filter(task => followMatrixChoice(s, task)).length;
+      const followable = list.filter(task => {
+        const draft = s.drafts.get(task.kind);
+        return draft && !draft.pending && !draft.stale && (!unfollowableParent(s, task) || followMatrixChoice(s, task));
+      });
+      const allChecked = list.length > 0 && checkedCount === list.length;
+      const itemsHtml = list.map(task => {
+        const draft = s.drafts.get(task.kind);
+        const info = taskName(task.kind);
+        const checked = followMatrixChoice(s, task);
+        const blocked = unfollowableParent(s, task);
+        const main = providerFor(task, draft);
+        const hasCustomExtra = draft
+          ? taskFields(task).some(name => name !== "provider" && name !== "fallback" && !draft.inherited[name])
+          : taskFields(task).some(name => name !== "provider" && name !== "fallback" && ownsField(task, name));
+        const itemDisabled = locked || !draft || draft.pending || draft.stale || (Boolean(blocked) && !checked);
+        const routeHint = blocked && !checked
+          ? "上级不可用"
+          : checked
+            ? `跟随上级${main ? ` · ${main}` : ""}`
+            : `单独固定${main ? ` · ${main}` : ""}`;
+        return `<label class="model-follow-item${checked ? " is-following" : " is-pinned"}${blocked && !checked ? " is-blocked" : ""}">
+          <input type="checkbox" data-follow-task="${esc(task.kind)}" ${checked ? "checked" : ""} ${itemDisabled ? "disabled" : ""}>
+          <span class="model-follow-copy">
+            <b>${esc(info.label)}</b>
+            <small>${esc(routeHint)}${hasCustomExtra ? " · 保留自定义参数" : ""}</small>
+          </span>
+        </label>`;
+      }).join("");
+      return `<div class="model-follow-group" data-follow-group="${esc(group)}">
+        <div class="model-follow-ghead">
+          <label class="model-follow-gall"><input type="checkbox" data-follow-group-all="${esc(group)}" ${allChecked ? "checked" : ""} ${locked || !followable.length ? "disabled" : ""}><b>${esc(group)}</b></label>
+          <span class="model-follow-gcount">${checkedCount} / ${list.length} 项跟随</span>
+        </div>
+        <div class="model-follow-grid">${itemsHtml}</div>
+      </div>`;
+    }).join("");
+    const diffSummary = diffCount
+      ? `待调整 ${diffCount} 项（${[toFollow.length ? `${toFollow.length} 项改为跟随上级` : "", toPin.length ? `${toPin.length} 项保持单独固定` : ""].filter(Boolean).join(" · ")}）`
+      : "当前勾选与已生效路由一致";
+    return `<div class="model-follow-matrix" role="region" aria-label="选择跟随任务">
+      <div class="model-follow-head">
+        <div class="model-grow">
+          <b>选择哪些任务默认跟随「陪伴通用模型」</b>
+          <p>勾选的任务主/备模型将始终随通用模型联动；取消勾选则固定为当前模型。应用仅调整主/备路由，绝不覆盖自定义提示词、超时、输出上限或替换规则。</p>
+        </div>
+        <div class="model-follow-quick">
+          <button type="button" class="button small" data-follow-matrix-all="1" ${locked ? "disabled" : ""}>全部勾选</button>
+          <button type="button" class="button small" data-follow-matrix-all="0" ${locked ? "disabled" : ""}>全部取消</button>
+        </div>
+      </div>
+      <div class="model-follow-groups">${groupsHtml}</div>
+      <div class="model-follow-foot">
+        <span class="model-follow-diff">${esc(diffSummary)}</span>
+        <div class="model-follow-foot-actions">
+          <button type="button" class="button small" data-follow-matrix-cancel ${locked ? "disabled" : ""}>收起</button>
+          <button type="button" class="button small primary" data-follow-matrix-apply ${locked || !diffCount ? "disabled" : ""}>${s.busy ? "应用中…" : "应用并保存"}</button>
+        </div>
+      </div>
+    </div>`;
+  }
   function globalDefaultsCard(s) {
     if (!s.status) return "";
     const g = globalDefaultsInfo(s);
     const providers = (s.status.providers || []).filter(p => (p.capabilities || []).includes("text"));
-    const draft = s.globalDraft || { provider_id: g.provider_id, fallback_provider_id: g.fallback_provider_id };
+    const draft = s.globalDraft || makeGlobalDraft(g);
     const dirtyGlobal = globalDefaultsDirty(s);
     const effPrimary = draft.provider_id || g.effective_provider_id;
-    const hardCollide = !!draft.provider_id && draft.fallback_provider_id === draft.provider_id;
-    const softCollide = !draft.provider_id && !!effPrimary && draft.fallback_provider_id === effPrimary;
+    const chain = supportsFallbackChain(s);
+    const hardCollide = !chain && !!draft.provider_id && draft.fallback_provider_id === draft.provider_id;
+    const softCollide = !draft.provider_id && !!effPrimary && fallbackList(draft.fallback_provider_id).includes(effPrimary);
     const locked = s.globalBusy || s.loading || s.denied;
+    const taskLocked = s.busy || s.loading || s.denied;
+    const stats = followStats(s);
     const providerOpt = (selectedId, emptyLabel) => [
       `<option value="" ${!selectedId ? "selected" : ""}>${esc(emptyLabel)}</option>`,
       ...providers.map(p => `<option value="${esc(p.id)}" ${selectedId === p.id ? "selected" : ""}>${esc(providerLabel(p))}</option>`),
@@ -598,19 +2522,152 @@ window.CompanionModelsPage = (() => {
         </div>` : `<div class="model-global-actions"><button type="button" class="button small" data-go="manage" data-manage="host">账号与会话 ↗</button></div>`}
       </div>
       ${g.editable ? `<div class="model-global-grid">
-        <label class="model-fd"><span class="model-cap">全局主模型提供方 <em>留空则自动跟随 AstrBot 当前对话模型</em></span>
-          <span class="model-msel"><i style="background:${pillColor(effPrimary)}"></i><select data-global-default-field="provider_id" aria-label="全局主模型提供方" ${locked ? "disabled" : ""}>${providerOpt(draft.provider_id, g.effective_provider_id ? `自动跟随 AstrBot 当前模型（当前：${g.effective_provider_id}）` : "自动跟随 AstrBot 当前对话模型")}</select></span></label>
-        <label class="model-fd"><span class="model-cap">全局备用模型提供方 <em>主模型失败、超时或拒答时的兜底链路</em></span>
-          <span class="model-msel"><i style="background:${pillColor(draft.fallback_provider_id)}"></i><select data-global-default-field="fallback_provider_id" aria-label="全局备用模型提供方" ${locked ? "disabled" : ""}>${providerOpt(draft.fallback_provider_id, "不使用全局备用模型")}</select></span></label>
+        <label class="model-fd"><span class="model-cap">全局主模型提供方 <em>留空则始终跟随 AstrBot 当前对话模型</em></span>
+          <span class="model-msel"><i style="background:${pillColor(effPrimary)}"></i><select data-global-default-field="provider_id" aria-label="全局主模型提供方" ${locked ? "disabled" : ""}>${providerOpt(draft.provider_id, g.effective_provider_id ? `始终跟随上级（AstrBot 当前模型：${g.effective_provider_id}）` : "始终跟随上级（AstrBot 当前模型）")}</select></span></label>
+        ${chain ? `<div class="model-fd"><label class="model-cap" for="global-fallback-add">全局备用模型 <em>按从上到下的顺序尝试</em></label>
+          ${fallbackEditor({scope:"global", value:draft.fallback_provider_id, providers, primary:draft.provider_id, disabled:locked, id:"global-fallback-add"})}</div>`
+          : `<label class="model-fd"><span class="model-cap">全局备用模型提供方 <em>主模型失败、超时或拒答时的兜底链路</em></span>
+          <span class="model-msel"><i style="background:${pillColor(draft.fallback_provider_id)}"></i><select data-global-default-field="fallback_provider_id" aria-label="全局备用模型提供方" ${locked ? "disabled" : ""}>${providerOpt(draft.fallback_provider_id, "不使用全局备用模型")}</select></span></label>`}
       </div>` : `<div class="model-global-readonly">
         <span class="model-global-ro-item"><i>主模型</i>${providerPill(g.effective_provider_id, "跟随 AstrBot 当前模型", s.hoverProvider)}</span>
         <span class="model-rrow-arrow" aria-hidden="true">→</span>
-        <span class="model-global-ro-item"><i>备用模型</i>${providerPill(g.effective_fallback_provider_id, "无全局备用", s.hoverProvider)}</span>
+        <span class="model-global-ro-item"><i>备用模型</i>${fallbackPills(g.effective_fallback_provider_id, g.effective_provider_id, "无全局备用", s.hoverProvider)}</span>
       </div>`}
+      ${stats.total ? `<div class="model-global-follow-bar" data-follow-summary>
+        <span class="model-global-follow-stat">已跟随通用模型 <b>${stats.following} / ${stats.total}</b> 项 · 单独固定 <b>${stats.pinned}</b> 项</span>
+        <div class="model-global-follow-actions">
+          <button type="button" class="button small" data-follow-matrix-toggle aria-expanded="${!!s.followMatrixOpen}" ${taskLocked ? "disabled" : ""}>${s.followMatrixOpen ? "收起跟随任务" : "选择跟随任务"}</button>
+          <button type="button" class="button small" data-global-follow-all ${taskLocked || stats.pinned === 0 ? "disabled" : ""} title="仅把所有单独固定路由的任务改回主/备跟随上级，保留自定义提示词与参数">一键全部主备跟随上级</button>
+        </div>
+      </div>` : ""}
+      ${followMatrixPanel(s, taskLocked)}
       ${hardCollide ? '<div class="model-alert" role="alert">全局备用模型不能与全局主模型相同，请更换备用模型或选择「不使用全局备用模型」。</div>' : ""}
       ${softCollide ? '<div class="model-alert" role="alert">所选全局备用模型与当前生效的主模型相同，建议选择其他模型作为备用。</div>' : ""}
       ${s.globalNotice ? `<div class="model-notice ${s.globalBad ? "error" : ""}" role="status">${esc(s.globalNotice)}</div>` : ""}
     </section>`;
+  }
+  /* 滑动条与数字框是同一个值的两个入口：拖的时候只改草稿并镜像到另一个，
+     不整页重绘——否则拖动过程中元素被替换，手指会掉出滑块。 */
+  function syncTemperatureInputs(s) {
+    const draft = s?.globalDraft;
+    if (!draft) return;
+    const text = draft.conversation_temperature == null ? "" : String(draft.conversation_temperature);
+    const numeric = temperatureDraft(text);
+    const range = root?.querySelector?.("[data-temp-range]");
+    const number = root?.querySelector?.('[data-global-default-field="conversation_temperature"]');
+    if (range && numeric !== null && String(range.value) !== String(numeric)) range.value = String(numeric);
+    if (number && number.value !== text) number.value = text;
+  }
+  /* 温度是进阶旋钮：单独一张卡片，开关在左，说明在下。
+     默认全部关闭——不填就等于完全不碰 Provider 的温度。 */
+  function temperatureCard(s) {
+    if (!s.status) return "";
+    const g = globalDefaultsInfo(s);
+    const draft = s.globalDraft || makeGlobalDraft(g);
+    const locked = s.globalBusy || s.loading || s.denied;
+    const dirty = temperatureDirty(s);
+    const value = draft.conversation_temperature == null ? "" : String(draft.conversation_temperature);
+    const lockedOn = Boolean(draft.background_temperature_locked);
+    const summary = lockedOn ? "后台任务固定 temperature=0" : "后台任务不写温度，沿用 Provider 默认";
+    const conversation = temperatureDraft(value) === null
+      ? "对话不写温度，沿用 Provider 默认" : `对话按 ${temperatureDraft(value)} 发送`;
+    return `<section class="model-global-card model-temp-card" aria-label="模型温度高级设置">
+      <div class="model-global-head">
+        <div class="model-grow">
+          <div class="model-eb">高级设置 · 温度<span class="st">${dirty
+            ? '<span class="model-tag a">有未保存改动</span>'
+            : '<span class="model-tag g">跟随 Provider 默认</span>'}</span></div>
+          <h3>温度</h3>
+          <p class="model-global-desc">温度决定模型输出的随机程度：越低越稳定、越可复现，越高越发散。
+          这台实例当前：${esc(summary)}，${esc(conversation)}。</p>
+        </div>
+        ${g.editable ? `<div class="model-global-actions">
+          <button type="button" class="button small" data-temp-reset ${locked || !dirty ? "disabled" : ""}>重置</button>
+          <button type="button" class="button small primary" data-temp-save ${locked || !dirty ? "disabled" : ""}>${s.globalBusy ? "保存中…" : "保存温度"}</button>
+        </div>` : ""}
+      </div>
+      ${g.editable ? `<div class="model-temp-list">
+        <div class="model-temp-line"><label class="model-switch"><input type="checkbox"
+          data-global-default-field="background_temperature_locked" aria-label="后台任务温度锁 0"
+          ${lockedOn ? "checked" : ""} ${locked ? "disabled" : ""}><i></i></label>
+          <span class="model-cap">后台任务温度锁 0 <em>记忆总结、角色状态、日程规划、JSON 抽取这类结构化请求固定发送 temperature=0，减少格式抖动导致的解析失败。默认关闭。</em></span></div>
+        <div class="model-temp-line"><label class="model-switch"><input type="checkbox"
+          data-conversation-temperature-switch aria-label="启用对话温度"
+          ${temperatureDraft(value) === null ? "" : "checked"} ${locked ? "disabled" : ""}><i></i></label>
+          <div class="model-temp-body">
+            <span class="model-cap">对话温度 <em>只作用于对话回复。</em></span>
+            <div class="model-laya-slider-row">
+              <div class="model-laya-range-wrap">
+                <input type="range" class="model-laya-range" min="0" max="2" step="0.05" data-temp-range
+                  aria-label="对话温度滑动条" value="${esc(value === "" ? "0.75" : value)}"
+                  ${locked || temperatureDraft(value) === null ? "disabled" : ""}>
+                <div class="model-laya-range-scale" aria-hidden="true"><span>0 更稳定</span>
+                  <span class="is-rec">0.6–0.9 推荐</span><span>2 更发散</span></div>
+              </div>
+              <span class="model-unit"><input type="number" step="0.05" min="0" max="2"
+                data-global-default-field="conversation_temperature" aria-label="对话温度数值"
+                value="${esc(value)}" placeholder="0.75"
+                ${locked || temperatureDraft(value) === null ? "disabled" : ""}></span>
+            </div>
+          </div></div>
+      </div>` : `<div class="model-global-readonly">
+        <span class="model-global-ro-item"><i>后台任务温度锁 0</i>${lockedOn ? "已开启" : "已关闭"}</span>
+        <span class="model-global-ro-item"><i>对话温度</i>${temperatureDraft(value) === null ? "沿用 Provider 默认" : esc(String(temperatureDraft(value)))}</span>
+      </div>`}
+      <div class="model-alert" role="note">不确定这是什么，就保持现在的默认，不要动。
+        <small>这里留空、开关关闭时，插件完全不向请求里写 temperature，用 Provider 自己的默认值，行为与升级前一致；
+        只有确实想调输出风格（更稳定 / 更随机）时才需要打开。Provider 配置里的「自定义请求体参数」优先级更高，会把这里的值覆盖掉。</small></div>
+    </section>`;
+  }
+  function reasoningPolicyCard(s) {
+    if (!s.status) return "";
+    const g = globalDefaultsInfo(s);
+    const draft = s.globalDraft || makeGlobalDraft(g);
+    const locked = s.globalBusy || s.loading || s.denied;
+    const dirty = reasoningPolicyDirty(s);
+    const activeVal = normalizeReasoningPolicy(draft.background_reasoning_policy);
+    const activeOpt = reasoningPolicyOption(activeVal);
+    const statusBadge = dirty
+      ? '<span class="model-tag a">有未保存改动</span>'
+      : `<span class="model-tag${activeOpt.badgeTone ? " " + activeOpt.badgeTone : ""}">${esc(activeOpt.label)}</span>`;
+    return `<section class="model-global-card model-reasoning-card" data-reasoning-policy-card aria-label="后台任务思考强度">
+      <div class="model-global-head">
+        <div class="model-grow">
+          <div class="model-eb">高级设置 · 后台任务思考强度<span class="st">${statusBadge}</span></div>
+          <h3>后台任务思考强度</h3>
+          <p class="model-global-desc">控制状态维护、日常安排、主动判定与后台整理等结构化任务的模型思考强度；主对话与日记、梦境、写作等创作型任务始终沿用模型提供商原配置。</p>
+        </div>
+        ${g.editable ? `<div class="model-global-actions">
+          <button type="button" class="button small" data-reasoning-reset ${locked || !dirty ? "disabled" : ""}>重置</button>
+          <button type="button" class="button small primary" data-reasoning-save ${locked || !dirty ? "disabled" : ""}>${s.globalBusy ? "保存中…" : "保存思考强度"}</button>
+        </div>` : ""}
+      </div>
+      ${g.editable ? `<div class="model-reasoning-grid" role="radiogroup" aria-label="后台任务思考强度模式">
+        ${REASONING_POLICY_OPTIONS.map(opt => {
+          const selected = activeVal === opt.value;
+          return `<label class="model-reasoning-opt${selected ? " is-selected" : ""}" data-reasoning-opt="${esc(opt.value)}">
+            <input type="radio" name="background_reasoning_policy" value="${esc(opt.value)}"
+              data-global-default-field="background_reasoning_policy"
+              aria-label="${esc(opt.label)}" ${selected ? "checked" : ""} ${locked ? "disabled" : ""}>
+            <span class="model-reasoning-copy">
+              <span class="model-reasoning-title">
+                <strong>${esc(opt.label)}</strong>
+                <span class="model-tag${opt.badgeTone ? " " + opt.badgeTone : ""}">${esc(opt.badge)}</span>
+              </span>
+              <small>${esc(opt.desc)}</small>
+            </span>
+          </label>`;
+        }).join("")}
+      </div>` : `<div class="model-global-readonly">
+        <span class="model-global-ro-item"><i>当前策略</i>${esc(activeOpt.label)}（${esc(activeOpt.value)}）</span>
+      </div>`}
+      <div class="model-alert" role="note">默认「跟随模型提供商设置」，100% 尊重你在 AstrBot 模型提供商页面的思考强度配置。
+        <small>如果后台任务全部复用了一个高思考主对话模型、觉得响应慢或 Token 消耗高，可一键切为「智能省流」或「低思考省流」；保存后下一次后台任务立即生效，无需重启插件。</small></div>
+    </section>`;
+  }
+  function fallbackPills(value, primary, empty, hover) {
+    const ids = routeBackups(value, primary);
+    return (ids.length ? ids : [""]).map(id => providerPill(id, empty, hover)).join('<span class="model-rrow-arrow" aria-hidden="true">→</span>');
   }
   function toolbar(s) {
     const srcItems = [["all", "全部"], ["custom", "单独设置"], ["inherited", "跟随上级"], ["nofb", "仅无备用"]];
@@ -639,8 +2696,23 @@ window.CompanionModelsPage = (() => {
      只写 id 时，同一个 AstrBot 上挂两个同类型 Provider（很常见：一个便宜一个强）
      在下拉里是两行一模一样的字，选错只能靠试。模型名才是区分它们的信息。
      模型名允许为空（本地测试适配器没有这个概念），所以后缀是可选的而不是拼死的。 */
-  const providerLabel = provider => provider && provider.model
-    ? `${provider.id} · ${provider.model}` : provider ? provider.id : "";
+  const providerLabel = provider => {
+    if (!provider) return "";
+    const id = String(provider.id || "");
+    const model = String(provider.model || "").trim();
+    if (!model) return id;
+    const idLow = id.toLowerCase();
+    const modLow = model.toLowerCase();
+    if (
+      idLow === modLow
+      || idLow.endsWith("/" + modLow)
+      || idLow.endsWith(":" + modLow)
+      || idLow.endsWith("_" + modLow)
+    ) {
+      return id;
+    }
+    return `${id} · ${model}`;
+  };
   /* "上级"不是一个抽象层级：一个任务可能继承窗口、角色或安装级配置，也可能
      落到 AstrBot 当前会话模型。标签必须说清是哪一层，否则用户无法判断自己
      到底在跟随谁。失效的旧值会被后端替换成宿主模型，这里无需特判。
@@ -732,9 +2804,20 @@ window.CompanionModelsPage = (() => {
       if (draft && !draft.inherited.prompt && String(effective(task, draft, "prompt") || "").trim()) chips.push('<span class="model-tag">自定义提示词</span>');
       const rules = ruleOf(s, task.kind).length;
       if (rules) chips.push(`<span class="model-tag n">${rules} 规则</span>`);
+      const activeHit = evaluateActiveRule(s, task);
+      if (activeHit) chips.push(`<span class="model-tag g" data-row-active-rule="${esc(task.kind)}" title="当前命中替换规则 ${esc(activeHit.rule_id)} → ${esc(activeHit.provider_id)}">命中：${esc(activeHit.provider_id)}</span>`);
       return chips;
     }
     if (draft && limitHint(s, task, draft)) chips.push('<span class="model-tag a">上限提示</span>');
+    const routeFollow = isRouteFollowing(task, draft);
+    const primaryFollow = isPrimaryFollowing(task, draft);
+    if (routeFollow) {
+      chips.push('<span class="model-tag g" data-route-follow-badge="follow">跟随上级</span>');
+    } else {
+      const routeLocked = s.busy || s.loading || s.denied || !!draft?.pending;
+      chips.push(`<span class="model-tag a" data-route-follow-badge="pinned">${primaryFollow ? "备用固定" : "固定路由"}</span>`);
+      chips.push(`<button type="button" class="model-rrow-follow" data-model-route-follow="${esc(task.kind)}" ${routeLocked ? "disabled" : ""} title="仅恢复主/备模型跟随上级，保留自定义提示词与参数">↺ 跟随上级</button>`);
+    }
     const own = draft ? taskFields(task).some(name => !draft.inherited[name]) : taskFields(task).some(name => ownsField(task, name));
     if (own) chips.push('<span class="model-tag">单独设置</span>');
     if (draft && !draft.inherited.timeout_seconds) chips.push(`<span class="model-tag n">超时 ${esc(effective(task, draft, "timeout_seconds"))}s</span>`);
@@ -742,6 +2825,8 @@ window.CompanionModelsPage = (() => {
     if (draft && !draft.inherited.prompt && String(effective(task, draft, "prompt") || "").trim()) chips.push('<span class="model-tag n">自定义提示词</span>');
     const rules = ruleOf(s, task.kind).length;
     if (rules) chips.push(`<span class="model-tag n">${rules} 规则</span>`);
+    const activeHit = evaluateActiveRule(s, task);
+    if (activeHit) chips.push(`<span class="model-tag g" data-row-active-rule="${esc(task.kind)}" title="当前命中替换规则 ${esc(activeHit.rule_id)} → ${esc(activeHit.provider_id)}">命中：${esc(activeHit.provider_id)}</span>`);
     const refusal = draft
       ? (draft.inherited.fallback_on_refusal ? !!task.fields.fallback_on_refusal.inherited_value : !!draft.values.fallback_on_refusal)
       : task.fields.fallback_on_refusal.value === true;
@@ -767,7 +2852,8 @@ window.CompanionModelsPage = (() => {
       </button>
       <div class="model-rrow-route">${isCore
         ? '<span class="model-tag g">AstrBot 核心</span><span class="model-rrow-core-note">当前会话模型 · 附加提示与策略</span>'
-        : `${providerPill(main, "未设置", s.hoverProvider)}<span class="model-rrow-fb"><span class="model-rrow-arrow" aria-hidden="true">→</span>${providerPill(fb, "无回退", s.hoverProvider)}</span>`}</div>
+        : `${providerPill(main, "未设置", s.hoverProvider)}<span class="model-rrow-fb"><span class="model-rrow-arrow" aria-hidden="true">→</span>${supportsFallbackChain(s)
+          ? fallbackPills(fb, main, "无回退", s.hoverProvider) : providerPill(fb, "无回退", s.hoverProvider)}</span>`}</div>
       <div class="model-diff-chips">${chips.join("")}</div>
       <button type="button" class="model-rrow-edit" data-model-open="${esc(task.kind)}" aria-label="精调 ${esc(info.label)}">精调 ›</button>
     </li>`;
@@ -887,6 +2973,7 @@ window.CompanionModelsPage = (() => {
     const picked = s.selection.includes(task.kind), waiting = dirty(task, draft) && !draft.pending;
     const limit = limitFor(s, task, draft), limitMessage = limitHint(s, task, draft);
     const main = providerFor(task, draft), fallback = effective(task, draft, "fallback");
+    const activeHit = evaluateActiveRule(s, task);
     const own = fields.some(name => !draft.inherited[name]);
     const testing = main && s.testing.has(main), result = main ? s.providerTests[main] : null;
     const timeoutVal = effective(task, draft, "timeout_seconds");
@@ -915,10 +3002,12 @@ window.CompanionModelsPage = (() => {
               <div class="model-insp-sec-h"><b>核心路由</b><span class="model-state ${draft.pending ? "warn" : ""}">${esc(draft.pending ? "待核对原保存" : adoption(task.application_state))}</span></div>
               <div class="model-fd">${fieldHeader("主模型提供方", `跟随上级时为 ${parentRoute(task.fields.provider)}`, draft.inherited.provider, "provider", task.kind, fieldLocked)}
                 <span class="model-msel"><i style="background:${pillColor(main)}"></i><select id="${esc(fieldDomId(task.kind, "provider"))}" data-model-field="provider" data-model-kind="${esc(task.kind)}" aria-label="${esc(info.label)} 主模型提供方" ${fieldLocked ? "disabled" : ""}>${providerOptions(s, task, draft, "provider")}</select></span></div>
-              <div class="model-fd">${fieldHeader("备用模型提供方", "主模型失败、超时或拒答时尝试一次", draft.inherited.fallback, "fallback", task.kind, fieldLocked)}
-                <span class="model-msel"><i style="background:${pillColor(fallback)}"></i><select id="${esc(fieldDomId(task.kind, "fallback"))}" data-model-field="fallback" data-model-kind="${esc(task.kind)}" aria-label="${esc(info.label)} 备用模型提供方" ${fieldLocked ? "disabled" : ""}>${providerOptions(s, task, draft, "fallback")}</select></span></div>
+              <div class="model-fd">${fieldHeader("备用模型提供方", "主模型需要切换时按顺序尝试", draft.inherited.fallback, "fallback", task.kind, fieldLocked)}
+                ${supportsFallbackChain(s) ? fallbackEditor({scope:"task:" + task.kind, value:fallback, providers:available(s, task), primary:main, disabled:fieldLocked, id:fieldDomId(task.kind, "fallback")})
+                : `<span class="model-msel"><i style="background:${pillColor(fallback)}"></i><select id="${esc(fieldDomId(task.kind, "fallback"))}" data-model-field="fallback" data-model-kind="${esc(task.kind)}" aria-label="${esc(info.label)} 备用模型提供方" ${fieldLocked ? "disabled" : ""}>${providerOptions(s, task, draft, "fallback")}</select></span>`}</div>
+              ${activeHit ? `<div class="model-active-hit-bar" data-inspector-active-rule="${esc(task.kind)}"><span class="model-tag g">● 当前命中规则</span><span class="model-active-hit-copy">${esc(activeHit.rule_id)} → <b>${esc(activeHit.provider_id)}</b>${activeHit.model ? ` (${esc(activeHit.model)})` : ""}${activeHit.day_scope && activeHit.day_scope !== "all" ? ` · ${esc(DAY_SCOPE_SHORT[activeHit.day_scope] || activeHit.day_scope)}` : ""}</span></div>` : ""}
               <div class="model-insp-probe">
-                <div class="model-insp-route-preview"><span class="model-mono">${esc(main || "未设置")}${fallback ? " → " + esc(fallback) : ""}</span></div>
+                <div class="model-insp-route-preview"><span class="model-mono">${esc([main || "未设置", ...routeBackups(fallback, main)].join(" → "))}</span></div>
                 <span class="model-res">${result ? `<span class="model-resk ${result.status === "ok" ? "ok" : "bad"}">${result.status === "ok" ? "✓" : "！"}</span>${esc(probeLabel(result))}` : testing ? '<span class="model-sp"></span>测试中' : ""}</span>
                 <button type="button" class="button small" data-provider-test="${esc(main)}" ${!main || testing ? "disabled" : ""}>测试连接</button>
               </div>
@@ -1000,7 +3089,7 @@ window.CompanionModelsPage = (() => {
     const save = [...root.querySelectorAll('[data-model-action="save-one"]')].find(button => button.dataset.modelKind === kind);
     if (save && task && draft) { save.disabled = !draft.pending && (draft.stale || !dirty(task, draft)); save.textContent = draft.pending ? "核对保存" : "保存"; } }
   /* ---------- functional actions ---------- */
-  async function refresh() { const s = state, ticket = version; if (!s || s.loading || s.busy) return; s.loading = true; s.notice = "正在读取任务配置…"; render();
+  async function refresh(options = {}) { const s = state, ticket = version; if (!s || s.loading || s.busy || (s.staleBusy && !options?.allowStaleBusy)) return; s.loading = true; s.notice = "正在读取任务配置…"; render();
     try { const data = await api("GET", taskPath, {layer: s.layer || "role"}, TASK_CONFIG_TIMEOUT_MS); if (!current(ticket, s)) return; setStatus(s, data); s.bad = false; s.denied = false; s.notice = "已读取当前任务配置。"; }
     catch (err) { if (!current(ticket, s)) return;
       /* 失败后的页面只能显示错误与重试入口，不能把上一次的任务路由、Provider
@@ -1013,7 +3102,17 @@ window.CompanionModelsPage = (() => {
         if (draft && (draft.touched || draft.pending)) draft.stale = true;
       }
       s.bad = true; s.denied = false; s.notice = fail(err, "无法读取任务配置，请点击重新读取。"); }
-    finally { s.loading = false; if (current(ticket, s)) render(); } }
+    finally {
+      s.loading = false;
+      if (current(ticket, s)) {
+        render();
+        if (pendingTaskFocus && s.status) {
+          const queued = pendingTaskFocus;
+          pendingTaskFocus = null;
+          focusTask(queued.kind, { openInspector: queued.openInspector });
+        }
+      }
+    } }
   async function reloadConflict(s, ticket) {
     const data = await api("GET", taskPath, {layer: s.layer || "role"}, TASK_CONFIG_TIMEOUT_MS);
     if (!current(ticket, s)) return false;
@@ -1104,9 +3203,11 @@ window.CompanionModelsPage = (() => {
   async function retry(s, kind) { return saveTasks(s, [kind]); }
   async function saveGlobalDefaults(s) {
     const g = globalDefaultsInfo(s);
-    if (!g.editable || s.globalBusy || s.loading || s.denied || !globalDefaultsDirty(s)) return;
-    const draft = s.globalDraft || { provider_id: g.provider_id, fallback_provider_id: g.fallback_provider_id };
-    if (draft.provider_id && draft.fallback_provider_id === draft.provider_id) {
+    /* 全局默认 / 后台思考强度 / 温度卡共用同一个保存接口，合并判断是否有未保存改动。 */
+    if (!g.editable || s.globalBusy || s.loading || s.denied) return;
+    if (!globalDefaultsDirty(s) && !temperatureDirty(s) && !reasoningPolicyDirty(s)) return;
+    const draft = s.globalDraft || makeGlobalDraft(g);
+    if (!supportsFallbackChain(s) && draft.provider_id && draft.fallback_provider_id === draft.provider_id) {
       s.globalBad = true;
       s.globalNotice = "全局备用模型不能与全局主模型相同，请更换备用模型或清空。";
       render();
@@ -1117,7 +3218,13 @@ window.CompanionModelsPage = (() => {
     try {
       const result = await api("POST", taskPath + "/defaults", {
         provider_id: draft.provider_id,
-        fallback_provider_id: draft.fallback_provider_id,
+        ...(supportsFallbackChain(s)
+          ? {fallback_provider_ids: routeBackups(draft.fallback_provider_id, draft.provider_id)}
+          : {fallback_provider_id: draft.fallback_provider_id}),
+        /* 留空/无效一律按"沿用 Provider 默认"清除，避免把 NaN 送进配置。 */
+        conversation_temperature: temperatureDraft(draft.conversation_temperature) ?? "",
+        background_temperature_locked: Boolean(draft.background_temperature_locked),
+        background_reasoning_policy: normalizeReasoningPolicy(draft.background_reasoning_policy),
       }, TASK_CONFIG_TIMEOUT_MS);
       if (!current(ticket, s)) return;
       if (result?.global_defaults && s.status) s.status.global_defaults = result.global_defaults;
@@ -1127,7 +3234,7 @@ window.CompanionModelsPage = (() => {
       const notes = [result?.restart_required
         ? "陪伴通用模型已保存；当前插件正在运行，重启插件后新全局默认将完全生效。"
         : "陪伴通用模型已保存，所有保持「跟随上级」的任务将采用新的全局默认。"];
-      if (result?.fallback_cleared_duplicate) notes.push("全局备用与主模型重复，已自动清空全局备用。");
+      if (result?.fallback_cleared_duplicate) notes.push("已从备用列表移除当前主模型。");
       s.globalNotice = notes.join(" ");
       try {
         const fresh = await api("GET", taskPath, { layer: s.layer || "role" }, TASK_CONFIG_TIMEOUT_MS);
@@ -1156,14 +3263,39 @@ window.CompanionModelsPage = (() => {
     return { provider: "__keep__", fallback: "__keep__" };
   };
   function assign(s, providerId) { const kinds = selected(s); if (!providerId || !kinds.length) return;
-    const skipped = []; let changed = 0;
+    if (providerId === "__inherit__") { restoreRouteInherit(s, kinds, ["provider"]); return; }
+    const skipped = [], clearedStale = [], shadowed = [];
+    const loaded = loadedProviderIds(s);
+    const clearStale = s.clearStaleFallback !== false;
+    let changed = 0;
     for (const kind of kinds) { const task = taskOf(s, kind), draft = s.drafts.get(kind); if (!task || !draft || draft.pending || draft.stale) continue;
-      if (!providerSupportsTask(task, s.status.providers.find(p => p.id === providerId))) { skipped.push(taskName(kind).label); continue; }
-      if (draft.values.provider === providerId && !draft.inherited.provider) continue;
-      draft.inherited.provider = false; draft.values.provider = providerId; draft.touched = true; fitLimit(s, task, draft); changed++; }
-    s.bad = skipped.length > 0;
-    s.notice = changed ? `已把 ${changed} 项任务指派给 ${providerId}${skipped.length ? `；${skipped.length} 项能力不符已跳过：${skipped.join("、")}` : ""}。记得保存。`
-      : (skipped.length ? `没有任务被改动；能力不符：${skipped.join("、")}。` : "没有任务被改动。");
+      if (!providerSupportsTask(task, s.status.providers.find(p => p.id === providerId))) { skipped.push(`${taskName(kind).label}（能力不符）`); continue; }
+      let taskChanged = false;
+      if (draft.values.provider !== providerId || draft.inherited.provider) {
+        draft.inherited.provider = false; draft.values.provider = providerId; taskChanged = true;
+      }
+      if (clearStale) {
+        const curFbList = fallbackList(rowFallback(task, draft));
+        const nextFbList = curFbList.filter(id => loaded.has(id) && id !== providerId);
+        if (nextFbList.length !== curFbList.length) {
+          draft.inherited.fallback = false; draft.values.fallback = fallbackText(nextFbList);
+          if (task.fields.fallback?.cleared || task.fields.fallback?.replaced) draft.chosen.fallback = true;
+          clearedStale.push(taskName(kind).label);
+          taskChanged = true;
+        }
+      }
+      if (s.layer === "role" && Array.isArray(task.shadowed_windows) && task.shadowed_windows.length) {
+        shadowed.push(taskName(kind).label);
+      }
+      if (taskChanged) { draft.touched = true; fitLimit(s, task, draft); changed++; }
+    }
+    const notes = [];
+    if (changed) notes.push(`已把 ${changed} 项任务指派给 ${providerId}`);
+    if (clearedStale.length) notes.push(`同时清理了 ${clearedStale.length} 项指向失效或冲突模型的备用设置（${clearedStale.join("、")}）`);
+    if (skipped.length) notes.push(`${skipped.length} 项已跳过：${skipped.join("、")}`);
+    if (shadowed.length) notes.push(`提示：${shadowed.join("、")} 在具体会话层存在覆盖，对应会话将继续优先使用会话覆盖值`);
+    s.bad = skipped.length > 0 && changed === 0;
+    s.notice = notes.length ? `${notes.join("；")}。${changed ? "记得保存。" : ""}` : "没有任务被改动。";
     render(); }
   function assignFallback(s, choice) { const kinds = selected(s); if (!choice || !kinds.length) return;
     const skipped = [], providerObj = !choice.startsWith("__") ? s.status.providers.find(p => p.id === choice) : null;
@@ -1215,6 +3347,93 @@ window.CompanionModelsPage = (() => {
     for (const kind of kinds) { const task = taskOf(s, kind), draft = s.drafts.get(kind); if (!task || !draft || draft.pending) continue;
       s.drafts.set(kind, newDraft(task)); count++; }
     s.bad = false; s.notice = count ? `已放弃 ${count} 项任务的草稿。` : '没有可放弃的草稿。'; render(); }
+  function restoreRouteInherit(s, kinds, routeFields = ["provider", "fallback"], { silent = false } = {}) {
+    let count = 0;
+    const blocked = [], changedKinds = [];
+    let lastFitNotice = "";
+    const fieldsToReset = Array.isArray(routeFields) && routeFields.length ? routeFields : ["provider", "fallback"];
+    for (const kind of kinds) {
+      const task = taskOf(s, kind), draft = s.drafts.get(kind);
+      if (!task || !draft || draft.pending || draft.stale || coreReply(task)) continue;
+      const allowed = fieldsToReset.filter(name => taskFields(task).includes(name));
+      if (!allowed.length) continue;
+      if (allowed.includes("provider")) {
+        const blockedParent = unfollowableParent(s, task);
+        if (blockedParent) {
+          blocked.push(`${taskName(kind).label}（${blockedParent.inherited_value ? "上级模型不可用" : "上级主模型为空"}）`);
+          continue;
+        }
+      }
+      if (allowed.every(name => draft.inherited[name])) continue;
+      for (const name of allowed) {
+        draft.inherited[name] = true;
+        delete draft.chosen[name];
+      }
+      draft.touched = true;
+      const adjusted = fitLimit(s, task, draft);
+      if (adjusted) lastFitNotice = limitNotice(task, draft, adjusted);
+      changedKinds.push(kind);
+      count++;
+    }
+    if (!silent) {
+      const label = fieldsToReset.length === 1 && fieldsToReset[0] === "provider"
+        ? "主模型" : fieldsToReset.length === 1 && fieldsToReset[0] === "fallback" ? "备用模型" : "主/备模型";
+      s.bad = blocked.length > 0 && count === 0;
+      const baseMsg = count
+        ? `已将 ${count} 项任务的${label}改回跟随上级（保留自定义提示词与参数），保存后生效。`
+        : "没有需要恢复跟随上级的任务路由。";
+      const extra = [
+        blocked.length ? `${blocked.length} 项已跳过：${blocked.join("、")}。` : "",
+        lastFitNotice,
+      ].filter(Boolean).join(" ");
+      s.notice = extra ? `${baseMsg} ${extra}` : baseMsg;
+      render();
+    }
+    return { count, blocked, changedKinds };
+  }
+  async function applyFollowMatrix(s) {
+    if (s.busy || s.loading || s.denied) return;
+    const { toFollow, toPin } = followMatrixChanges(s);
+    if (!toFollow.length && !toPin.length) {
+      s.followMatrixOpen = false; s.followMatrixDraft = {};
+      s.bad = false; s.notice = "跟随任务配置没有变化。";
+      render(); return;
+    }
+    const followRes = restoreRouteInherit(s, toFollow, ["provider", "fallback"], { silent: true });
+    const pinnedKinds = [];
+    for (const kind of toPin) {
+      const task = taskOf(s, kind), draft = s.drafts.get(kind);
+      if (!task || !draft || draft.pending || draft.stale || coreReply(task)) continue;
+      const currentPrimary = providerFor(task, draft);
+      if (!currentPrimary) continue;
+      draft.inherited.provider = false;
+      draft.values.provider = currentPrimary;
+      draft.touched = true;
+      fitLimit(s, task, draft);
+      pinnedKinds.push(kind);
+    }
+    const saveKinds = [...followRes.changedKinds, ...pinnedKinds];
+    if (!saveKinds.length) {
+      s.bad = followRes.blocked.length > 0;
+      s.notice = followRes.blocked.length
+        ? `未调整，${followRes.blocked.length} 项已跳过：${followRes.blocked.join("、")}。`
+        : "没有可保存的跟随路由改动。";
+      render(); return;
+    }
+    await saveTasks(s, saveKinds);
+    const stillDirty = saveKinds.some(kind => {
+      const t = taskOf(s, kind), d = s.drafts.get(kind);
+      return t && d && (d.pending || dirty(t, d));
+    });
+    if (!stillDirty) {
+      s.followMatrixOpen = false;
+      s.followMatrixDraft = {};
+      if (followRes.blocked.length) {
+        s.notice = `${s.notice} ${followRes.blocked.length} 项已跳过：${followRes.blocked.join("、")}。`;
+      }
+      render();
+    }
+  }
   function restoreInherit(s, kinds) { let count = 0; const blocked = [];
     for (const kind of kinds) { const task = taskOf(s, kind), draft = s.drafts.get(kind); if (!task || !draft || draft.pending) continue;
       /* Same guard as the per-field entry points: a blank parent provider keeps
@@ -1237,42 +3456,131 @@ window.CompanionModelsPage = (() => {
     const list = visible(s);
     const idx = list.findIndex(item => item.kind === s.expanded);
     const next = list[idx + delta];
-    if (next) { s.expanded = next.kind; render(); }
+    if (next) {
+      closeFallbackPopover(s, { restoreFocus: false, silent: true });
+      s.expanded = next.kind;
+      render();
+    }
   }
   /* ---------- functional events ---------- */
   function fnInput(event) { const s = state; if (!s || s.busy || s.loading || s.denied) return; const target = event.target;
+    if (target.matches("[data-fb-pop-search]")) {
+      if (!s.fbPop) return;
+      if (event.type === "change" && target.value === (s.fbPop.query || "")) return;
+      s.fbPop.query = target.value;
+      s.fbPop.activeIndex = 0;
+      if (useLiveDom() && patchFbPopoverInPlace(s)) return;
+      const selStart = typeof target.selectionStart === "number" ? target.selectionStart : target.value.length;
+      const selEnd = typeof target.selectionEnd === "number" ? target.selectionEnd : selStart;
+      render();
+      const next = root.querySelector("[data-fb-pop-search]");
+      if (next) { next.focus(); try { next.setSelectionRange(selStart, selEnd); } catch {} }
+      return;
+    }
+    if (target.matches("[data-fb-pop-source]")) {
+      if (event.type !== "change" || !s.fbPop) return;
+      s.fbPop.source = target.value;
+      s.fbPop.activeIndex = 0;
+      if (useLiveDom() && patchFbPopoverInPlace(s)) return;
+      render();
+      root.querySelector("[data-fb-pop-source]")?.focus();
+      return;
+    }
+    if (target.matches("[data-fallback-add]")) {
+      if (event.type === "change") fallbackChainInput(s, target, "add", target.value);
+      return;
+    }
     /* The policy pane owns toggles and selects, so it gets every input event. */
     if (s.sub === "pol") { event.type === "change" ? ruleChange(s, event) : ruleInput(s, event); return; }
-    if (target.matches("[data-global-default-field]")) {
+    if (target.matches("[data-temp-range]")) {
       if (s.globalBusy) return;
       const g = globalDefaultsInfo(s);
-      s.globalDraft ||= { provider_id: g.provider_id, fallback_provider_id: g.fallback_provider_id };
-      s.globalDraft[target.dataset.globalDefaultField] = target.value;
+      s.globalDraft ||= makeGlobalDraft(g);
+      s.globalDraft.conversation_temperature = String(target.value);
       s.globalNotice = ""; s.globalBad = false;
+      syncTemperatureInputs(s);
+      /* 松手（change）才重绘，拖动过程保持 DOM 不变。 */
+      if (event.type === "change") render();
+      return;
+    }
+    if (target.matches("[data-global-default-field]")) {
+      if (event.type !== "change" || s.globalBusy) return;
+      const g = globalDefaultsInfo(s);
+      s.globalDraft ||= makeGlobalDraft(g);
+      /* 开关读 checked，其余读 value：两者混用会把 false 写成字符串 "on"。 */
+      const field = target.dataset.globalDefaultField;
+      const isSwitch = field === "background_temperature_locked" || target.type === "checkbox";
+      s.globalDraft[field] = isSwitch
+        ? Boolean(target.checked)
+        : (field === "background_reasoning_policy" ? normalizeReasoningPolicy(target.value) : target.value);
+      s.globalNotice = ""; s.globalBad = false;
+      if (field === "conversation_temperature" && event.type === "input") { syncTemperatureInputs(s); return; }
+      if (field === "provider_id" && supportsFallbackChain(s) && target.value) {
+        const prevBackups = fallbackList(s.globalDraft.fallback_provider_id);
+        const nextBackups = routeBackups(prevBackups, target.value);
+        if (nextBackups.length !== prevBackups.length) {
+          s.globalDraft.fallback_provider_id = fallbackText(nextBackups);
+          s.globalNotice = "已从全局备用列表移除当前主模型。";
+        }
+      }
       render(); return;
     }
-    if (target.matches("[data-model-search]")) { s.query = target.value; render(); const next = root.querySelector("[data-model-search]");
-      if (next) { next.focus(); next.setSelectionRange(next.value.length, next.value.length); } return; }
+    if (target.matches("[data-follow-task]")) {
+      if (event.type !== "change") return;
+      const followKind = target.dataset.followTask;
+      s.followMatrixDraft ||= seedFollowMatrixDraft(s);
+      s.followMatrixDraft[followKind] = Boolean(target.checked);
+      render(); return;
+    }
+    if (target.matches("[data-follow-group-all]")) {
+      if (event.type !== "change") return;
+      const groupName = target.dataset.followGroupAll;
+      const entry = taskGroups(s).find(([name]) => name === groupName);
+      if (!entry) return;
+      s.followMatrixDraft ||= seedFollowMatrixDraft(s);
+      const nextChecked = Boolean(target.checked);
+      for (const [itemKind] of entry[1]) {
+        const task = taskOf(s, itemKind), draft = s.drafts.get(itemKind);
+        if (!task || coreReply(task) || !draft || draft.pending || draft.stale) continue;
+        if (nextChecked && unfollowableParent(s, task)) continue;
+        s.followMatrixDraft[itemKind] = nextChecked;
+      }
+      render(); return;
+    }
+    if (target.matches("[data-model-search]")) {
+      if (event.type === "change" && target.value === (s.query || "")) return;
+      const selStart = typeof target.selectionStart === "number" ? target.selectionStart : target.value.length;
+      const selEnd = typeof target.selectionEnd === "number" ? target.selectionEnd : selStart;
+      s.query = target.value; render();
+      const next = root.querySelector("[data-model-search]");
+      if (next) { next.focus(); try { next.setSelectionRange(selStart, selEnd); } catch {} } return;
+    }
     if (target.matches("[data-model-provider-filter]")) { if (event.type !== "change") return; s.providerFilter = target.value || null; render(); return; }
     if (target.matches("[data-model-slot]")) {
+      if (event.type !== "change") return;
       const slot = slotDraftOf(s, target.dataset.modelSlot);
       s.slotDraft[target.dataset.modelSlot] = { ...slot, provider: target.value || "__keep__" };
       render(); return;
     }
     if (target.matches("[data-model-slot-fallback]")) {
+      if (event.type !== "change") return;
       const slot = slotDraftOf(s, target.dataset.modelSlotFallback);
       s.slotDraft[target.dataset.modelSlotFallback] = { ...slot, fallback: target.value || "__keep__" };
       render(); return;
     }
-    if (target.matches("[data-model-assign]")) { assign(s, target.value); target.value = ""; return; }
-    if (target.matches("[data-model-assign-fallback]")) { assignFallback(s, target.value); target.value = ""; return; }
+    if (target.matches("[data-stale-from]")) { if (event.type !== "change") return; s.staleFrom = target.value; render(); return; }
+    if (target.matches("[data-stale-to]")) { if (event.type !== "change") return; s.staleTo = target.value; render(); return; }
+    if (target.matches("[data-model-clear-stale-fb]")) { s.clearStaleFallback = Boolean(target.checked); return; }
+    if (target.matches("[data-model-assign]")) { if (event.type !== "change") return; assign(s, target.value); target.value = ""; return; }
+    if (target.matches("[data-model-assign-fallback]")) { if (event.type !== "change") return; assignFallback(s, target.value); target.value = ""; return; }
     const kind = target.dataset.modelKind;
     if (!kind) return;
     const inheritName = target.dataset.modelInherit;
-    if (inheritName) { setFieldInherit(s, kind, inheritName, Boolean(target.checked)); return; }
+    if (inheritName) { if (event.type !== "change") return; setFieldInherit(s, kind, inheritName, Boolean(target.checked)); return; }
     const name = target.dataset.modelField; if (!name || !fields.includes(name)) return;
     const draft = s.drafts.get(kind), task = taskOf(s, kind); if (!draft || !task || draft.pending) return;
     if (!taskFields(task).includes(name)) return;
+    if ((name === "provider" || name === "fallback") && event.type !== "change") return;
     if (name === "provider" && target.value === "__inherit__") {
       setFieldInherit(s, kind, "provider", true); return;
     }
@@ -1288,41 +3596,164 @@ window.CompanionModelsPage = (() => {
     if (adjusted) { s.notice = limitNotice(task, draft, adjusted); s.bad = false; }
     draft.touched = true;
     if (event.type === "change") {
-      if (deferChangeRender && ["prompt", "timeout_seconds", "max_output_tokens"].includes(name)) {
-        deferredRenderPending = true;
+      if (["prompt", "timeout_seconds", "max_output_tokens"].includes(name)) {
         syncInput(kind);
+        renderAfterChange();
       } else {
         render();
       }
     } else syncInput(kind); }
   function fnClick(event) { const s = state; if (!s) return;
-    if (event.target.closest("[data-drawer-close]")) { s.drawer = null; render(); return; }
-    if (event.target.closest("[data-inspector-close]")) { s.expanded = null; render(); return; }
+    const popOpen = event.target.closest("[data-fb-pop-open]");
+    if (popOpen) {
+      const popKey = popOpen.dataset.fbPopOpen || "";
+      if (!popKey) return;
+      const mode = popOpen.dataset.fbPopMode === "ensure" ? "ensure" : "toggle";
+      openFallbackPopover(s, popKey, { mode });
+      return;
+    }
+    if (event.target.closest("[data-fb-pop-close]")) {
+      closeFallbackPopover(s, { restoreFocus: true });
+      return;
+    }
+    if (event.target.closest("[data-fb-pop-search-clear]")) {
+      if (!s.fbPop) return;
+      s.fbPop.query = "";
+      s.fbPop.activeIndex = 0;
+      if (useLiveDom() && patchFbPopoverInPlace(s)) return;
+      render();
+      root.querySelector?.("[data-fb-pop-search]")?.focus?.();
+      return;
+    }
+    const popToggle = event.target.closest("[data-fb-pop-toggle]");
+    if (popToggle) {
+      fallbackChainInput(s, popToggle, "toggle", popToggle.dataset.fbPopToggle, s.fbPop?.key || "", { fromPopover: true });
+      return;
+    }
+    const backupAction = event.target.closest("[data-fallback-chain-action]");
+    if (backupAction) { fallbackChainInput(s, backupAction, backupAction.dataset.fallbackChainAction, backupAction.dataset.fallbackChainIndex); return; }
+    if (s.fbPop && !event.target.closest("[data-fb-picker]") && !event.target.closest("[data-fb-popover]")) {
+      const labelEl = event.target.closest("label[for]");
+      const labelFor = labelEl?.htmlFor || labelEl?.getAttribute?.("for") || "";
+      const openTrigger = findFbTriggerEl(s.fbPop.key);
+      if (labelFor && openTrigger && openTrigger.id === labelFor) return;
+      closeFallbackPopover(s, { restoreFocus: false, silent: true });
+      if (!event.target.closest("button, a, input, select, textarea, label, [data-model-open], [data-provider-pill]")) {
+        if (!useLiveDom()) render();
+        return;
+      }
+    }
+    if (event.target.closest("[data-drawer-close]")) { clearTransientOverlays(s, { drawer: true, fbPop: true }); render(); return; }
+    if (event.target.closest("[data-inspector-close]")) { clearTransientOverlays(s, { drawer: false, expanded: true, fbPop: true }); render(); return; }
     const step = event.target.closest("[data-inspector-step]");
     if (step) { stepInspector(s, Number(step.dataset.inspectorStep) || 0); return; }
     const openPol = event.target.closest("[data-open-policy]");
-    if (openPol) { s.pol = openPol.dataset.openPolicy; s.sub = "pol"; s.expanded = null; s.drawer = null; render(); return; }
+    if (openPol) { clearTransientOverlays(s, { drawer: true, expanded: true, fbPop: true }); s.pol = openPol.dataset.openPolicy; normalizePolicyMode(s); s.sub = "pol"; render(); return; }
     const pill = event.target.closest("[data-provider-pill]");
-    if (pill) { s.expanded = null; s.drawer = s.drawer === pill.dataset.providerPill ? null : pill.dataset.providerPill; render(); return; }
+    if (pill) { closeFallbackPopover(s, { restoreFocus: false, silent: true }); s.expanded = null; s.drawer = s.drawer === pill.dataset.providerPill ? null : pill.dataset.providerPill; render(); return; }
     const goto = event.target.closest("[data-drawer-goto]");
-    if (goto) { s.drawer = null; s.sub = "cfg"; s.view = "tasks"; s.providerFilter = goto.dataset.drawerGoto; render(); return; }
+    if (goto) { clearTransientOverlays(s, { drawer: true, fbPop: true }); s.sub = "cfg"; s.view = "tasks"; s.providerFilter = goto.dataset.drawerGoto; render(); return; }
     const sub = event.target.closest("[data-model-sub]");
-    if (sub) { s.sub = sub.dataset.modelSub === "map" ? "cfg" : sub.dataset.modelSub; s.expanded = null; render(); return; }
+    if (sub) { clearTransientOverlays(s, { drawer: false, expanded: true, fbPop: true }); s.sub = sub.dataset.modelSub === "map" ? "cfg" : sub.dataset.modelSub; if (s.sub === "pol") normalizePolicyMode(s); render(); return; }
     const layer = event.target.closest("[data-model-layer]");
     if (layer) {
+      if (s.staleBusy) return;
       const selectedLayer = layer.dataset.modelLayer;
       if (selectedLayer === s.layer || selectedLayer === "window" && !windowAvailable) return;
       const pending = [...s.drafts.entries()].some(([kind, draft]) => draft.pending || taskOf(s, kind) && dirty(taskOf(s, kind), draft));
       if (pending) { s.bad = true; s.notice = "请先保存或放弃当前范围的改动，再切换配置作用域。"; render(); return; }
-      s.layer = selectedLayer; s.status = null; s.drafts.clear(); s.selection = []; s.expanded = null; s.drawer = null; refresh(); return;
+      clearTransientOverlays(s, { drawer: true, expanded: true, fbPop: true });
+      s.layer = selectedLayer; s.status = null; s.drafts.clear(); s.selection = []; s.followMatrixOpen = false; s.followMatrixDraft = {}; refresh(); return;
     }
     const policyMode = event.target.closest("[data-model-pm]");
-    if (policyMode) { s.pm = policyMode.dataset.modelPm; render(); return; }
+    if (policyMode) { closeFallbackPopover(s, { restoreFocus: false, silent: true }); s.pm = policyMode.dataset.modelPm; normalizePolicyMode(s); render(); return; }
+    if (event.target.closest("[data-stale-scan]")) { void scanStaleModels(s); return; }
+    if (event.target.closest("[data-stale-replace]")) { void replaceStaleModel(s); return; }
+    if (event.target.closest("[data-stale-banner-toggle]")) { toggleStaleBanner(s); return; }
+    if (event.target.closest("[data-stale-receipt-toggle]")) { s.staleReceiptOpen = !(s.staleReceiptOpen !== false); render(); return; }
+    const staleLocate = event.target.closest("[data-stale-locate]");
+    if (staleLocate) { focusTask(staleLocate.dataset.staleLocate, { openInspector: true }); return; }
+    const staleExtFocus = event.target.closest("[data-stale-ext-focus]");
+    if (staleExtFocus) {
+      window.CompanionNativeExtensionPanel?.focusField?.(
+        staleExtFocus.dataset.staleExtFocus,
+        staleExtFocus.dataset.staleExtField || "",
+        { onlyGroup: "" },
+      );
+      return;
+    }
     const topAction = event.target.closest("[data-model-action]")?.dataset.modelAction;
     if (topAction === "refresh") { refresh(); return; }
     if (s.sub === "pol") { ruleClick(s, event); return; }
     if (event.target.closest("[data-global-default-save]")) { void saveGlobalDefaults(s); return; }
-    if (event.target.closest("[data-global-default-reset]")) { syncGlobalDraft(s, true); s.globalNotice = ""; s.globalBad = false; render(); return; }
+    if (event.target.closest("[data-global-default-reset]")) {
+      const g = globalDefaultsInfo(s);
+      s.globalDraft ||= makeGlobalDraft(g);
+      s.globalDraft.provider_id = g.provider_id;
+      s.globalDraft.fallback_provider_id = g.fallback_provider_id;
+      s.globalNotice = ""; s.globalBad = false; render(); return;
+    }
+    /* 后台思考强度卡独立保存/重置：重置只恢复思考强度，不动全局默认与温度草稿。 */
+    if (event.target.closest("[data-reasoning-save]")) { void saveGlobalDefaults(s); return; }
+    if (event.target.closest("[data-reasoning-reset]")) {
+      const g = globalDefaultsInfo(s);
+      s.globalDraft ||= makeGlobalDraft(g);
+      s.globalDraft.background_reasoning_policy = g.background_reasoning_policy;
+      s.globalNotice = ""; s.globalBad = false; render(); return;
+    }
+    /* 温度卡自己的保存/重置：重置只丢弃温度改动，不动已选好的主/备用模型与思考强度。 */
+    if (event.target.closest("[data-temp-save]")) { void saveGlobalDefaults(s); return; }
+    if (event.target.closest("[data-temp-reset]")) {
+      const g = globalDefaultsInfo(s);
+      s.globalDraft ||= makeGlobalDraft(g);
+      s.globalDraft.conversation_temperature = g.conversation_temperature === null ? "" : String(g.conversation_temperature);
+      s.globalDraft.background_temperature_locked = g.background_temperature_locked;
+      s.globalNotice = ""; s.globalBad = false; render(); return;
+    }
+    /* 对话温度的开关只切换"要不要写这个键"，数值留在输入框里不丢。 */
+    if (event.target.closest("[data-conversation-temperature-switch]")) {
+      const g = globalDefaultsInfo(s);
+      s.globalDraft ||= makeGlobalDraft(g);
+      if (event.target.checked) {
+        const kept = s.globalDraft.conversation_temperature == null ? "" : String(s.globalDraft.conversation_temperature);
+        s.globalDraft.conversation_temperature = temperatureDraft(kept) === null ? "0.75" : kept;
+      } else {
+        s.globalDraft.conversation_temperature = "";
+      }
+      render(); return;
+    }
+    if (event.target.closest("[data-follow-matrix-toggle]")) {
+      s.followMatrixOpen = !s.followMatrixOpen;
+      s.followMatrixDraft = s.followMatrixOpen ? seedFollowMatrixDraft(s) : {};
+      render(); return;
+    }
+    if (event.target.closest("[data-follow-matrix-cancel]")) {
+      s.followMatrixOpen = false; s.followMatrixDraft = {};
+      render(); return;
+    }
+    const followAllToggle = event.target.closest("[data-follow-matrix-all]");
+    if (followAllToggle) {
+      const nextChecked = followAllToggle.dataset.followMatrixAll === "1";
+      s.followMatrixDraft ||= seedFollowMatrixDraft(s);
+      for (const task of nonCoreTasks(s)) {
+        const draft = s.drafts.get(task.kind);
+        if (!draft || draft.pending || draft.stale) continue;
+        if (nextChecked && unfollowableParent(s, task)) continue;
+        s.followMatrixDraft[task.kind] = nextChecked;
+      }
+      render(); return;
+    }
+    if (event.target.closest("[data-follow-matrix-apply]")) { void applyFollowMatrix(s); return; }
+    if (event.target.closest("[data-global-follow-all]")) {
+      restoreRouteInherit(s, nonCoreTasks(s).map(task => task.kind));
+      return;
+    }
+    const rowFollow = event.target.closest("[data-model-route-follow]");
+    if (rowFollow) {
+      if (s.busy || s.loading || s.denied) return;
+      restoreRouteInherit(s, [rowFollow.dataset.modelRouteFollow]);
+      return;
+    }
     if (event.target.closest("[data-model-quick-toggle]")) {
       const opening = !s.quickOpen;
       s.quickOpen = opening;
@@ -1390,6 +3821,7 @@ window.CompanionModelsPage = (() => {
     /* Clicking any task opens its right-side Inspector Drawer cleanly. */
     const openTask = event.target.closest("[data-model-open]");
     if (openTask) { const kind = openTask.dataset.modelOpen, wasTaskList = s.sub === "cfg" && s.view === "tasks";
+      closeFallbackPopover(s, { restoreFocus: false, silent: true });
       s.sub = "cfg"; s.view = "tasks"; s.drawer = null; s.expanded = wasTaskList && s.expanded === kind ? null : kind; render();
       return; }
     const mapClear = event.target.closest("[data-map-clear]");
@@ -1414,6 +3846,7 @@ window.CompanionModelsPage = (() => {
     if (view) { s.view = view.dataset.modelView; render(); return; }
     const action = topAction; if (!action || s.busy) return;
     if (action === "clear-selection") { s.selection = []; s.rule.report = null; if (!syncSelectionInPlace(s)) render(); return; }
+    if (action === "inherit-route") { restoreRouteInherit(s, selected(s)); return; }
     if (action === "inherit") { restoreInherit(s, selected(s)); return; }
     if (action === "discard-all") { discard(s, selected(s).length ? selected(s) : snapshot(s).map(task => task.kind)); return; }
     if (action === "save-all") { const kinds = snapshot(s).map(task => task.kind); saveTasks(s, kinds); return; }
@@ -1527,6 +3960,8 @@ window.CompanionModelsPage = (() => {
     finally { v.catalogLoading = false; if (current(ticket, s)) render(); } }
 
   const ttsSelected = v => (v.catalog && v.catalog.items || []).find(item => item.id === v.editorId) || null;
+  // 同一 Provider 类型可以有多个模板（Breeze 云端 / 本地），用 type+variant 作为下拉值。
+  const ttsTemplateKey = template => `${template.type}::${template.variant || ""}`;
   function ttsValues(v, item) { if (!v.editorValues[item.id]) { const values = {};
       for (const field of item.fields) values[field.key] = field.secret ? "" : (field.value === null || field.value === undefined ? "" : field.value);
       values.enable = item.enable; v.editorValues[item.id] = values; }
@@ -1581,7 +4016,7 @@ window.CompanionModelsPage = (() => {
     if (item) v.editorId = item.id;
      const creating = v.creating;
      const templates = v.catalog.templates || [];
-     const createType = v.createDraft.type || (templates[0] && templates[0].type) || "";
+     const createKey = v.createDraft.key || (templates[0] ? ttsTemplateKey(templates[0]) : "");
      const fields = item && item.fields ? [...item.fields].sort((left, right) => ttsFieldRank(left) - ttsFieldRank(right)) : [];
      const values = item ? ttsValues(v, item) : null;
      const fieldGroups = [["connection", "连接与凭据"], ["voice", "模型与音色"], ["advanced", "高级参数"]];
@@ -1594,10 +4029,10 @@ window.CompanionModelsPage = (() => {
         <button type="button" class="button small" data-tts-create-toggle ${v.ttsBusy ? "disabled" : ""}>${creating ? "收起新建" : "+ 新建语音服务"}</button></div>
       ${creating ? `<div class="model-vcreate">
           <label class="model-fd"><span class="model-cap">提供商类型</span>
-            <select data-tts-type>${templates.map(template => `<option value="${esc(template.type)}" ${template.type === createType ? "selected" : ""}>${esc(template.label)}</option>`).join("")}</select></label>
+            <select data-tts-type>${templates.map(template => `<option value="${esc(ttsTemplateKey(template))}" ${ttsTemplateKey(template) === createKey ? "selected" : ""}>${esc(template.label)}</option>`).join("")}</select></label>
           <label class="model-fd"><span class="model-cap">服务标识 <em>字母、数字、点、下划线、冒号、短横线</em></span>
             <input data-tts-id value="${esc(v.createDraft.id)}" placeholder="例如 fishaudio-ja"></label>
-          <div class="model-editor-actions"><button type="button" class="button small primary" data-tts-create ${v.ttsBusy || !createType ? "disabled" : ""}>创建（默认停用）</button></div>
+          <div class="model-editor-actions"><button type="button" class="button small primary" data-tts-create ${v.ttsBusy || !createKey ? "disabled" : ""}>创建（默认停用）</button></div>
         </div>` : ""}
       ${items.length ? `<label class="model-fd"><span class="model-cap">编辑对象</span>
           <select data-tts-pick>${items.map(option => `<option value="${esc(option.id)}" ${option.id === (item && item.id) ? "selected" : ""}>${esc(option.id)} · ${esc(option.label)}${option.enable ? " · 已启用" : " · 停用"}${option.loaded ? "" : " · 未加载"}</option>`).join("")}</select></label>` : '<p class="model-empty">还没有可管理的语音服务。</p>'}
@@ -1615,14 +4050,18 @@ window.CompanionModelsPage = (() => {
     </div>`; }
 
   async function ttsCreate(s) { const v = s.voice; if (v.ttsBusy) return;
-    const providerType = v.createDraft.type || (v.catalog && v.catalog.templates && v.catalog.templates[0] && v.catalog.templates[0].type) || "";
+    const templates = v.catalog && v.catalog.templates || [];
+    const template = templates.find(item => ttsTemplateKey(item) === v.createDraft.key) || templates[0] || null;
+    const providerType = template ? template.type : "";
     const providerId = String(v.createDraft.id || "").trim();
-    if (!providerType || !providerId) { v.bad = true; v.notice = "先选择类型并填写服务标识。"; render(); return; }
+    if (!providerType || !providerId) { v.bad = true; v.notice = "先选择模板并填写服务标识。"; render(); return; }
     const ticket = version; v.ttsBusy = true; v.notice = "正在创建语音服务…"; render();
-    try { const data = await api("POST", path + "/tts/providers/create", {type: providerType, id: providerId}, 30000);
+    try { const body = {type: providerType, id: providerId};
+      if (template && template.variant) body.variant = template.variant;
+      const data = await api("POST", path + "/tts/providers/create", body, 30000);
       if (!current(ticket, s)) return;
       v.catalog = data; v.editorValues = {}; v.editorId = providerId; v.creating = false;
-      v.createDraft = { type: "", id: "" }; v.bad = false; v.notice = "语音服务已创建（默认停用），填写连接并启用。"; }
+      v.createDraft = { key: "", id: "" }; v.bad = false; v.notice = "语音服务已创建（默认停用），填写连接并启用。"; }
     catch (err) { if (!current(ticket, s)) return; v.bad = true; v.notice = fail(err, "语音服务创建未完成。"); }
     finally { v.ttsBusy = false; if (current(ticket, s)) render(); } }
 
@@ -1744,20 +4183,24 @@ window.CompanionModelsPage = (() => {
           ${v.pending ? '<button type="button" class="button" data-voice-retry>核对原保存结果</button>' : ""}
           ${v.stale ? '<button type="button" class="button" data-voice-rebase>核对后用当前版本保存</button>' : ""}</div></div>
       ${v.notice ? `<div class="model-notice ${v.bad ? "error" : ""}" role="status">${esc(v.notice)}</div>` : ""}</div>`; }
+  function voiceSyncSaveButton(v) {
+    const saveBtn = root?.querySelector?.("[data-voice-save]");
+    if (saveBtn) saveBtn.disabled = v.busy || v.loading || v.pending || v.stale || !voiceDirty(v);
+  }
   function voiceInput(s, event) { const v = s.voice; if (v.loading || v.busy) return; const t = event.target;
-    if (t.matches("[data-voice-provider]")) { if (!v.draft || v.pending) return; v.draft.bindings[voiceCurrent(v).k] = t.value; clearVoiceTest(v); render(); }
-    if (t.matches("[data-voice-channel]")) { if (!v.draft || v.pending) return;
+    if (t.matches("[data-voice-provider]")) { if (event.type !== "change" || !v.draft || v.pending) return; v.draft.bindings[voiceCurrent(v).k] = t.value; clearVoiceTest(v); render(); return; }
+    if (t.matches("[data-voice-channel]")) { if (event.type !== "change" || !v.draft || v.pending) return;
       const channel = t.dataset.voiceChannel; if (!v.draft.channels[channel]) v.draft.channels[channel] = {};
       const lang = t.dataset.voiceMatrixLang || voiceCurrent(v).k;
-      v.draft.channels[channel][lang] = t.value; clearVoiceTest(v); render(); }
-    if (t.matches("[data-voice-timeout]")) { if (!v.draft || v.pending) return; v.draft.timeout_seconds = t.valueAsNumber; if (event.type === "change") render(); }
+      v.draft.channels[channel][lang] = t.value; clearVoiceTest(v); render(); return; }
+    if (t.matches("[data-voice-timeout]")) { if (!v.draft || v.pending) return; v.draft.timeout_seconds = t.valueAsNumber; voiceSyncSaveButton(v); if (event.type === "change") renderAfterChange(); return; }
     if (t.matches("[data-tts-field]")) { const item = ttsSelected(v); if (!item || v.ttsBusy) return;
       const values = ttsValues(v, item), key = t.dataset.ttsField;
       values[key] = t.type === "checkbox" ? t.checked : (t.type === "number" && Number.isFinite(t.valueAsNumber) ? t.valueAsNumber : t.value);
-      if (event.type === "change") render(); return; }
+      if (event.type === "change") renderAfterChange(); return; }
     if (t.matches("[data-tts-enable]")) { const item = ttsSelected(v); if (!item || v.ttsBusy) return;
-      ttsValues(v, item).enable = t.checked; if (event.type === "change") render(); return; }
-    if (t.matches("[data-tts-type]")) { v.createDraft.type = t.value; render(); return; }
+      ttsValues(v, item).enable = t.checked; if (event.type === "change") renderAfterChange(); return; }
+    if (t.matches("[data-tts-type]")) { if (event.type !== "change") return; v.createDraft.key = t.value; render(); return; }
     if (t.matches("[data-tts-id]")) { v.createDraft.id = t.value; return; }
     if (t.matches("[data-tts-pick]")) { v.editorId = t.value; if (event.type === "change") render(); return; } }
   function voiceClick(s, event) { const v = s.voice, t = event.target;
@@ -1796,17 +4239,20 @@ window.CompanionModelsPage = (() => {
     ["tool_need", "判断能力需求", "只提供能力提示，不负责授权或发起工具"],
   ];
   const layaDraftFrom = data => ({enabled: !!data.enabled, mode: data.mode || "local",
+    astrbot_provider_id: data.astrbot_provider_id || "",
     request_format: data.request_format || "native", remote_model: data.remote_model || "",
     endpoint: data.endpoint || "", local_model_path: data.local_model_path || "",
     api_key: "", proxy: data.proxy || "", timeout_seconds: Number(data.timeout_seconds) || 20,
     followup_confidence_threshold: Math.max(0, Math.min(100, Number(data.followup_confidence_threshold) || 0)),
+    turn_intent_bundle_enabled: data.turn_intent_bundle_enabled === true,
     decision_fields: Object.fromEntries(LAYA_DECISION_FIELDS.map(([key]) => [key, data.decision_fields?.[key] !== false]))});
   const layaProxyValue = l => String(l.draft?.proxy ?? "").trim();
   const layaChanges = l => { const changes = {};
-    ["enabled", "mode", "request_format", "remote_model", "endpoint", "timeout_seconds", "local_model_path", "followup_confidence_threshold"].forEach(key => {
+    ["enabled", "mode", "astrbot_provider_id", "request_format", "remote_model", "endpoint", "timeout_seconds", "local_model_path", "followup_confidence_threshold", "turn_intent_bundle_enabled"].forEach(key => {
       const current = key === "request_format" ? l.data[key] || "native"
-        : key === "remote_model" || key === "local_model_path" ? l.data[key] || ""
+        : key === "remote_model" || key === "local_model_path" || key === "astrbot_provider_id" ? l.data[key] || ""
         : key === "followup_confidence_threshold" ? Math.max(0, Math.min(100, Number(l.data[key]) || 0))
+        : key === "turn_intent_bundle_enabled" ? l.data[key] === true
         : l.data[key];
       if (l.draft[key] !== current) changes[key] = l.draft[key]; });
     if (LAYA_DECISION_FIELDS.some(([key]) => l.draft.decision_fields[key] !== (l.data.decision_fields?.[key] !== false)))
@@ -1822,16 +4268,20 @@ window.CompanionModelsPage = (() => {
   const LAYA_PRESETS = {
     laya: {label: "Laya 官方", endpoint: "http://127.0.0.1:8000/v1/systemone", remote_model: "multilingual"},
     typesafe: {label: "TypeSafe Jev 官方", endpoint: "https://api.typesafe.ai/v1/systemone", remote_model: "jev-latest"},
+    gemini_decision: {label: "Google Gemini Decision 官方", endpoint: "https://generativelanguage.googleapis.com/v1beta/decisions", remote_model: "gemini-decision-1"},
   };
   function layaApplyPreset(s, name) { const l = s.laya, preset = LAYA_PRESETS[name];
     if (!preset || !l.draft || l.loading || l.busy) return;
     l.draft.endpoint = preset.endpoint; l.draft.remote_model = preset.remote_model; l.draft.request_format = "native";
-    l.bad = false; l.notice = `已填入「${preset.label}」的 SystemOne 地址与模型名，请填写 API Key 后保存。`; render(); }
+    const protoName = name === "gemini_decision" ? "Gemini Decision" : "SystemOne";
+    l.bad = false; l.notice = `已填入「${preset.label}」的 ${protoName} 地址与模型名，请填写 API Key 后保存。`; render(); }
   function layaProtocolAlert(l, mode) { const path = layaEndpointPath(l.draft?.endpoint);
     if (mode === "jev" && path.endsWith("/v1/systemone"))
       return '<div class="model-alert">当前接入方式是「OpenAI 兼容网关」，但地址以 <code>/v1/systemone</code> 结尾。TypeSafe 官方 Jev 请切换到「远程 HTTP 服务」；只有提供 <code>/v1/chat/completions</code> 的第三方中转才使用此方式。</div>';
     if (mode === "remote" && path.endsWith("/v1/chat/completions"))
       return '<div class="model-alert">当前接入方式是「远程 HTTP 服务」，但地址以 <code>/v1/chat/completions</code> 结尾。请改为 <code>/v1/systemone</code>，或切换到「OpenAI 兼容网关」；后端会拒绝这种跨协议配置。</div>';
+    if (mode === "gemini_decision" && (path.endsWith("/v1/systemone") || path.endsWith("/v1/chat/completions")))
+      return '<div class="model-alert">当前接入方式是「Google Gemini Decision (gemini-decision-1)」，协议路径为 <code>/v1beta/decisions</code>，不能填写 <code>/v1/systemone</code> 或 <code>/v1/chat/completions</code>。</div>';
     return ""; }
   const isGroupLaya = s => s?.status?.scope_kind === "group" || s?.laya?.logsScopeKind === "group" || s?.laya?.logsUnavailable === true;
   const layaLogsParams = s => (isGroupLaya(s) ? undefined : {scope: s?.laya?.logsScope || "all"});
@@ -1916,7 +4366,7 @@ window.CompanionModelsPage = (() => {
       l.notice = "本地 Laya 无法测试：当前 AstrBot Python 的 PyTorch 不支持 CUDA。请安装 CUDA 版 PyTorch 并重启，或切换到远程 HTTP 服务。";
       render(); return;
     }
-    const ticket = version; l.busy = true; l.test = {status: "testing"}; l.notice = l.data.mode === "local" ? "正在调用官方 Router；首次测试会自动下载检查点…" : l.data.mode === "jev" ? "正在调用 OpenAI 兼容网关…" : l.data.mode === "workers_ai" ? "正在调用 Cloudflare Workers AI…" : "正在调用官方 SystemOne HTTP 接口…"; render();
+    const ticket = version; l.busy = true; l.test = {status: "testing"}; l.notice = l.data.mode === "astrbot" ? "正在通过 AstrBot 判断提供商执行测试…" : l.data.mode === "local" ? "正在调用官方 Router；首次测试会自动下载检查点…" : l.data.mode === "jev" ? "正在调用 OpenAI 兼容网关…" : l.data.mode === "workers_ai" ? "正在调用 Cloudflare Workers AI…" : l.data.mode === "gemini_decision" ? "正在调用 Google Gemini Decision 接口…" : "正在调用官方 SystemOne HTTP 接口…"; render();
     try { const result = await api("POST", path + "/laya/test", {}, 600000); if (!current(ticket, s)) return;
       if (result?.status === "failed") {
         l.test = result; l.bad = true; l.notice = layaErrorText(result, "Laya 连接测试未完成。");
@@ -1991,7 +4441,7 @@ window.CompanionModelsPage = (() => {
     const wb = pricingWorkbench();
     s.pricing ||= wb?.createState?.() || {loaded: false, loading: false, busy: false, data: null, draft: null};
     return {
-      state: s, p: s.pricing, path, api, render,
+      state: s, p: s.pricing, path, api, render, renderAfterChange,
       isCurrent: ticket => current(ticket, s), ticket: () => version, root: () => root, fail,
     };
   }
@@ -2073,7 +4523,27 @@ window.CompanionModelsPage = (() => {
     const pythonPath = layaSanitizeCommand(l.data.python_executable || "未知");
     const cachePath = layaSanitizeCommand(l.data.model_cache_path || "由 Hugging Face 默认配置决定");
     let eyebrow = "官方依赖与权重缓存", title = "本地安装命令与环境路径", summary = "Python 环境与权重缓存 · 首次本地推理自动拉取权重", countText = "1 条命令", body = "";
-    if (mode === "workers_ai") {
+    if (mode === "astrbot") {
+      eyebrow = "宿主原生复用";
+      title = "AstrBot 判断提供商";
+      summary = "直接复用 AstrBot 已配置的提供商与鉴权，无需重复填写地址与 API Key";
+      countText = "接入说明";
+      body = `<p class="model-note">选择「AstrBot 判断提供商」后，Laya 会直接调用 AstrBot 自身管理的模型提供方来执行群聊语义判断，无需单独填写服务端地址、代理或 API Key；判断失败只影响本轮判断，不会阻塞正常回复。</p>
+        <div class="model-laya-envbar">
+          <div class="model-state">默认提供商：<code>${esc(l.data.astrbot_decision?.default_provider_id || "跟随 AstrBot 当前默认")}</code> · 已识别候选提供商：<code>${(l.data.astrbot_decision?.providers || []).length}</code> 个</div>
+          <div class="model-state">如需新增或修改提供商凭据，请前往 AstrBot 管理面板 → 模型提供商，完成后返回此页点击刷新。</div>
+        </div>`;
+    } else if (mode === "gemini_decision") {
+      eyebrow = "Google 原生判断服务";
+      title = "Google Gemini Decision (gemini-decision-1)";
+      summary = "/v1beta/decisions 协议、鉴权头自动切换与原生图片多模态判断说明";
+      countText = "接口说明";
+      body = `<p class="model-note">Google Gemini Decision 使用原生 <code>/v1beta/decisions</code> 接口，支持 <code>choice</code>、<code>noul</code>（布尔概率）与 <code>score</code>（分档评分），零输出 Token 消耗，且支持直接传入内联 base64 图片执行高速群聊图片预审。官方域名 <code>generativelanguage.googleapis.com</code> 自动携带 <code>x-goog-api-key</code>，自定义中转或 OpenRouter 地址自动切换为 <code>Authorization: Bearer</code>。</p>
+        <div class="model-laya-envbar">
+          <div class="model-state">判断模型：<code>${esc(l.data.default_model || "gemini-decision-1")}</code> · 请求路径：<code>/v1beta/decisions</code> · 请求体：<code>{"model": ..., "input": ..., "questions": {...}}</code></div>
+          <div class="model-state">留空服务地址时默认直连 Google 官方端点；需要代理出口时可在上方填写仅对 Laya 生效的代理地址。</div>
+        </div>`;
+    } else if (mode === "workers_ai") {
       eyebrow = "外部判断服务";
       title = "Cloudflare Workers AI";
       summary = "请求体外壳、模型标识与每日免费神经元额度说明";
@@ -2171,8 +4641,41 @@ window.CompanionModelsPage = (() => {
     if (l.logsUnavailable) return '<p class="model-laya-history-empty">当前群聊的近期决策记录暂不能按会话汇总；全局 Laya 配置仍可在此管理。</p>';
     if (!events.length) return '<p class="model-laya-history-empty">暂无 Laya 调用记录。</p>';
     const labels = {ok: "成功", skipped: "跳过", failed: "失败"},
-      sources = {conversation: "实际对话", dashboard_preview: "页面预览", probe: "连接测试",
-        role_intervention: "角色维护路由", private_debounce: "私聊补话判断"};
+      sources = {
+        conversation: "实际对话",
+        dashboard_preview: "页面预览",
+        probe: "连接测试",
+        dry_run: "试测沙盒",
+        role_intervention: "角色维护路由",
+        private_debounce: "私聊补话判断",
+        private_reply_decision: "私聊接话判断",
+        harassment_guard: "防骚扰语义分诊",
+        harassment_triage: "防骚扰边界语义分诊",
+        image_review_gate: "图片多模态预审",
+        proactive_judge_prescreen: "主动开场预筛",
+        proactive_cadence: "主动联系节奏",
+        qq_pre_reply_reaction: "QQ 预回应选表情",
+        private_closing: "私聊自然收尾",
+        followup_guard: "追发语义判断",
+        group_repeat: "群复读玩梗判断",
+        group_admission: "群聊准入复核",
+        group_wakeup_review: "群聊提问与兴趣复核",
+        expression_style_preseal: "表达风格预判",
+        passive_cadence: "日常防单调节奏",
+        multimodal_gate: "多模态触发门控",
+        state_background_gate: "后台状态维护预筛",
+        qzone_gate: "QQ 空间动态分流",
+        poke: "戳一戳智能决策",
+        poke_decision: "戳一戳智能决策",
+        poke_action: "戳一戳动作选择",
+        poke_context_gate: "戳一戳语境门控",
+        turn_intent_bundle: "单次意图汇总加速",
+        dsh_completion: "DSH 任务完成判断",
+        recall_gate: "记忆召回门控",
+        "memory_companion.recall_gate": "记忆召回门控（外部记忆插件）",
+        external_plugin: "跨插件语义总线",
+        laya_gate: "通用 Laya 门控",
+      };
     const diagnostic = (label, value, empty) => `<div><small>${label}</small><code>${value == null ? empty : esc(JSON.stringify(value, null, 2))}</code></div>`;
     return `<ol class="model-laya-history">${events.map(event => {
       const detail = event.decision ? JSON.stringify(event.decision, null, 2) : event.reason || event.reason_code || "无附加信息";
@@ -2184,7 +4687,7 @@ window.CompanionModelsPage = (() => {
       const diagnostics = hasDiagnostics
         ? `<div class="model-laya-diagnostics">${diagnostic("模型输入 · state 与分类问题", event.request, "未记录请求")}${diagnostic("模型原始响应", event.response, "未收到模型响应")}${diagnostic("处理结果 · 合同解析、范围修正与实际应用", event.processing, "未记录处理过程")}</div>`
         : '<small>该记录生成于详细诊断字段启用前。</small>';
-      const sourceLabel = sources[event.source] || event.source || "未知来源";
+      const sourceLabel = sources[event.source] || window.CompanionLayaControlCenter?.sourceLabel?.(event.source) || event.source || "未知来源";
       const scopeLabel = layaScopeLabel(event);
       const metaParts = [scopeLabel, scopeLabel === sourceLabel ? "" : sourceLabel, event.mode].filter(Boolean);
       const action = event.decision && typeof event.decision === "object" && event.decision.action ? String(event.decision.action) : "";
@@ -2230,35 +4733,70 @@ window.CompanionModelsPage = (() => {
     const dirty = layaDirty(l), installed = l.data.package_installed, mode = l.draft?.mode || l.data.mode;
     const fmt = l.draft?.request_format || l.data.request_format;
     const disabled = l.loading || l.busy;
+    const astrbotDecision = l.data.astrbot_decision || null;
+    const astrbotSupported = astrbotDecision?.supported === true || mode === "astrbot";
+    const astrbotProviders = Array.isArray(astrbotDecision?.providers) ? astrbotDecision.providers : [];
+    const astrbotDefaultId = astrbotDecision?.default_provider_id || "";
+    const selectedAstrbotId = l.draft?.astrbot_provider_id || "";
+    const astrbotMissing = Boolean(selectedAstrbotId && astrbotProviders.length && !astrbotProviders.some(p => p.id === selectedAstrbotId));
     const gpuUnavailable = mode === "local" && l.data.local_runtime_state === "gpu_unavailable";
     const modeKpi = gpuUnavailable ? "CUDA 不可用"
+      : mode === "astrbot" ? "AstrBot 判断提供商"
       : mode === "local" ? (installed ? `本地 Python${l.data.package_version ? " " + l.data.package_version : ""}` : "本地 Python · 待安装")
       : mode === "remote" ? (fmt === "cloudflare" ? "远程 HTTP · Workers AI" : "远程 HTTP · SystemOne")
-      : mode === "jev" ? "OpenAI 兼容网关" : "Cloudflare Workers AI";
+      : mode === "jev" ? "OpenAI 兼容网关"
+      : mode === "gemini_decision" ? "Google Gemini Decision"
+      : "Cloudflare Workers AI";
     /* 三段式：用途 / 留空=直连 / 示例，旁边再给一个一眼可见的状态徽章。 */
     const proxyHint = "可选，仅 Laya 判断请求使用；留空表示直连；示例 http://127.0.0.1:7890";
     const proxyBadge = layaProxyValue(l)
       ? '<span class="model-pill ok">经代理</span>' : '<span class="model-pill">直连</span>';
-    const activeModelKpi = mode === "local"
-      ? (l.data.local_model_path ? "自定义检查点" : (l.data.default_model || "multilingual"))
-      : (String(l.draft?.remote_model || l.data.remote_model || l.data.default_model || (mode === "jev" ? "jev-latest" : mode === "workers_ai" ? "@cf/cloudflare/clef" : "multilingual")).trim());
-    const activeModelLabel = mode === "local"
-      ? (l.data.model_cache_ready ? "当前生效模型 · 已缓存" : "当前生效模型 · 首次调用下载")
-      : "当前生效模型";
+    const activeAstrbotObj = astrbotProviders.find(p => p.id === (selectedAstrbotId || astrbotDefaultId));
+    const activeModelKpi = mode === "astrbot"
+      ? (activeAstrbotObj ? (activeAstrbotObj.model || activeAstrbotObj.id) : (selectedAstrbotId || astrbotDefaultId || "跟随 AstrBot 默认"))
+      : mode === "local"
+        ? (l.data.local_model_path ? "自定义检查点" : (l.data.default_model || "multilingual"))
+        : (String(l.draft?.remote_model || l.data.remote_model || l.data.default_model || (mode === "jev" ? "jev-latest" : mode === "workers_ai" ? "@cf/cloudflare/clef" : mode === "gemini_decision" ? "gemini-decision-1" : "multilingual")).trim());
+    const activeModelLabel = mode === "astrbot"
+      ? (selectedAstrbotId ? "已选 AstrBot 提供商" : "跟随 AstrBot 默认提供商")
+      : mode === "local"
+        ? (l.data.model_cache_ready ? "当前生效模型 · 已缓存" : "当前生效模型 · 首次调用下载")
+        : "当前生效模型";
     const perfKpi = layaRecentPerf(l);
     const torchText = [l.data.torch_version, l.data.cuda_version ? `CUDA ${l.data.cuda_version}` : "无 CUDA"]
       .filter(Boolean).join(" · ");
     const enabledNow = Boolean(l.draft?.enabled);
+    const modeOptions = [
+      ...(astrbotSupported ? [["astrbot", "AstrBot 判断提供商（推荐）"]] : []),
+      ["local", "本地 Python 包"],
+      ["remote", "远程 HTTP 服务"],
+      ["jev", "OpenAI 兼容网关"],
+      ["workers_ai", "Cloudflare Workers AI"],
+      ["gemini_decision", "Google Gemini Decision (gemini-decision-1)"],
+    ];
+    const astrbotProviderOptions = [
+      ["", astrbotDefaultId ? `跟随 AstrBot 默认提供商（当前：${astrbotDefaultId}）` : "跟随 AstrBot 默认提供商"],
+      ...astrbotProviders.map(p => [p.id, `${p.id}${p.model ? " · " + p.model : ""}${p.is_default ? "（默认）" : ""}`]),
+      ...(astrbotMissing ? [[selectedAstrbotId, `${selectedAstrbotId} · 当前未加载`]] : []),
+    ];
+    const astrbotField = mode === "astrbot"
+      ? layaSelect(l, "astrbot_provider_id", "AstrBot 判断提供商", "复用 AstrBot 已管理的模型提供方与鉴权，无需重复填写地址和 API Key", astrbotProviderOptions)
+      : "";
     const endpointField = mode === "remote"
       ? layaField(l, "endpoint", "SystemOne 服务地址", fmt === "cloudflare" ? "填到 /ai/run；请求会包 input，返回的 result 会自动拆开" : "可填服务根地址、/v1 或完整 /v1/systemone")
       : mode === "jev"
         ? layaField(l, "endpoint", "网关地址", "仅用于只提供 /v1/chat/completions 的第三方中转；可填服务根地址、/v1 或完整路径")
         : mode === "workers_ai"
           ? layaField(l, "endpoint", "Workers AI 地址", "填 accounts/<ACCOUNT_ID>/ai/run，或只填 accounts/<ACCOUNT_ID>；模型写在请求体里")
-          : "";
-    const modelField = mode === "local"
+          : mode === "gemini_decision"
+            ? layaField(l, "endpoint", "Gemini Decision 服务地址", "留空默认使用 https://generativelanguage.googleapis.com/v1beta/decisions；中转/OpenRouter 可填根地址或完整 /v1beta/decisions")
+            : "";
+    const modelField = mode === "astrbot"
+      ? ""
+      : mode === "local"
       ? layaField(l, "local_model_path", "本地检查点目录", "可选择微调模型；留空使用官方多语言模型。所有会话共用此选择。")
-      : layaField(l, "remote_model", "判断模型名", mode === "jev" ? "留空使用 jev-latest；网关上的模型名可在此覆盖" : mode === "workers_ai" ? "留空使用 @cf/cloudflare/clef（吃每日免费神经元额度）；更快可用 @cf/cloudflare/clef-flash，第三方模型如 typesafe/jev-1.14.0 需单独付费" : "留空使用官方 multilingual；仅自建服务改名时才需要填写");
+      : layaField(l, "remote_model", "判断模型名", mode === "jev" ? "留空使用 jev-latest；网关上的模型名可在此覆盖" : mode === "workers_ai" ? "留空使用 @cf/cloudflare/clef（吃每日免费神经元额度）；更快可用 @cf/cloudflare/clef-flash，第三方模型如 typesafe/jev-1.14.0 需单独付费" : mode === "gemini_decision" ? "留空使用 gemini-decision-1；支持原生文本与内联图片多模态判断" : "留空使用官方 multilingual；仅自建服务改名时才需要填写");
+    const needsManualConn = mode !== "local" && mode !== "astrbot";
     return `<div class="model-subpane model-laya-pane">${context}
       <div class="model-card model-laya-main-card">
         <div class="model-phead model-laya-head">
@@ -2266,7 +4804,7 @@ window.CompanionModelsPage = (() => {
             <span class="model-eb">可选能力 · 语义决策</span>
             <h3>Laya 决策模型</h3>
             <p class="model-laya-lead">在群聊回复前判断是否接话、等待或沉默；配置全局生效。</p>
-            <details class="model-laya-guide"><summary>了解工作原理与生效范围</summary><p>仅群聊候选进入 Laya 判断，私聊始终走 AstrBot 核心回复，另由回复页的私聊收尾判断在纯道别时安静。模型不输出时间、段数等数值；行动概率只用于下方可选的连续接话阈值，执行仍遵循宿主配置和权限。接入方式支持本地 Laya 包、远程 HTTP 服务、OpenAI 兼容网关与 Cloudflare Workers AI，四者共用同一份决策合同；Laya 与 TypeSafe 官方 Jev 都走 SystemOne。</p></details>
+            <details class="model-laya-guide"><summary>了解工作原理与生效范围</summary><p>仅群聊候选进入 Laya 判断，私聊始终走 AstrBot 核心回复，另由回复页的私聊收尾判断在纯道别时安静。模型不输出时间、段数等数值；行动概率只用于下方可选的连续接话阈值，执行仍遵循宿主配置和权限。接入方式支持本地 Laya 包、远程 HTTP 服务、OpenAI 兼容网关、Cloudflare Workers AI 与 Google Gemini Decision (gemini-decision-1)，共用同一份决策合同；Laya 与 TypeSafe 官方 Jev 都走 SystemOne。</p></details>
           </div>
           <div class="model-laya-head-actions">
             <label class="model-laya-master" data-enabled="${enabledNow ? "1" : "0"}" title="关闭时所有 Laya 判断调用将跳过">
@@ -2276,16 +4814,29 @@ window.CompanionModelsPage = (() => {
             <button type="button" class="button small" data-laya-refresh ${disabled ? "disabled" : ""}>刷新</button>
           </div>
         </div>
-        <div class="model-kpis model-laya-kpis">${kpi(!l.data.enabled ? "未启用" : mode === "local" && l.data.local_runtime_state === "warming" ? "正在预热" : "已启用", "运行状态", l.data.enabled ? "g" : "a")}${kpi(esc(modeKpi), "接入模式", gpuUnavailable ? "r" : "")}${kpi(esc(activeModelKpi), activeModelLabel)}${kpi(esc(perfKpi.value), perfKpi.label, perfKpi.tone)}</div>
+        <div class="model-kpis model-laya-kpis">${kpi(
+          !l.data.enabled ? "未启用"
+            : l.data.breaker?.state === "open" ? "熔断冷却中"
+            : l.data.endpoint_configured === false ? "未就绪 · 待配置"
+            : mode === "local" && l.data.local_runtime_state === "warming" ? "正在预热"
+            : "已启用",
+          "运行状态",
+          l.data.enabled && l.data.breaker?.state !== "open" && l.data.endpoint_configured !== false ? "g" : "a"
+        )}${kpi(esc(modeKpi), "接入模式", gpuUnavailable ? "r" : "")}${kpi(esc(activeModelKpi), activeModelLabel)}${kpi(esc(perfKpi.value), perfKpi.label, perfKpi.tone)}</div>
+        ${window.CompanionLayaControlCenter?.jumpBannerMarkup?.({
+          text: "此处管理 Laya 模型连接与测试；全站各模块 Laya / JEV 决策开关与一键预设已汇总至「决策 → Laya 控制中心」",
+          cta: "前往控制中心 ›",
+        }) || '<aside class="laya-hub-jump-banner" role="note"><span class="laya-hub-jump-copy"><span>此处管理 Laya 模型连接与测试；全站各模块 Laya / JEV 决策开关与一键预设已汇总至「决策 → Laya 控制中心」</span></span><button type="button" class="laya-hub-jump-btn" data-laya-hub-jump data-go="manage" data-manage="decision" data-manage-subtab="laya" data-decision-view="laya">前往控制中心 ›</button></aside>'}
         ${gpuUnavailable ? `<div class="model-alert"><b>本地 Laya 当前不可用：</b>当前 AstrBot Python 使用的是 CPU 版 PyTorch${torchText ? `（${esc(torchText)}）` : ""}。Laya 本地模式需要 CUDA；请安装与驱动匹配的 CUDA 版 PyTorch 后重启 AstrBot，或在上方把接入方式切到「远程 HTTP 服务」或「OpenAI 兼容网关」。
           <div class="model-editor-actions"><button type="button" class="button small" data-laya-copy="torch_install_command">复制 CUDA PyTorch 安装命令</button></div>
           ${l.data.torch_install_command ? `<code class="model-laya-cmd">${esc(layaSanitizeCommand(l.data.torch_install_command))}</code><small>命令默认使用 cu128；请按显卡驱动把 cu128 换成 cu126 等兼容版本。安装会替换当前 CPU 版 torch，但不会改动已安装的 laya。</small>` : ""}</div>` : ""}
         <section class="model-laya-section" aria-label="服务连接">
           <header class="model-laya-section-head">
             <div><h4>服务连接</h4><span>选择接入协议并填写端点、鉴权与判断模型</span></div>
-            ${mode === "remote" ? `<div class="model-laya-presets"><button type="button" class="button small" data-laya-preset="laya" ${disabled ? "disabled" : ""}>填入 Laya 官方</button><button type="button" class="button small" data-laya-preset="typesafe" ${disabled ? "disabled" : ""}>填入 TypeSafe Jev 官方</button></div>` : ""}
+            ${mode === "remote" ? `<div class="model-laya-presets"><button type="button" class="button small" data-laya-preset="laya" ${disabled ? "disabled" : ""}>填入 Laya 官方</button><button type="button" class="button small" data-laya-preset="typesafe" ${disabled ? "disabled" : ""}>填入 TypeSafe Jev 官方</button></div>` : mode === "gemini_decision" ? `<div class="model-laya-presets"><button type="button" class="button small" data-laya-preset="gemini_decision" ${disabled ? "disabled" : ""}>填入 Google Gemini 官方</button></div>` : ""}
           </header>
-          <div class="model-laya-fields">${layaSelect(l, "mode", "接入方式", "远程 HTTP 服务走 SystemOne；OpenAI 兼容网关仅用于只提供 /v1/chat/completions 的第三方中转，TypeSafe 官方 Jev 请选「远程 HTTP 服务」", [["local", "本地 Python 包"], ["remote", "远程 HTTP 服务"], ["jev", "OpenAI 兼容网关"], ["workers_ai", "Cloudflare Workers AI"]])}${mode === "remote" ? layaSelect(l, "request_format", "接口格式", "官方 SystemOne 平铺，或 Cloudflare Workers AI 的 input 包装", [["native", "Laya 官方 SystemOne"], ["cloudflare", "Cloudflare Workers AI"]]) : ""}${endpointField}${mode !== "local" ? layaField(l, "api_key", "API Key", l.data.api_key_set ? "已配置；留空保留现有密钥" : "按服务端要求填写；留空表示不鉴权", "password") : ""}${modelField}</div>
+          <div class="model-laya-fields">${layaSelect(l, "mode", "接入方式", astrbotSupported ? "推荐直接复用 AstrBot 判断提供商；也可选择本地 Python 包、远程 HTTP 服务（SystemOne）、OpenAI 兼容网关或 Workers AI" : "远程 HTTP 服务走 SystemOne；OpenAI 兼容网关仅用于只提供 /v1/chat/completions 的第三方中转，TypeSafe 官方 Jev 请选「远程 HTTP 服务」", modeOptions)}${astrbotField}${mode === "remote" ? layaSelect(l, "request_format", "接口格式", "官方 SystemOne 平铺，或 Cloudflare Workers AI 的 input 包装", [["native", "Laya 官方 SystemOne"], ["cloudflare", "Cloudflare Workers AI"]]) : ""}${endpointField}${needsManualConn ? layaField(l, "api_key", "API Key", l.data.api_key_set ? "已配置；留空保留现有密钥" : mode === "gemini_decision" ? "Google 官方自动走 x-goog-api-key，中转站自动走 Bearer" : "按服务端要求填写；留空表示不鉴权", "password") : ""}${modelField}</div>
+          ${mode === "astrbot" && !astrbotProviders.length ? '<div class="model-alert">当前未检测到可用的 AstrBot 判断提供商。请先在 AstrBot 管理面板添加并启用模型提供商，然后点击上方「刷新」；或改用其他接入方式。</div>' : ""}
           ${layaProtocolAlert(l, mode)}
           ${mode === "remote" && fmt === "cloudflare" ? '<p class="model-note">Cloudflare Workers AI：服务地址填到 <code>/ai/run</code>；请求体会自动包成 <code>{"model": "...", "input": {"state": "...", "questions": {...}}}</code>，HTTP 200 的 <code>result</code> 会自动拆开。模型名按 Workers AI 的模型标识填写。</p>' : ""}
         </section>
@@ -2293,7 +4844,7 @@ window.CompanionModelsPage = (() => {
           <header class="model-laya-section-head">
             <div><h4>运行与阈值调优</h4><span>设置请求超时、可选代理与连续接话门槛</span></div>
           </header>
-          <div class="model-laya-fields">${layaField(l, "timeout_seconds", "调用超时（秒）", "用于本地推理或远程连接，不参与语义判断", "number")}${mode !== "local" ? layaField(l, "proxy", "代理地址", proxyHint, "text", proxyBadge) : ""}${layaPercentField(l, "followup_confidence_threshold", "连续接话置信阈值", "0 关闭；仅约束非点名续接。Laya 行动概率低于此值时改为旁听，建议从 40–55% 起按日志校准")}</div>
+          <div class="model-laya-fields">${layaField(l, "timeout_seconds", "调用超时（秒）", "用于本地推理或远程连接，不参与语义判断", "number")}${needsManualConn ? layaField(l, "proxy", "代理地址", proxyHint, "text", proxyBadge) : ""}${layaPercentField(l, "followup_confidence_threshold", "连续接话置信阈值", "0 关闭；仅约束非点名续接。Laya 行动概率低于此值时改为旁听，建议从 40–55% 起按日志校准")}${layaField(l, "turn_intent_bundle_enabled", "单次意图汇总路由", "启用 Laya 时在单次推理内并行输出语气、媒体、记忆与贴纸偏好，减少固定关键词误判", "bool")}</div>
         </section>
         <section class="model-laya-section model-laya-decisions${enabledNow ? "" : " is-muted"}" aria-label="决策分类配置">
           <header class="model-laya-section-head">
@@ -2302,7 +4853,11 @@ window.CompanionModelsPage = (() => {
           <div class="model-laya-decision-grid">${LAYA_DECISION_FIELDS.map(([key, label, hint]) => `<label class="model-laya-option"><span><strong>${label}</strong><small>${hint}</small></span><span class="model-switch"><input type="checkbox" data-laya-decision="${key}" ${l.draft.decision_fields[key] ? "checked" : ""} ${disabled ? "disabled" : ""}><i></i></span></label>`).join("")}</div>
         </section>
         <div class="model-editor-actions"><button type="button" class="button primary" data-laya-save ${!dirty || disabled || l.stale ? "disabled" : ""}>保存 Laya 配置</button><button type="button" class="button" data-laya-test ${disabled || gpuUnavailable ? "disabled" : ""}>${mode === "local" && installed && !l.data.model_cache_ready ? "下载并验证模型" : "测试 Laya 调用"}</button></div>
-        ${l.stale ? '<div class="model-alert">配置已在别处变化，请刷新后核对。</div>' : ""}${l.notice ? `<div class="model-notice${l.bad ? " error" : ""}">${esc(l.notice)}</div>` : ""}${l.test ? layaResult(l.test) : ""}
+        ${l.stale ? '<div class="model-alert">配置已在别处变化，请刷新后核对。</div>' : ""}${(() => {
+          const testErr = l.test && l.test.status !== "ok" ? layaErrorText(l.test, "Laya 结果未知。") : "";
+          const showNotice = Boolean(l.notice) && !(l.bad && testErr && String(l.notice).trim() === String(testErr).trim());
+          return `${showNotice ? `<div class="model-notice${l.bad ? " error" : ""}">${esc(l.notice)}</div>` : ""}${l.test ? layaResult(l.test) : ""}`;
+        })()}
       </div>
       <div class="model-laya-workbench">
         <div class="model-card model-laya-test-card">
@@ -2331,7 +4886,7 @@ window.CompanionModelsPage = (() => {
     if (t.matches("[data-laya-decision]") && l.draft) {
       l.draft.decision_fields[t.dataset.layaDecision] = t.checked;
       layaSyncSaveButton(l);
-      if (event.type === "change") { l.bad = false; render(); }
+      if (event.type === "change") { l.bad = false; renderAfterChange(); }
       return;
     }
     const rangeKey = t.dataset?.layaRange;
@@ -2343,10 +4898,11 @@ window.CompanionModelsPage = (() => {
       const pillEl = root?.querySelector?.(`[data-laya-rec="${rangeKey}"]`);
       if (pillEl) pillEl.textContent = clamped > 0 ? `${clamped}% · 推荐 40–55%` : "已关闭 · 推荐 40–55%";
       layaSyncSaveButton(l);
-      if (event.type === "change") { l.bad = false; render(); }
+      if (event.type === "change") { l.bad = false; renderAfterChange(); }
       return;
     }
     const key = t.dataset.layaField; if (!key || !l.draft || l.loading || l.busy) return;
+    if (t.tagName === "SELECT" && event.type !== "change") return;
     const value = t.type === "checkbox" ? t.checked : t.type === "number" ? t.valueAsNumber : t.value;
     l.draft[key] = key === "followup_confidence_threshold"
       ? Math.max(0, Math.min(100, Number.isFinite(Number(value)) ? Math.round(Number(value)) : 0))
@@ -2362,7 +4918,7 @@ window.CompanionModelsPage = (() => {
     // value would otherwise follow the user into the next mode.
     if (key === "mode" && value !== "remote") l.draft.request_format = "native";
     layaSyncSaveButton(l);
-    if (event.type === "change") { l.bad = false; render(); } }
+    if (event.type === "change") { l.bad = false; renderAfterChange(); } }
   function layaClick(s, event) { const t = event.target;
     if (t.closest("[data-laya-refresh]")) { layaRefresh(s); return; }
     if (t.closest("[data-laya-deploy-toggle]")) {
@@ -2424,25 +4980,31 @@ window.CompanionModelsPage = (() => {
   const imageQualityHelp = item => imageEffectivePlatform(item) === "xai"
     ? "xAI 仅 grok-imagine-image-2.0 接受 quality（自动/低/中）；1.0 或其它取值不会发送。"
     : imageModelFamily(item.model) === "gpt-image"
-    ? "GPT Image 只接受自动/低/中/高；升级前保存的「标准/高清」会按服务端默认处理，不会发送（保存一次即修正），返回格式也不会发送。"
+    ? "GPT Image 只接受自动/低/中/高。升级前保存的「标准/高清」在请求中采用服务端默认质量。"
     : "默认不发送 quality；standard/hd 只对 dall-e 系列有效。";
-  const imageResponseFormatHelp = item => imageEffectivePlatform(item) === "xai"
-    ? "xAI 默认返回图片 URL；也可选 b64_json 内联返回。"
-    : imageModelFamily(item.model) === "gpt-image"
-    ? "GPT Image 不支持 response_format；升级前保存的 b64_json 会被忽略（保存一次即修正）。"
-    : "默认不发送 response_format；base64 与图片 URL 都能读取。";
-  const imageLegacyQualityNote = item => item.legacy_protocol_defaults
-    || (imageModelFamily(item.model) === "gpt-image"
-      && (["standard", "hd"].includes(item.quality) || item.response_format === "b64_json"))
-    ? '<small class="model-img-legacy-note">升级前保存的「标准/高清」或 b64_json 在 GPT Image 上不会发送；保存一次即按服务端默认清理。</small>'
+  function imageEndpointHostname(endpoint) {
+    try { return new URL(String(endpoint?.base_url || "")).hostname.toLowerCase(); }
+    catch { return ""; }
+  }
+  const imageOfficialGptEndpoint = item =>
+    imageModelFamily(item.model) === "gpt-image" && imageEndpointHostname(item) === "api.openai.com";
+  function imageResponseFormatHelp(item) {
+    if (imageEffectivePlatform(item) === "xai") return "xAI 默认返回图片 URL，也可选 b64_json 内联返回。";
+    if (imageOfficialGptEndpoint(item)) {
+      return "OpenAI 官方 GPT Image 始终采用服务端默认格式。保存时会清除已选的 b64_json。";
+    }
+    return imageModelFamily(item.model) === "gpt-image"
+      ? "留空使用服务端默认格式。选择 b64_json 会向兼容网关请求 Base64 图片。"
+      : "留空使用服务端默认格式。可以读取 Base64 图片或图片 URL。";
+  }
+  const imageLegacyQualityNote = item => item.legacy_protocol_defaults && imageOfficialGptEndpoint(item)
+    ? '<small class="model-img-legacy-note">已按官方接口规则调整旧版参数。保存后将采用当前显示的设置。</small>'
     : "";
   function imageEffectivePlatform(endpoint) {
     if (endpoint?.platform !== "auto") return endpoint?.platform;
     const url = String(endpoint?.base_url || "").toLowerCase(), model = String(endpoint?.model || "").toLowerCase();
-    try {
-      const host = new URL(String(endpoint?.base_url || "")).hostname.toLowerCase();
-      if (host === "x.ai" || host.endsWith(".x.ai")) return "xai";
-    } catch { /* a partial address falls through to the substring rules */ }
+    const host = imageEndpointHostname(endpoint);
+    if (host === "x.ai" || host.endsWith(".x.ai")) return "xai";
     if (url.includes("minimax") || ["image-01", "image-01-live"].includes(model)) return "minimax";
     if (url.includes("openrouter.ai")) return "openrouter";
     if (url.includes("agnes-ai.com") || model.startsWith("agnes-image-")) return "agnes";
@@ -2518,12 +5080,42 @@ window.CompanionModelsPage = (() => {
     } catch (err) { if (!current(ticket, s)) return; i.configBad = true; i.configNotice = fail(err, "无法读取生图模型配置。"); }
     finally { i.configLoading = false; if (current(ticket, s)) render(); }
   }
-  async function imageRefresh(s) { const i = s.image, ticket = version; if (i.loading) return; void loadImageSchema(s); i.loading = true; i.notice = "正在读取内置生图能力…"; render();
+  async function imageRefresh(s) { const i = s.image, ticket = version; if (i.loading) return; void loadImageSchema(s); i.loading = true; i.noticeTone = "info"; i.notice = "正在读取内置生图能力…"; render();
     try { const data = await api("GET", path + "/image"); if (!current(ticket, s)) return;
       if (!Array.isArray(data.actions) || !data.enabled || Object.keys(IMAGE_LABELS).some(action => typeof data.enabled[action] !== "boolean")) throw failure("invalid_response");
-      if (!imageDirty(i)) i.draft = {...data.enabled}; i.data = data; i.loaded = true; i.bad = false; i.notice = "已读取当前内置动作状态。"; }
-    catch (err) { if (!current(ticket, s)) return; i.bad = true; i.notice = fail(err, "无法读取生图能力。"); }
+      if (!imageDirty(i)) i.draft = {...data.enabled}; i.data = data; i.loaded = true; i.bad = false; i.noticeTone = "info"; i.notice = "已读取当前内置动作状态。"; }
+    catch (err) { if (!current(ticket, s)) return; i.bad = true; i.noticeTone = "error"; i.notice = fail(err, "无法读取生图能力。"); }
     finally { i.loading = false; if (current(ticket, s)) { render(); void imageConfigRefresh(s); } } }
+  async function imageReconnect(s) {
+    const i = s.image, ticket = version;
+    if (i.reconnecting || i.loading || i.busy) return;
+    i.reconnecting = true; i.bad = false; i.noticeTone = "info"; i.notice = "正在重连 V2 执行器…"; render();
+    try {
+      const data = await api("POST", path + "/image/output/reconnect", {}, 30000);
+      if (!current(ticket, s)) return;
+      const hostRegistered = Boolean(data?.reconnected && data?.host_registered);
+      if (i.config) i.config.host_registered = hostRegistered;
+      const isNoOps = data?.status === "reconnected_no_ops"
+        || (Boolean(data?.reconnected) && !hostRegistered && data?.status !== "reconnect_registration_incomplete");
+      if (hostRegistered) {
+        i.bad = false; i.noticeTone = "info";
+        i.notice = data?.message || "V2 执行器已重连，图片能力已接入当前会话。";
+      } else if (isNoOps) {
+        i.bad = false; i.noticeTone = "neutral";
+        i.notice = data?.message || "V2 执行器已成功重连；当前尚未配置或启用可用的生图后端，请先在下方添加在线模型或配置本地后端。";
+      } else {
+        i.bad = true; i.noticeTone = "error";
+        i.notice = data?.message || "V2 会话已重连，但生图能力尚未完成注册，请稍后刷新或查看 CompanionV2 日志。";
+      }
+    } catch (err) {
+      if (!current(ticket, s)) return;
+      i.bad = true; i.noticeTone = "error";
+      i.notice = fail(err, "V2 执行器重连失败，请查看 AstrBot 日志中的 CompanionV2 错误后再试。");
+    } finally {
+      i.reconnecting = false;
+      if (current(ticket, s)) render();
+    }
+  }
   async function imageSave(s) { const i = s.image; if (i.busy || i.loading || !imageDirty(i)) return;
     const ticket = version; i.busy = true; i.bad = false; i.notice = "正在保存内置生图开关…"; render();
     try { const data = await api("POST", path + "/image/save", {enabled: {...i.draft}}); if (!current(ticket, s)) return;
@@ -2635,8 +5227,65 @@ window.CompanionModelsPage = (() => {
       if (current(ticket, s)) render();
     }
   }
+  const COMFYUI_IDLE_UNLOAD_MIN = 60, COMFYUI_IDLE_UNLOAD_MAX = 3600;
+  function comfyuiIdleUnloadError(raw) {
+    if (raw === undefined || raw === null || raw === "" || raw === 0) return "";
+    const n = typeof raw === "number" ? raw : Number(raw);
+    if (!Number.isInteger(n) || (n !== 0 && (n < COMFYUI_IDLE_UNLOAD_MIN || n > COMFYUI_IDLE_UNLOAD_MAX))) {
+      return "仅支持 0（关闭）或 60–3600 之间的整数秒。";
+    }
+    return "";
+  }
+  function comfyuiSlotMismatchWarnings(operation, rawText, fallbackFlow) {
+    let cfg = fallbackFlow;
+    if (typeof rawText === "string") {
+      const trimmed = rawText.trim();
+      if (!trimmed || trimmed === "{}") return [];
+      try { cfg = JSON.parse(trimmed); } catch { return []; }
+    }
+    if (!cfg || typeof cfg !== "object" || Array.isArray(cfg)) return [];
+    const graph = cfg.workflow && typeof cfg.workflow === "object" ? cfg.workflow : null;
+    const fields = cfg.mapping?.fields && typeof cfg.mapping.fields === "object" ? cfg.mapping.fields : null;
+    if (!graph || !Object.keys(graph).length) return [];
+    const graphNodes = Object.values(graph).filter(v => v && typeof v === "object");
+    const fieldValues = fields ? Object.values(fields).filter(v => v && typeof v === "object") : [];
+    const hasImageNode = graphNodes.some(n => ["LoadImage", "ETN_LoadImageBase64"].includes(n.class_type))
+      || fieldValues.some(f => f.kind === "image");
+    const hasMaskNode = graphNodes.some(n => n.class_type === "ETN_LoadMaskBase64")
+      || fieldValues.some(f => f.kind === "mask");
+    const out = [];
+    if (operation === "generate" && (hasImageNode || hasMaskNode)) {
+      out.push("文生图槽位（generate）检测到图片或蒙版输入节点，与文生图互斥：带参考图的编辑工作流请切换到「改图」页签导入 edit / mask_edit 槽位。");
+    }
+    if (operation === "edit") {
+      if (!hasImageNode) {
+        out.push("普通改图槽位（edit）未检测到图片输入节点（LoadImage / ETN_LoadImageBase64）：纯文生图工作流请切换到「文生图」页签导入 generate 槽位。");
+      }
+      if (hasMaskNode) {
+        out.push("普通改图槽位（edit）检测到蒙版节点（ETN_LoadMaskBase64）：蒙版局部改图请导入下方的 mask_edit 槽位。");
+      }
+    }
+    if (operation === "mask_edit" && (!hasImageNode || !hasMaskNode)) {
+      out.push("蒙版局部改图槽位（mask_edit）需同时包含底图输入（LoadImage / ETN_LoadImageBase64）与蒙版输入（ETN_LoadMaskBase64）。");
+    }
+    return out;
+  }
   function imageConfigSaveValue(i) {
     const value = JSON.parse(JSON.stringify(i.configDraft));
+    if (value.comfyui && Object.hasOwn(value.comfyui, "idle_unload_seconds")) {
+      const rawIdle = value.comfyui.idle_unload_seconds;
+      if (rawIdle === "" || rawIdle === null) {
+        value.comfyui.idle_unload_seconds = 0;
+      } else {
+        const idleErr = comfyuiIdleUnloadError(rawIdle);
+        if (idleErr) {
+          throw failure("model_image_output_idle_unload_invalid", false, {
+            reason: "ComfyUI 空闲自动释放显存等待秒数" + idleErr,
+          });
+        }
+        value.comfyui.idle_unload_seconds = Number(rawIdle);
+      }
+    }
     const parse = name => {
       try { const parsed = JSON.parse(i.configText[name] || "{}");
         if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) throw Error();
@@ -2784,7 +5433,8 @@ window.CompanionModelsPage = (() => {
       const referenceHelp = xaiProtocol
         ? "0 = 仅文生图；xAI 改图最多 5 张参考图。"
         : "0 = 仅文生图；GPT Image 最多 16 张，按服务商实际上限填写";
-      const qualityField = effectivePlatform === "minimax" ? "" : `<label class="model-img-field"><span>图片质量</span><select data-img-config-field="${base}.quality"${disabled ? " disabled" : ""}>${qualityChoices.map(([value, label]) => `<option value="${value}"${item.quality === value ? " selected" : ""}>${label}</option>`).join("")}</select><small>${esc(imageQualityHelp(item))}</small>${imageLegacyQualityNote(item)}</label><label class="model-img-field"><span>返回格式</span><select data-img-config-field="${base}.response_format"${disabled ? " disabled" : ""}>${[["", "按服务端默认（推荐）"], ["b64_json", "b64_json（旧式 dall-e 兼容）"]].map(([value, label]) => `<option value="${value}"${item.response_format === value ? " selected" : ""}>${label}</option>`).join("")}</select><small>${esc(imageResponseFormatHelp(item))}</small></label>`;
+      const formatChoices = [["", "按服务端默认（推荐）"], ["b64_json", "b64_json（内联 Base64 图片）"]];
+      const qualityField = effectivePlatform === "minimax" ? "" : `<label class="model-img-field"><span>图片质量</span><select data-img-config-field="${base}.quality"${disabled ? " disabled" : ""}>${qualityChoices.map(([value, label]) => `<option value="${value}"${item.quality === value ? " selected" : ""}>${label}</option>`).join("")}</select><small>${esc(imageQualityHelp(item))}</small>${imageLegacyQualityNote(item)}</label><label class="model-img-field"><span>返回格式</span><select data-img-config-field="${base}.response_format"${disabled ? " disabled" : ""}>${formatChoices.map(([value, label]) => `<option value="${value}"${item.response_format === value ? " selected" : ""}>${label}</option>`).join("")}</select><small>${esc(imageResponseFormatHelp(item))}</small></label>`;
       const modelFields = `${imageConfigField("模型 ID", `${base}.model`, item.model, "text", 'maxlength="240" placeholder="服务商提供的模型 ID"', "")}${imageConfigField("尺寸标签", `${base}.size_label`, item.size_label || `${item.width}x${item.height}`, "text", 'maxlength="64" placeholder="如 1024x1024、1k、2k、auto"', sizeLabelHelp)}${imageConfigField("宽度", `${base}.width`, item.width, "number", 'min="64" max="8192" step="64"', "像素")}${imageConfigField("高度", `${base}.height`, item.height, "number", 'min="64" max="8192" step="64"', "像素")}${qualityField}${imageConfigField("最多参考图", `${base}.max_reference_images`, item.max_reference_images, "number", 'min="0" max="16" step="1"', referenceHelp)}<label class="model-img-field model-img-inline"><span>启用模型</span><input type="checkbox" data-img-config-field="${base}.enabled"${item.enabled ? " checked" : ""}${disabled ? " disabled" : ""}></label>`;
       const tone = IMAGE_ROUTE_TONES[index % IMAGE_ROUTE_TONES.length];
       const support = imageRouteAvailable(config, ref, imageCurrentOperation(i));
@@ -2796,14 +5446,24 @@ window.CompanionModelsPage = (() => {
     }
     const name = IMAGE_LOCAL_LABELS[ref], item = config[ref] || {}, workflows = item.workflows || {};
     const op = imageCurrentOperation(i), disable = disabled;
-    const flowFields = ref === "comfyui" ? (op === "generate" ? ["generate"] : ["edit", "mask_edit"]).map(operation => {
+    const comfySlotGuide = ref === "comfyui"
+      ? (op === "generate"
+        ? `<div class="model-img-slot-guide" data-img-comfyui-slot-guide><strong>文生图槽位（generate）与改图槽位互斥</strong><span>此处仅导入纯文生图 API 格式工作流，不能包含 LoadImage / ETN_LoadImageBase64 等参考图或蒙版输入节点；含参考图的工作流请切到上方「改图」页签导入 edit / mask_edit。若工作流内嵌了静态背景词（如 white background）且为 append 模式，可能会覆盖画面背景，请按需清理或改为 replace。</span></div>`
+        : `<div class="model-img-slot-guide" data-img-comfyui-slot-guide><strong>改图槽位（edit / mask_edit）与文生图槽位互斥</strong><span>普通改图（edit）必须包含参考图输入节点（LoadImage / ETN_LoadImageBase64）且不含蒙版节点；蒙版局部改图（mask_edit）需同时包含 1 个底图节点和 1 个 ETN_LoadMaskBase64 蒙版节点。纯文生图工作流请切到上方「文生图」页签导入 generate。</span></div>`)
+      : "";
+    const flowFields = ref === "comfyui" ? comfySlotGuide + (op === "generate" ? ["generate"] : ["edit", "mask_edit"]).map(operation => {
       const title = operation === "mask_edit" ? "蒙版局部改图工作流" : operation === "edit" ? "普通改图工作流" : "文生图工作流";
       const key = `comfy.${operation}`;
       const flow = workflows[operation], nodes = flow?.workflow && typeof flow.workflow === "object" ? Object.keys(flow.workflow).length : 0;
       const summary = nodes ? `已绑定 · ${nodes} 个节点` : "未绑定";
-      return `<details class="model-img-workflow"><summary><span>${title}</span><small>${summary}</small></summary><label class="model-img-field model-img-json"><span>工作流图与输入映射（JSON）</span><textarea rows="8" spellcheck="false" data-img-config-json="${key}"${disable ? " disabled" : ""}>${esc(i.configText?.[key] || JSON.stringify(flow || {}, null, 2))}</textarea></label></details>`;
+      const slotWarnings = comfyuiSlotMismatchWarnings(operation, i.configText?.[key], flow);
+      return `<details class="model-img-workflow"><summary><span>${title}</span><small>${summary}</small></summary>${slotWarnings.length ? `<div class="model-img-slot-warn" data-img-comfyui-slot-warn="${operation}" role="status">${slotWarnings.map(w => `<span>${esc(w)}</span>`).join("")}</div>` : ""}<label class="model-img-field model-img-json"><span>工作流图与输入映射（JSON）</span><textarea rows="8" spellcheck="false" data-img-config-json="${key}"${disable ? " disabled" : ""}>${esc(i.configText?.[key] || JSON.stringify(flow || {}, null, 2))}</textarea></label></details>`;
     }).join("") : `<details class="model-img-field model-img-json model-img-advanced"><summary>高级 JSON 参数</summary><textarea rows="6" spellcheck="false" data-img-config-json="sd.${op}"${disable ? " disabled" : ""}>${esc(i.configText?.[`sd.${op}`] || "{}")}</textarea></details>`;
-    const connectionFields = `${imageConfigField("API 地址", `${ref}.base_url`, item.base_url, "url", 'placeholder="http://127.0.0.1:8188"', "")}${imageConfigField("超时秒数", `${ref}.timeout_seconds`, item.timeout_seconds || 300, "number", 'min="1" max="1800" step="1"', "")}${imageConfigField("API Key", `${ref}.api_key`, "", "password", `autocomplete="new-password" placeholder="${item.api_key_set ? "已保存 · 留空保留" : "可选"}"`, item.api_key_set ? "输入新密钥会替换当前密钥。" : "", disabled)}${item.api_key_set ? `<label class="model-img-field model-img-inline"><span>密钥</span><span><input type="checkbox" data-img-config-field="${ref}.clear_api_key"${item.clear_api_key ? " checked" : ""}${disabled ? " disabled" : ""}>清除已保存密钥</span></label>` : ""}`;
+    const idleUnloadErr = ref === "comfyui" ? comfyuiIdleUnloadError(item.idle_unload_seconds) : "";
+    const idleUnloadField = ref === "comfyui"
+      ? `<label class="model-img-field"><span>ComfyUI 空闲自动释放显存等待秒数</span><input type="number" data-img-config-field="comfyui.idle_unload_seconds" value="${esc(item.idle_unload_seconds ?? 0)}" min="0" max="3600" step="1" placeholder="0（关闭）"${disabled ? " disabled" : ""}><small>0 为关闭（默认）；开启填 60–3600 秒。出图完成后空闲满该时长且队列为空，自动调用 ComfyUI 官方 POST /free 释放显存，不中断队列、不杀进程。</small>${idleUnloadErr ? `<small class="model-img-field-error" data-img-idle-unload-error role="alert">${esc(idleUnloadErr)}</small>` : ""}</label>`
+      : "";
+    const connectionFields = `${imageConfigField("API 地址", `${ref}.base_url`, item.base_url, "url", 'placeholder="http://127.0.0.1:8188"', "")}${imageConfigField("超时秒数", `${ref}.timeout_seconds`, item.timeout_seconds || 300, "number", 'min="1" max="1800" step="1"', "")}${idleUnloadField}${imageConfigField("API Key", `${ref}.api_key`, "", "password", `autocomplete="new-password" placeholder="${item.api_key_set ? "已保存 · 留空保留" : "可选"}"`, item.api_key_set ? "输入新密钥会替换当前密钥。" : "", disabled)}${item.api_key_set ? `<label class="model-img-field model-img-inline"><span>密钥</span><span><input type="checkbox" data-img-config-field="${ref}.clear_api_key"${item.clear_api_key ? " checked" : ""}${disabled ? " disabled" : ""}>清除已保存密钥</span></label>` : ""}`;
     const workflowSection = ref === "comfyui"
       ? `<fieldset class="model-schema-group"><legend>工作流</legend><div class="model-img-route-grid">${flowFields}</div></fieldset>`
       : flowFields;
@@ -2843,7 +5503,9 @@ window.CompanionModelsPage = (() => {
       <div class="model-img-main"><div class="model-img-sectionhead"><div><b>当前功能的模型顺序</b><span>数字越小越先尝试 · 使用上下移按钮调整优先级</span></div><span class="model-tag">${routes.length} 个模型</span></div>
         <div class="model-img-routes">${routes.map((route, index) => imageRouteCard(i, route, index, config)).join("") || '<div class="model-img-empty">此功能尚未配置模型。添加在线图片模型或本地后端后，调用会按此列表顺序尝试。</div>'}</div>
         <div class="model-img-addbar"><label><span>添加已配置模型</span><select data-img-route-choice aria-label="选择要加入当前功能的模型"${locked || !choices.length ? " disabled" : ""}><option value="">选择模型或后端</option>${choices.map(([value, label]) => `<option value="${esc(value)}">${esc(label)}</option>`).join("")}</select></label><button type="button" class="button small" data-img-route-add${locked || !choices.length ? " disabled" : ""}>添加</button><button type="button" class="button small primary" data-img-model-add${locked || config.endpoints.length >= (i.config.limits?.max_endpoints || 24) ? " disabled" : ""}>新增在线模型</button></div>
-        <details class="model-img-advanced"><summary>工作流与网络选项</summary>${legacySummary}<div class="model-img-route-grid"><label class="model-img-field"><span>图片下载代理</span><input type="url" data-img-config-field="network.download_proxy" value="" placeholder="${config.network?.download_proxy_set ? "已保存 · 留空保留" : "可选，例如 http://127.0.0.1:7890"}"${locked ? " disabled" : ""}><small>留空保留已保存代理</small></label><label class="model-img-field model-img-inline"><span>继承环境代理</span><input type="checkbox" data-img-config-field="network.use_environment_proxy"${config.network?.use_environment_proxy ? " checked" : ""}${locked ? " disabled" : ""}></label>${config.network?.download_proxy_set ? `<label class="model-img-field model-img-inline"><span>代理</span><span><input type="checkbox" data-img-config-field="network.clear_download_proxy"${config.network?.clear_download_proxy ? " checked" : ""}${locked ? " disabled" : ""}>清除已保存代理</span></label>` : ""}</div>${config.legacy_backend ? `<p class="model-note">已保存的生图方式：${esc(config.legacy_backend)}</p>` : ""}${Object.keys(legacyOptions).length ? `<details class="model-img-workflow model-img-legacy-raw"><summary><span>查看兼容参数</span></summary><pre>${esc(JSON.stringify(legacyOptions, null, 2))}</pre></details>` : ""}</details>
+        <details class="model-img-advanced"><summary>工作流与网络选项</summary>${legacySummary}<div class="model-img-route-grid"><label class="model-img-field"><span>图片下载代理</span><input type="url" data-img-config-field="network.download_proxy" value="" placeholder="${config.network?.download_proxy_set ? "已保存 · 留空保留" : "可选，例如 http://127.0.0.1:7890"}"${locked ? " disabled" : ""}><small>留空保留已保存代理</small></label><label class="model-img-field model-img-inline"><span>继承环境代理</span><input type="checkbox" data-img-config-field="network.use_environment_proxy"${config.network?.use_environment_proxy ? " checked" : ""}${locked ? " disabled" : ""}></label>
+          <label class="model-img-field model-img-inline"><span>生图提交也使用图片代理</span><input type="checkbox" data-img-config-field="network.proxy_api_requests"${config.network?.proxy_api_requests ? " checked" : ""}${locked ? " disabled" : ""}></label>
+          ${config.network?.download_proxy_set ? `<label class="model-img-field model-img-inline"><span>代理</span><span><input type="checkbox" data-img-config-field="network.clear_download_proxy"${config.network?.clear_download_proxy ? " checked" : ""}${locked ? " disabled" : ""}>清除已保存代理</span></label>` : ""}</div>${config.legacy_backend ? `<p class="model-note">已保存的生图方式：${esc(config.legacy_backend)}</p>` : ""}${Object.keys(legacyOptions).length ? `<details class="model-img-workflow model-img-legacy-raw"><summary><span>查看兼容参数</span></summary><pre>${esc(JSON.stringify(legacyOptions, null, 2))}</pre></details>` : ""}</details>
         <div class="model-img-savebar"><span role="status" class="${i.configBad ? "is-error" : ""}">${esc(i.configNotice || (dirty ? "有未保存的改动" : "已保存"))}</span><div><button type="button" class="button small" data-img-config-refresh${locked || dirty ? " disabled" : ""}>重新读取</button><button type="button" class="button small primary" data-img-config-save${locked || !dirty ? " disabled" : ""}>${i.configSaving ? "保存中…" : "保存模型配置"}</button></div></div>
         <p class="model-note">普通改图与蒙版局部改图共用此模型顺序；不支持当前操作的模型会跳过。密钥留空保留原值。测试会发送真实文生图请求，可能产生费用；结果只显示状态，不会发到聊天。</p>${imageSchemaBlock(i, i.configDraft)}</div></section>`;
   }
@@ -2856,9 +5518,12 @@ window.CompanionModelsPage = (() => {
     const diag = (item.state === "unsupported"
       ? [["已加载", item.loaded], ["队列可用", false]]
       : [["已加载", item.loaded], ["声明一致", item.current], ["已注册", item.registered]])
-      .map(([label, ok]) => `<span class="model-diag ${ok ? "ok" : "no"}><i>${ok ? "✓" : "—"}</i>${label}</span>`).join("");
+      .map(([label, ok]) => `<span class="model-diag ${ok ? "ok" : "no"}"><i>${ok ? "✓" : "—"}</i>${label}</span>`).join("");
+    const unsupportedText = action === "image.mask_edit" && item.diagnostic_code === "native_image_operation_unavailable"
+      ? "当前生图模型队列未提供此操作（目前支持 SD WebUI、已配蒙版工作流的 ComfyUI，或支持 mask 的 OpenAI 改图模型；暂不需要时可关闭右侧开关）"
+      : imageDiagnostic(item.diagnostic_code);
     const route = !enabled ? "V2 不会调用此动作" : item.state === "ready" ? "可调用 · 每次调用前校验授权"
-      : item.state === "unsupported" ? imageDiagnostic(item.diagnostic_code)
+      : item.state === "unsupported" ? unsupportedText
       : item.loaded ? `声明与注册不一致 · ${imageDiagnostic(item.diagnostic_code)}`
       : `扩展未加载 · ${imageDiagnostic(item.diagnostic_code)}`;
     return `<li class="model-pv${enabled && item.state === "ready" ? " main" : ""}${enabled ? "" : " off"}"><span class="ix">${index + 1}</span><span class="nm"><strong>${esc(IMAGE_LABELS[action])}</strong><small>${esc(action)} · ${esc(item.owner || "尚无扩展提供")}${item.provider_id ? " · " + esc(item.provider_id) : ""}</small><span class="caps"><span class="model-tag ${enabled && item.state === "ready" ? "g" : enabled ? "a" : "n"}">${esc(stateLabel)}${changed ? " · 待保存" : ""}</span>${diag}</span><small class="rt">${esc(route)}</small></span><span class="mt"><label class="model-switch"><input type="checkbox" data-img-toggle="${esc(action)}"${enabled ? " checked" : ""}${i.loading || i.busy ? " disabled" : ""} aria-label="启用${esc(IMAGE_LABELS[action])}"><i></i></label><button type="button" class="button small" data-img-test="${esc(action)}"${i.testing ? " disabled" : ""}>${i.testing === action ? "检查中…" : "检查注册"}</button></span></li>`;
@@ -2876,16 +5541,19 @@ window.CompanionModelsPage = (() => {
         <div class="model-img-overview-side"><div class="model-img-statusline"><span><b>${actions.length}</b>内置动作</span><span><b>${loaded}/${actions.length}</b>已加载</span><span><b>${ready}/${actions.length}</b>可调用</span><span><b>${i.data.authorization === "checked_for_each_invocation" ? "逐次" : "待确认"}</b>调用授权</span></div><button type="button" class="button small" data-img-refresh${i.loading || i.busy ? " disabled" : ""}>刷新状态</button></div>
       </section>
       ${imageModuleNotice(i.data) ? `<p class="model-img-module-note" role="status">${esc(imageModuleNotice(i.data))}</p>` : ""}
+      ${i.config?.host_registered === false ? `<div class="model-img-reconnect-bar" data-img-reconnect-bar role="status"><span>当前 V2 工具目录尚未接入图片提供方；配置好后端后可点击重连刷新。</span><button type="button" class="button small" data-img-reconnect${i.reconnecting || i.loading || i.busy ? " disabled" : ""}>${i.reconnecting ? "重连中…" : "重连 V2 执行器"}</button></div>` : ""}
       <section class="model-imgconfig"><header class="model-imgconfig-head"><div><span class="model-eb">按功能独立设置模型</span><h3>文生图与改图</h3><p>两个功能分别维护模型、连接参数与优先级；改图包含普通改图和蒙版局部改图。</p></div><span class="model-tag">${active.label}</span></header><div class="model-img-workbench"><nav class="model-img-nav" role="tablist" aria-label="生图功能">${Object.entries(IMAGE_VIEWS).map(([id, item], index) => `<button type="button" role="tab" data-img-view="${id}" aria-selected="${view === id}" class="${view === id ? "on" : ""}"><span class="model-img-nav-no">0${index + 1}</span><span><b>${item.label}</b><small>${id === "generate" ? "文本生成图片" : "普通与局部改图 · 共用模型顺序"}</small></span><i>›</i></button>`).join("")}</nav><div class="model-img-main"><section class="model-img-view model-img-capabilities"><div class="model-img-sectionhead"><div><b>${active.label}能力</b><span>${view === "generate" ? "检查文生图动作是否已注册并开启。" : "参考图改图与蒙版局部改图分别检查能力，模型队列共用。"}</span></div><span class="model-tag">${active.actions.length} 个动作</span></div><ul class="model-pvl">${active.actions.map((action, index) => imageActionRow(i, action, index)).join("")}</ul><div class="model-editor-actions"><button type="button" class="button primary" data-img-save${i.busy || i.loading || !imageDirty(i) ? " disabled" : ""}>保存能力开关</button></div>${imageConfigEditor(s)}</section></div></div></section>
-      ${i.bad ? `<div class="model-notice error" role="status">${esc(i.notice)}</div>` : i.notice ? `<div class="model-notice" role="status">${esc(i.notice)}</div>` : ""}
+      ${i.bad ? `<div class="model-notice error" data-img-notice data-tone="error" role="status">${esc(i.notice)}</div>` : i.notice ? `<div class="model-notice${i.noticeTone === "neutral" ? " is-neutral" : ""}" data-img-notice data-tone="${i.noticeTone === "neutral" ? "neutral" : "info"}" role="status">${esc(i.notice)}</div>` : ""}
     </div>`;
   }
   function imageInput(s, event) {
     const i = s.image, t = event.target;
     if (t.matches("[data-img-toggle]") && IMAGE_LABELS[t.dataset.imgToggle] && !i.loading && !i.busy) {
+      if (event.type !== "change") return;
       i.draft[t.dataset.imgToggle] = t.checked; render(); return;
     }
     if (t.matches("[data-img-config-field]") && i.configDraft && !i.configSaving) {
+      if (t.tagName === "SELECT" && event.type !== "change") return;
       const keys = t.dataset.imgConfigField.split("."); let target = i.configDraft;
       for (const key of keys.slice(0, -1)) { target[key] ??= {}; target = target[key]; }
       const key = keys.at(-1), value = t.type === "checkbox" ? t.checked : t.type === "number" ? (t.value === "" ? "" : Number(t.value)) : t.value;
@@ -2895,12 +5563,14 @@ window.CompanionModelsPage = (() => {
       if (key === "api_key" && value) target.clear_api_key = false;
       if (key === "clear_download_proxy" && value) target.download_proxy = "";
       if (key === "download_proxy" && value) target.clear_download_proxy = false;
-      if (event.type === "change") render(); else imageConfigSaveState(i);
+      if (event.type === "change") { imageConfigSaveState(i); renderAfterChange(); } else imageConfigSaveState(i);
       return;
     }
     if (t.matches("[data-img-config-json]") && i.configText && !i.configSaving) {
       i.configText[t.dataset.imgConfigJson] = t.value;
-      i.configBad = false; i.configNotice = ""; imageConfigSaveState(i);
+      i.configBad = false; i.configNotice = "";
+      if (event.type === "change" && t.dataset.imgConfigJson.startsWith("comfy.")) { imageConfigSaveState(i); renderAfterChange(); }
+      else imageConfigSaveState(i);
     }
   }
   function imageConfigSaveState(i) {
@@ -2980,6 +5650,7 @@ window.CompanionModelsPage = (() => {
       render(); return;
     }
     if (t.closest("[data-img-refresh]")) { imageRefresh(s); return; }
+    if (t.closest("[data-img-reconnect]")) { void imageReconnect(s); return; }
     if (t.closest("[data-img-save]")) { imageSave(s); return; }
     if (t.closest("[data-img-config-refresh]")) { void imageConfigRefresh(s); return; }
     if (t.closest("[data-img-config-save]")) { void imageConfigSave(s); return; }
@@ -3035,20 +5706,102 @@ window.CompanionModelsPage = (() => {
   function semanticBanner() {
     return `<div class="model-note cfg"><span>向量嵌入、候选重排和视觉分析不在任务路由里，而在「学习与反思 → 语义目录」统一配置；列表为空时先在 AstrBot 模型服务中加载对应模型。</span><button type="button" class="button small" data-go="manage" data-manage="learning" data-manage-subtab="semantic">打开向量模型配置</button></div>`;
   }
+  function layaDotState(s, badges) {
+    const layaBadge = badges?.laya && typeof badges.laya === "object" ? badges.laya : null;
+    if (s.laya.data) {
+      if (!s.laya.data.enabled) return "";
+      const recentEvents = Array.isArray(s.laya.logs) ? s.laya.logs.slice(0, 3) : [];
+      const allRecentFailed = recentEvents.length >= 2 && recentEvents.every(ev => ev && (ev.ok === false || ev.error || ev.status === "failed" || ev.status === "error"));
+      const badgeUnhealthy = layaBadge ? (layaBadge.healthy === false || layaBadge.status === "degraded") : badges?.laya_healthy === false;
+      const unhealthy = s.laya.data.healthy === false
+        || Boolean(s.laya.data.recent_error)
+        || (s.laya.test && s.laya.test.ok === false)
+        || allRecentFailed
+        || (badgeUnhealthy && !s.laya.test?.ok);
+      return unhealthy
+        ? { label: "Laya 决策已开启，但近期连接异常", tone: "warn" }
+        : { label: "Laya 决策已开启（运行正常）", tone: "ok" };
+    }
+    if (layaBadge) {
+      if (!layaBadge.enabled || layaBadge.status === "off") return "";
+      const unhealthy = layaBadge.healthy === false || layaBadge.status === "degraded";
+      return unhealthy
+        ? { label: layaBadge.label || "Laya 决策已开启，但近期连接异常", tone: "warn" }
+        : { label: layaBadge.label || "Laya 决策已开启（运行正常）", tone: "ok" };
+    }
+    if (badges?.laya_enabled === true) {
+      return badges.laya_healthy === false
+        ? { label: "Laya 决策已开启，但近期连接异常", tone: "warn" }
+        : { label: "Laya 决策已开启（运行正常）", tone: "ok" };
+    }
+    return "";
+  }
+  function badgeCount(nested, flatVal) {
+    if (typeof nested === "number") return nested;
+    if (nested && typeof nested === "object") {
+      if (typeof nested.count === "number") return nested.count;
+      if (typeof nested.providers === "number") return nested.providers;
+      if (typeof nested.actions === "number") return nested.actions;
+      if (typeof nested.ready === "number") return nested.ready;
+    }
+    return typeof flatVal === "number" ? flatVal : "";
+  }
+  function statusDotBadge(nested, flatBool, okLabel, warnLabel) {
+    if (nested && typeof nested === "object") {
+      if (nested.status === "off" || (nested.enabled === false && nested.bound !== true)) return "";
+      if (nested.healthy === false || nested.status === "degraded") {
+        return { kind: "dot", label: nested.label || warnLabel, tone: "warn" };
+      }
+      if (nested.enabled === true || nested.bound === true || nested.status === "ok") {
+        return { kind: "dot", label: nested.label || okLabel, tone: "ok" };
+      }
+      return "";
+    }
+    if (nested === true || flatBool === true) {
+      return { kind: "dot", label: okLabel, tone: "ok" };
+    }
+    return "";
+  }
+  function countOrStatusBadge(nested, flatCount, okLabel, warnLabel) {
+    const count = badgeCount(nested, flatCount);
+    if (count !== "") return count;
+    return statusDotBadge(nested, false, okLabel, warnLabel);
+  }
   function tabBar(s) {
+    const badges = s.status?.tab_badges && typeof s.status.tab_badges === "object" ? s.status.tab_badges : null;
+    const voiceBadge = s.voice.data
+      ? s.voice.data.providers.length
+      : countOrStatusBadge(badges?.voice, badges?.voice_providers, "语音模型已就绪", "语音模型近期异常");
+    const imageBadge = s.image.data
+      ? s.image.data.actions.length
+      : countOrStatusBadge(badges?.image, badges?.image_actions, "生图模型已就绪", "生图模型暂不可用");
+    const searchBadge = s.search?.data
+      ? (s.search.data.deepseek_provider_id ? { kind: "dot", label: "已绑定", tone: "ok" } : "")
+      : statusDotBadge(badges?.search, badges?.search_bound, "已绑定", "搜索 Provider 不可用");
+    const layaBadge = layaDotState(s, badges);
     const primaryTabs = [
       ["fn", "功能模型", ICONS.fn, snapshot(s).length, false],
-      ["voice", "语音模型", ICONS.voice, s.voice.data ? s.voice.data.providers.length : "", false],
-      ["image", "生图模型", ICONS.image, s.image.data ? s.image.data.actions.length : "", false],
-      ["search", "搜索服务", ICONS.search, s.search?.data?.deepseek_provider_id ? "已绑定" : "", true],
-      ["laya", "Laya 决策", ICONS.decision, s.laya.data ? (s.laya.data.enabled ? "启用" : "") : "", true],
+      ["voice", "语音模型", ICONS.voice, voiceBadge, false],
+      ["image", "生图模型", ICONS.image, imageBadge, false],
+      ["search", "搜索服务", ICONS.search, searchBadge, true],
+      ["laya", "Laya 决策", ICONS.decision, layaBadge, true],
     ];
     const opsTabs = [
       ["pricing", "计价与汇率", ICONS.pricing, pricingWorkbench()?.tabBadge?.(s.pricing) || "", false],
       ["quota", "额度看板", ICONS.quota, quotaWorkbench()?.tabBadge?.(s.quota) || "", false],
     ];
-    const renderTab = ([id, label, ic, count, isDot]) =>
-      `<button type="button" role="tab" data-model-tab="${id}" aria-selected="${s.tab === id}" class="${s.tab === id ? "on" : ""}">${icon(ic)}<span>${label}</span>${count !== "" ? (isDot ? `<span class="c-dot" title="${esc(count)}" aria-label="${esc(count)}"></span>` : `<span class="c">${esc(count)}</span>`) : ""}</button>`;
+    const renderTab = ([id, label, ic, count, isDot]) => {
+      let badgeHtml = "";
+      const asDot = Boolean(count) && (isDot || (typeof count === "object" && count.kind === "dot"));
+      if (asDot) {
+        const dotLabel = typeof count === "object" ? count.label : count;
+        const dotTone = typeof count === "object" && count.tone === "warn" ? " is-warn" : "";
+        badgeHtml = `<span class="c-dot${dotTone}" title="${esc(dotLabel)}" aria-label="${esc(dotLabel)}"></span>`;
+      } else if (!isDot && count !== "" && count != null) {
+        badgeHtml = `<span class="c">${esc(count)}</span>`;
+      }
+      return `<button type="button" role="tab" data-model-tab="${id}" aria-selected="${s.tab === id}" class="${s.tab === id ? "on" : ""}">${icon(ic)}<span>${label}</span>${badgeHtml}</button>`;
+    };
     return `<div class="model-tabs-wrap" data-model-tabs-wrap><div class="model-tabs" role="tablist" aria-label="模型配置分类"><div class="model-tabs-group is-primary">${primaryTabs.map(renderTab).join("")}</div><div class="model-tabs-group is-ops">${opsTabs.map(renderTab).join("")}</div></div></div>`;
   }
   function syncModelTabsOverflow() {
@@ -3106,7 +5859,7 @@ window.CompanionModelsPage = (() => {
     const providers = new Set();
     picked.forEach(kind => { const task = taskOf(s, kind), draft = s.drafts.get(kind);
       const primary = providerFor(task, draft); if (primary) providers.add(primary);
-      const fallback = effective(task, draft, "fallback"); if (fallback) providers.add(fallback); });
+      for (const backup of routeBackups(effective(task, draft, "fallback"), primary)) providers.add(backup); });
     const rows = (s.rule.report || []).map(line => { const st = line.provider ? s.providerTests[line.provider] : null;
       const running = s.rule.testing && (!st || st.status === "testing");
       const cls = running ? "run" : st && st.status === "ok" ? "ok" : "bad";
@@ -3123,10 +5876,12 @@ window.CompanionModelsPage = (() => {
     const html = `${picked.length ? `<div class="model-selbar" role="status">
       <span class="model-sel-count">已选 <strong>${picked.length}</strong> 项任务 · 涉及 <b>${providers.size}</b> 个提供方</span>
       ${total ? `<span class="model-bar${done === total && okCount === total ? " full" : ""}"><i style="width:${Math.round(done / total * 100)}%"></i></span>` : ""}
-      <select data-model-assign aria-label="批量指派主模型提供方" ${disabled ? "disabled" : ""}><option value="">批量指派主模型…</option>${providerOpts}</select>
+      <select data-model-assign aria-label="批量指派主模型提供方" ${disabled ? "disabled" : ""}><option value="">批量指派主模型…</option><option value="__inherit__">始终跟随上级（陪伴通用模型）</option>${providerOpts}</select>
       <select data-model-assign-fallback aria-label="批量指派备用模型提供方" ${disabled ? "disabled" : ""}><option value="">批量指派备用模型…</option><option value="__inherit__">跟随上级默认</option><option value="__none__">不使用备用模型</option>${providerOpts}</select>
+      <label class="model-sel-opt" title="批量指派主模型时，自动清理指向已失效或与新主模型冲突的备用模型"><input type="checkbox" data-model-clear-stale-fb ${s.clearStaleFallback !== false ? "checked" : ""} ${disabled ? "disabled" : ""}><span>同步清理失效备用（推荐）</span></label>
       <span class="model-grow"></span>
-      <button type="button" class="button small" data-model-action="inherit" ${disabled ? "disabled" : ""}>恢复跟随上级</button>
+      <button type="button" class="button small" data-model-action="inherit-route" ${disabled ? "disabled" : ""} title="仅恢复主/备模型跟随上级，保留自定义提示词与参数">主备跟随上级</button>
+      <button type="button" class="button small" data-model-action="inherit" ${disabled ? "disabled" : ""} title="将主备模型、提示词、超时与全部字段重置为跟随上级">全部恢复继承</button>
       <button type="button" class="button small primary" data-map-test ${s.rule.testing ? "disabled" : ""}>${s.rule.testing ? "测试中…" : "批量测试"}</button>
       <button type="button" class="button small" data-model-action="clear-selection" data-map-clear ${s.rule.testing ? "disabled" : ""}>取消选择</button>
     </div>` : ""}
@@ -3144,7 +5899,8 @@ window.CompanionModelsPage = (() => {
     picked.forEach(kind => { const task = taskOf(s, kind), draft = s.drafts.get(kind), info = taskName(kind);
       const primary = providerFor(task, draft), fallback = effective(task, draft, "fallback");
       report.push({ provider: primary, role: "主模型提供方", label: info.label });
-      if (fallback) report.push({ provider: fallback, role: "备用模型提供方", label: info.label }); });
+      routeBackups(fallback, primary).forEach((provider, index) =>
+        report.push({provider, role: `备用模型 ${index + 1}`, label: info.label})); });
     s.rule.report = report; s.rule.testing = true; s.bad = false; render();
     for (const provider of new Set(report.map(line => line.provider).filter(Boolean))) {
       await probeProvider(s, provider); if (!current(ticket, s)) return;
@@ -3157,7 +5913,7 @@ window.CompanionModelsPage = (() => {
       const isOwn = d && fields.some(name => !d.inherited[name]);
       const m = t ? providerFor(t, d) || "未设置" : "未注册";
       const f = t ? rowFallback(t, d) : "";
-      return `<li><button type="button" class="model-lk" data-model-open="${esc(k)}">${esc(taskName(k)?.label || k)}</button><span>${esc(m)}${f ? " → " + esc(f) : " · 无备用"}${isOwn ? " · 已改" : ""}</span></li>`; }).join("")}</ul></div>`;
+      return `<li><button type="button" class="model-lk" data-model-open="${esc(k)}">${esc(taskName(k)?.label || k)}</button><span>${esc([m, ...routeBackups(f, m)].join(" → "))}${!routeBackups(f, m).length ? " · 无备用" : ""}${isOwn ? " · 已改" : ""}</span></li>`; }).join("")}</ul></div>`;
   }
   function quickBodyMarkup(s) {
     if (!s.status || !snapshot(s).length) return "";
@@ -3237,7 +5993,9 @@ window.CompanionModelsPage = (() => {
     }
     const pObj = !pChoice.startsWith("__") ? s.status.providers.find(p => p.id === pChoice) : null;
     const fObj = !fChoice.startsWith("__") ? s.status.providers.find(p => p.id === fChoice) : null;
-    const kinds = [], skipped = [];
+    const loaded = loadedProviderIds(s);
+    const clearStale = s.clearStaleFallback !== false;
+    const kinds = [], skipped = [], clearedStale = [];
     for (const [kind] of gp[1]) {
       const task = taskOf(s, kind), draft = s.drafts.get(kind);
       if (!task || coreReply(task) || !draft) continue;
@@ -3255,6 +6013,15 @@ window.CompanionModelsPage = (() => {
           skipped.push(`${taskName(kind).label}（主模型能力不符）`);
         } else {
           draft.inherited.provider = false; draft.values.provider = pChoice; touched = true;
+          if (fChoice === "__keep__" && clearStale) {
+            const curFbList = fallbackList(rowFallback(task, draft));
+            const nextFbList = curFbList.filter(id => loaded.has(id) && id !== pChoice);
+            if (nextFbList.length !== curFbList.length) {
+              draft.inherited.fallback = false; draft.values.fallback = fallbackText(nextFbList);
+              if (task.fields.fallback?.cleared || task.fields.fallback?.replaced) draft.chosen.fallback = true;
+              clearedStale.push(taskName(kind).label);
+            }
+          }
         }
       }
       if (fChoice !== "__keep__") {
@@ -3293,6 +6060,9 @@ window.CompanionModelsPage = (() => {
     s.notice = `正在批量更新「${slotId}」组中 ${kinds.length} 项任务…`; render();
     await saveTasks(s, kinds);
     if (!s.bad) s.slotDraft[slotId] = { provider: "__keep__", fallback: "__keep__" };
+    if (clearedStale.length) {
+      s.notice = `${s.notice} 已同步清理 ${clearedStale.length} 项失效或冲突备用（${clearedStale.join("、")}）。`;
+    }
     if (skipped.length) {
       s.notice = `${s.notice} 已跳过 ${skipped.length} 项：${skipped.join("、")}。`;
     }
@@ -3304,8 +6074,131 @@ window.CompanionModelsPage = (() => {
   const RULE_SEED = { id: "rule-1", provider_id: "", model: "", priority: 0, keywords: [], match_mode: "contains", keyword_logic: "any", case_sensitive: false, enabled: true };
   const MATCH_MODES = [["contains", "包含"], ["exact", "精确"], ["regex", "正则"]];
   const LOGICS = [["any", "任一"], ["all", "全部"]];
+  const DAY_SCOPES = [
+    ["all", "每天（不区分节假日）"],
+    ["workdays_only", "仅工作日（含调休上班日）"],
+    ["holidays_only", "仅节假日与周末"],
+  ];
+  const DAY_SCOPE_SHORT = {
+    all: "每天",
+    workdays_only: "仅工作日",
+    holidays_only: "仅节假日/周末",
+  };
+  const HOLIDAY_COUNTRIES = [
+    ["CN", "中国法定节假日与调休"],
+    ["WEEKEND_ONLY", "仅按周六日"],
+  ];
   const WEEKDAYS = ["周一", "周二", "周三", "周四", "周五", "周六", "周日"];
   const DEFAULT_WINDOW = "09:00-12:00\n14:00-18:00";
+  const ruleDayScope = rule => {
+    const tw = rule?.time_window && typeof rule.time_window === "object" ? rule.time_window : null;
+    const raw = tw ? (tw.day_scope ?? rule.day_scope) : rule?.day_scope;
+    if (DAY_SCOPE_SHORT[raw]) return raw;
+    if (tw?.workdays_only === true) return "workdays_only";
+    return "all";
+  };
+  const ruleHolidayCountry = rule => {
+    const raw = rule?.time_window && typeof rule.time_window === "object"
+      ? (rule.time_window.holiday_country ?? rule.holiday_country)
+      : rule?.holiday_country;
+    return raw === "WEEKEND_ONLY" ? "WEEKEND_ONLY" : "CN";
+  };
+  const parseMinuteOfDay = text => {
+    if (!timeValid(String(text || ""))) return null;
+    const [h, m] = String(text).split(":").map(Number);
+    return h * 60 + m;
+  };
+  function localTimeParts(date, timeZone) {
+    try {
+      const parts = new Intl.DateTimeFormat("en-US", {
+        timeZone: timeZone || "Asia/Shanghai",
+        hour12: false,
+        weekday: "short",
+        hour: "2-digit",
+        minute: "2-digit",
+      }).formatToParts(date);
+      const map = Object.fromEntries(parts.map(p => [p.type, p.value]));
+      const wdMap = { Mon: 0, Tue: 1, Wed: 2, Thu: 3, Fri: 4, Sat: 5, Sun: 6 };
+      const hour = Number(map.hour) % 24;
+      const minute = Number(map.minute) || 0;
+      return { weekday: wdMap[map.weekday] ?? ((date.getDay() + 6) % 7), minuteOfDay: hour * 60 + minute };
+    } catch {
+      return { weekday: (date.getDay() + 6) % 7, minuteOfDay: date.getHours() * 60 + date.getMinutes() };
+    }
+  }
+  function matchesDayScope(dayScope, holidayCountry, weekday, cal, shiftedPrevDay) {
+    if (dayScope === "all") return true;
+    if (holidayCountry === "CN" && cal && !shiftedPrevDay) {
+      if (dayScope === "workdays_only" && typeof cal.is_cn_workday === "boolean") return cal.is_cn_workday;
+      if (dayScope === "holidays_only" && typeof cal.is_cn_holiday === "boolean") return cal.is_cn_holiday;
+    }
+    const isWeekend = weekday >= 5;
+    return dayScope === "workdays_only" ? !isWeekend : isWeekend;
+  }
+  function replacementApplies(scope, kind) {
+    return scope === "all" || scope === (kind === "conversation.reply" ? "conversation" : "plugin");
+  }
+  function hasRoutingDraft(task, draft) {
+    if (!draft) return false;
+    const patch = patchFor(task, draft);
+    return ["replacement_rules", "replacement_scope"].some(
+      field => Object.hasOwn(patch.changes, field) || patch.reset.includes(field));
+  }
+  function evaluateActiveRule(s, task) {
+    if (!task) return null;
+    const draft = s.drafts.get(task.kind);
+    const scope = draft ? effective(task, draft, "replacement_scope") : task.fields.replacement_scope?.value;
+    if (!replacementApplies(scope || "all", task.kind)) return null;
+    if (!hasRoutingDraft(task, draft) && Object.hasOwn(task, "active_rule")) {
+      return task.active_rule || null;
+    }
+    const rules = ruleOf(s, task.kind);
+    if (!rules.length) return null;
+    const cal = s.status?.calendar_context || null;
+    const now = cal?.evaluated_at ? new Date(cal.evaluated_at) : new Date();
+    if (Number.isNaN(now.getTime())) return null;
+    const ordered = rules.map((rule, order) => ({ rule, order }))
+      .sort((a, b) => ((Number.isInteger(b.rule.priority) ? b.rule.priority : 0)
+        - (Number.isInteger(a.rule.priority) ? a.rule.priority : 0)) || (a.order - b.order));
+    for (const { rule } of ordered) {
+      if (rule.enabled === false || !rule.provider_id) continue;
+      if (Array.isArray(rule.keywords) && rule.keywords.length > 0) continue;
+      const dayScope = ruleDayScope(rule);
+      const holidayCountry = ruleHolidayCountry(rule);
+      const tw = rule.time_window && typeof rule.time_window === "object" ? rule.time_window : null;
+      if (!tw && dayScope === "all") continue;
+      const tz = tw?.timezone || rule.timezone || "Asia/Shanghai";
+      const { weekday, minuteOfDay } = localTimeParts(now, tz);
+      const weekdays = Array.isArray(tw?.weekdays) && tw.weekdays.length ? tw.weekdays : [0, 1, 2, 3, 4, 5, 6];
+      const start = tw ? parseMinuteOfDay(tw.start) : null;
+      const end = tw ? parseMinuteOfDay(tw.end) : null;
+      let hit = false;
+      if (start === null || end === null) {
+        hit = dayScope !== "all" ? matchesDayScope(dayScope, holidayCountry, weekday, cal, false) : false;
+      } else if (start < end) {
+        const inRange = minuteOfDay >= start && minuteOfDay < end;
+        hit = inRange && (dayScope !== "all" ? matchesDayScope(dayScope, holidayCountry, weekday, cal, false) : weekdays.includes(weekday));
+      } else if (start > end) {
+        if (minuteOfDay >= start) {
+          hit = dayScope !== "all" ? matchesDayScope(dayScope, holidayCountry, weekday, cal, false) : weekdays.includes(weekday);
+        } else if (minuteOfDay < end) {
+          const prevDay = (weekday + 6) % 7;
+          hit = dayScope !== "all" ? matchesDayScope(dayScope, holidayCountry, prevDay, cal, true) : weekdays.includes(prevDay);
+        }
+      }
+      if (hit) {
+        return {
+          rule_id: String(rule.id || ""),
+          provider_id: String(rule.provider_id),
+          model: String(rule.model || ""),
+          day_scope: dayScope,
+          holiday_country: holidayCountry,
+          reason: "time",
+        };
+      }
+    }
+    return null;
+  }
   const refusalTerms = text => { const seen = new Set();
     return String(text || "").replace(/\r\n?/g, "\n").split(/[\n;；]+/).map(term => term.trim()).filter(term => {
       const key = term.toLocaleLowerCase(); if (!key || seen.has(key)) return false; seen.add(key); return true; }); };
@@ -3350,16 +6243,19 @@ window.CompanionModelsPage = (() => {
      对话回复也在列表里：纯时段规则由宿主在核心管线按轮临时切换 Provider。 */
   const policyTask = s => snapshot(s).find(task => task.kind === s.pol)
     || snapshot(s)[0] || null;
-  function ruleCard(s, task, rule, index) {
+  function ruleCard(s, task, rule, index, activeHit = null) {
     const info = taskName(task.kind), draft = s.drafts.get(task.kind), locked = s.loading || s.busy || s.denied || draft?.pending;
     const providers = available(s, task), picked = typeof rule.provider_id === "string" ? rule.provider_id : "";
     const extra = providers.some(provider => provider.id === picked) ? "" : picked ? `<option value="${esc(picked)}" selected>${esc(picked)} · 当前不可用</option>` : "";
     const window = rule.time_window && typeof rule.time_window === "object" ? rule.time_window : null;
+    const dayScope = ruleDayScope(rule), holidayCountry = ruleHolidayCountry(rule);
+    const isHit = Boolean(activeHit && rule.enabled !== false && activeHit.rule_id === rule.id);
     const ref = `${esc(task.kind)}:${index}`;
-    return `<li class="model-kw${rule.enabled === false ? " off" : ""}" data-rule-card="${ref}">
+    return `<li class="model-kw${rule.enabled === false ? " off" : ""}${isHit ? " is-hit" : ""}" data-rule-card="${ref}">
       <div class="model-kwh">
         <span class="model-ix">#${index + 1}</span>
         <input class="model-kn" value="${esc(rule.id || "")}" data-rule-id="${ref}" aria-label="规则名" ${locked ? "disabled" : ""}>
+        ${isHit ? `<span class="model-tag g model-rule-hit-badge" data-rule-active-badge="${ref}">● 当前生效</span>` : ""}
         <label class="model-switch sm"><input type="checkbox" data-rule-enabled="${ref}" ${rule.enabled === false ? "" : "checked"} ${locked ? "disabled" : ""}><i></i></label>
         <button type="button" class="button small danger" data-rule-del="${ref}" ${locked ? "disabled" : ""}>删除</button>
       </div>
@@ -3380,50 +6276,71 @@ window.CompanionModelsPage = (() => {
         <input class="model-mo" data-rule-model="${ref}" value="${esc(rule.model || "")}" placeholder="${esc(picked && providers.find(provider => provider.id === picked)?.supports_model_override ? "该模型提供方支持覆盖" : "留空沿用默认")}" ${locked ? "disabled" : ""}>
       </div>
       <div class="model-rule-time">
-        <label class="model-cap"><input type="checkbox" data-rule-window="${ref}" ${window ? "checked" : ""} ${locked ? "disabled" : ""}> 限定生效时段</label>
-        ${window ? `<div class="model-band" role="img" aria-label="${esc(timeText(window))}">${Array.from({ length: 24 }, (_, hour) =>
-          `<span class="model-band-cell${parseWindows(timeText(window)).has(hour) ? " on" : ""}${hour % 3 === 0 ? " tick" : ""}" title="${hour}:00">${hour % 3 === 0 ? hour : ""}</span>`).join("")}</div>
+        <div class="model-rule-time-head">
+          <label class="model-cap"><input type="checkbox" data-rule-window="${ref}" ${window ? "checked" : ""} ${locked ? "disabled" : ""}> 限定生效时段</label>
+          <div class="model-rule-day-controls">
+            <span class="model-cap">日期范围</span>
+            <select data-rule-day-scope="${ref}" aria-label="规则生效日期范围" ${locked ? "disabled" : ""}>${DAY_SCOPES.map(([id, label]) => `<option value="${id}" ${dayScope === id ? "selected" : ""}>${label}</option>`).join("")}</select>
+            ${dayScope !== "all" ? `<select data-rule-holiday-country="${ref}" aria-label="节假日日历口径" ${locked ? "disabled" : ""}>${HOLIDAY_COUNTRIES.map(([id, label]) => `<option value="${id}" ${holidayCountry === id ? "selected" : ""}>${label}</option>`).join("")}</select>` : ""}
+          </div>
+        </div>
+        ${window ? `<div class="model-band" role="img" aria-label="${esc(timeText(rule))}">${Array.from({ length: 24 }, (_, hour) =>
+          `<span class="model-band-cell${parseWindows(timeText(rule)).has(hour) ? " on" : ""}${hour % 3 === 0 ? " tick" : ""}" data-hour="${String(hour).padStart(2, "0")}" title="${hour}:00">${hour % 3 === 0 ? hour : ""}</span>`).join("")}</div>
         <div class="model-kwc">
           <span class="model-cap">开始</span><input class="model-num" data-rule-start="${ref}" value="${esc(window.start || "")}" maxlength="5" placeholder="09:00" ${locked ? "disabled" : ""}>
           <span class="model-cap">结束</span><input class="model-num" data-rule-end="${ref}" value="${esc(window.end || "")}" maxlength="5" placeholder="18:00" ${locked ? "disabled" : ""}>
           <span class="model-cap">时区</span><input class="model-mo" data-rule-zone="${ref}" value="${esc(window.timezone || "Asia/Shanghai")}" ${locked ? "disabled" : ""}>
         </div>
-        <p class="model-note">生效日：${esc(dayLabel(window.weekdays))} · 未选关键词时整段生效</p>` : ``}
+        <p class="model-note">${dayScope !== "all" ? `${esc(DAY_SCOPE_SHORT[dayScope])}（${holidayCountry === "WEEKEND_ONLY" ? "仅按周六日" : "中国法定节假日与调休"}）` : esc(dayLabel(window.weekdays))} · 未选关键词时整段生效</p>` : (dayScope !== "all" ? `<p class="model-note">整天按日期范围生效：${esc(DAY_SCOPE_SHORT[dayScope])}（${holidayCountry === "WEEKEND_ONLY" ? "仅按周六日" : "中国法定节假日与调休"}）</p>` : ``)}
       </div>
       ${Array.isArray(rule.keywords) && rule.keywords.length ? `<div class="model-chips">${rule.keywords.map(word => `<span class="model-kchip">${esc(word)}</span>`).join("")}</div>` : ""}
       <p class="model-rule-src">${esc(info.label)} · ${esc(task.kind)}</p></li>`; }
   function policyTaskOptions(s, picked) { return snapshot(s).map(task => {
     const info = taskName(task.kind), count = ruleOf(s, task.kind).length;
-    return `<option value="${esc(task.kind)}" ${task.kind === picked?.kind ? "selected" : ""}>${esc(info.label)} · ${esc(task.kind)}${count ? " · ${count} 条规则" : ""}</option>`;
+    return `<option value="${esc(task.kind)}" ${task.kind === picked?.kind ? "selected" : ""}>${esc(info.label)} · ${esc(task.kind)}${count ? ` · ${count} 条规则` : ""}</option>`;
   }).join(""); }
   function keywordPolicy(s) { const task = policyTask(s); if (!task) return '<p class="model-empty">当前没有可用的模型任务。</p>';
     const draft = s.drafts.get(task.kind), locked = s.loading || s.busy || s.denied || draft?.pending;
     const rules = ruleOf(s, task.kind), custom = !draft.inherited.replacement_rules;
     const inherited = task.fields.replacement_rules.inherited_value || "[]";
+    const savedSource = configSource(task.fields.replacement_rules.source);
+    const activeHit = evaluateActiveRule(s, task);
     return `<article class="model-pol-card"><header class="model-rule-title"><div><h3>关键词替换规则</h3>
-        <p class="model-note">命中时使用目标模型提供方。</p></div>
+        <p class="model-note">命中时使用目标模型提供方；支持结合时段与节假日/调休工作日范围。</p></div>
         <div class="model-rule-actions"><button type="button" class="button small" data-rule-add ${locked ? "disabled" : ""}>+ 新增规则</button></div></header>
-      <ul class="model-rules">${rules.length ? rules.map((rule, index) => ruleCard(s, task, rule, index)).join("") : '<li class="model-empty">这项任务还没有替换规则。</li>'}</ul>
-      <p class="model-note">上级默认规则 ${parseRules(inherited).length} 条 · 当前任务 ${rules.length} 条；${custom ? "已单独设置" : "跟随上级"}。</p>
+      <ul class="model-rules">${rules.length ? rules.map((rule, index) => ruleCard(s, task, rule, index, activeHit)).join("") : '<li class="model-empty">这项任务还没有替换规则。</li>'}</ul>
+      <p class="model-note">已保存规则来自${esc(savedSource)} · 上级默认规则 ${parseRules(inherited).length} 条 · 当前任务 ${rules.length} 条 · ${custom ? "单独设置" : "跟随上级"}</p>
       <details class="model-rule-json"><summary>JSON 源码</summary>
         <textarea rows="7" spellcheck="false" data-model-pol-json ${locked ? "disabled" : ""}>${esc(serializeRules(rules))}</textarea>
         <p class="model-note">失焦后提交；格式错误时保留原值。</p></details></article>`; }
   function peakPolicy(s) { const task = policyTask(s); if (!task) return '<p class="model-empty">当前没有可用的模型任务。</p>';
     const draft = s.drafts.get(task.kind), locked = s.loading || s.busy || s.denied || draft?.pending;
-    const rules = ruleOf(s, task.kind), windows = rules.filter(rule => !ruleKeywordText(rule) && rule.time_window);
+    const rules = ruleOf(s, task.kind), windows = rules.filter(rule => !ruleKeywordText(rule) && (rule.time_window || ruleDayScope(rule) !== "all"));
+    const saved = parseRules(task.fields.replacement_rules.value)
+      .filter(rule => !ruleKeywordText(rule) && (rule.time_window || ruleDayScope(rule) !== "all") && rule.enabled !== false);
     const providers = available(s, task), alternative = s.peak.provider;
+    const peakDayScope = DAY_SCOPE_SHORT[s.peak.day_scope] ? s.peak.day_scope : (s.peak.workdaysOnly ? "workdays_only" : "all");
+    const peakHolidayCountry = s.peak.holiday_country === "WEEKEND_ONLY" ? "WEEKEND_ONLY" : "CN";
+    const activeHit = evaluateActiveRule(s, task);
     const extra = providers.some(provider => provider.id === alternative) ? "" : alternative ? `<option value="${esc(alternative)}" selected>${esc(alternative)} · 当前不可用</option>` : "";
     return `<article class="model-pol-card">
-      <div class="model-phead"><div class="model-grow"><span class="model-eb">成本路由 · 可选</span><h3>高价时段替代</h3></div>
-        <div class="model-st2"><span class="model-tag ${s.peak.on ? (s.peak.provider ? "a" : "a") : "n"}">${s.peak.on ? (s.peak.provider ? "已启用" : "等待选择替代模型提供方") : "未启用"}</span>
-          <label class="model-switch"><input type="checkbox" data-peak-switch ${s.peak.on ? "checked" : ""} ${locked ? "disabled" : ""} aria-label="启用高价时段替代"><i></i></label></div></div>
+      <div class="model-phead"><div class="model-grow"><h3>高价时段替代</h3>
+        <p class="model-note">${esc(configSource(task.fields.replacement_rules.source))}已启用 ${saved.length} 条纯时段规则</p></div>
+        <div class="model-st2">${windows.some(rule => rule.enabled !== false) ? `<button type="button" class="button small" data-peak-pause ${locked ? "disabled" : ""}>暂停时段规则</button>` : ""}
+          <label class="model-switch"><input type="checkbox" data-peak-switch ${s.peak.on ? "checked" : ""} ${locked ? "disabled" : ""} aria-label="显示时段规则编辑器"><i></i></label></div></div>
       ${s.peak.on ? `<div class="model-pol-body">
         <label class="model-fd"><span class="model-cap">高价时段替代模型提供方 <em>时段内整体改走这里</em></span>
           <select data-peak-provider ${locked ? "disabled" : ""}><option value="">请选择替代模型提供方</option>${providers.map(provider => `<option value="${esc(provider.id)}" ${provider.id === alternative ? "selected" : ""}>${esc(provider.id)}</option>`).join("")}${extra}</select></label>
+        <div class="model-fd"><span class="model-cap">日期范围 <em>支持自动识别中国法定节假日与周末调休上班日</em></span>
+          <div class="model-peak-scope-row">
+            <div class="model-seg model-day-scope-seg" role="group" aria-label="高价时段生效日期范围">${[["all", "每天"], ["workdays_only", "仅工作日（含调休）"], ["holidays_only", "仅节假日与周末"]].map(([id, label]) =>
+              `<button type="button" data-peak-day-scope="${id}" aria-pressed="${peakDayScope === id}" class="${peakDayScope === id ? "on" : ""}" ${locked ? "disabled" : ""}>${label}</button>`).join("")}</div>
+            ${peakDayScope !== "all" ? `<select class="model-peak-country" data-peak-holiday-country aria-label="节假日日历口径" ${locked ? "disabled" : ""}>${HOLIDAY_COUNTRIES.map(([id, label]) => `<option value="${id}" ${peakHolidayCountry === id ? "selected" : ""}>${label}</option>`).join("")}</select>` : ""}
+          </div></div>
         <div class="model-fd"><span class="model-cap">高价时段 <em>点击格子切换 · 每行一个区间 · 支持跨午夜</em></span>
           <div class="model-band" data-peak-band>${Array.from({ length: 24 }, (_, hour) => {
             const on = peakWindows(s.peak).has(hour);
-            return `<button type="button" class="model-band-cell${on ? " on" : ""}${hour % 3 === 0 ? " tick" : ""}" data-peak-hour="${hour}" title="${hour}:00" aria-label="${hour}:00–${(hour + 1) % 24}:00" aria-pressed="${on}" ${locked ? "disabled" : ""}>${hour % 3 === 0 ? hour : ""}</button>`; }).join("")}</div>
+            return `<button type="button" class="model-band-cell${on ? " on" : ""}${hour % 3 === 0 ? " tick" : ""}" data-peak-hour="${hour}" data-hour="${String(hour).padStart(2, "0")}" title="${hour}:00" aria-label="${hour}:00–${(hour + 1) % 24}:00" aria-pressed="${on}" ${locked ? "disabled" : ""}>${hour % 3 === 0 ? hour : ""}</button>`; }).join("")}</div>
           <div class="model-hrs">${Array.from({ length: 24 }, (_, hour) => `<span>${hour % 3 === 0 ? hour : ""}</span>`).join("")}</div>
           <div class="model-hrl">
             <span class="lg"><i class="hi"></i>高价时段</span><span class="lg"><i class="lo"></i>默认路由</span>
@@ -3437,9 +6354,9 @@ window.CompanionModelsPage = (() => {
           <span class="model-grow"></span>
           <button type="button" class="button small primary" data-peak-apply ${locked ? "disabled" : ""}>写入这项任务的时段规则</button></div>
         <div class="model-runstat">
-          <div class="rs"><span>当前选择</span><b>${esc(s.peak.windows.replaceAll(String.fromCharCode(10), " · ") || "无")}</b></div>
+          <div class="rs"><span>当前选择</span><b>${esc(s.peak.windows.replaceAll(String.fromCharCode(10), " · ") || "无")} · ${esc(DAY_SCOPE_SHORT[peakDayScope])}</b></div>
           <div class="rs"><span>已配置时段规则</span><b>${windows.length} 条</b></div>
-          <div class="rs"><span>写入行为</span><b>替换本任务原有的纯时段规则</b></div>
+          <div class="rs"><span>当前命中状态</span><b>${activeHit ? `命中 ${esc(activeHit.rule_id)} → ${esc(activeHit.provider_id)}` : "当前走默认主路由"}</b></div>
         </div></div>` : ""}
       </article>`; }
   function refusalPolicy(s) { const task = policyTask(s); if (!task) return '<p class="model-empty">当前没有可用的模型任务。</p>';
@@ -3449,18 +6366,32 @@ window.CompanionModelsPage = (() => {
     const termsText = effective(task, draft, "refusal_terms") || "", terms = refusalTerms(termsText);
     return `<article class="model-pol-card">
       <div class="model-phead"><div class="model-grow"><span class="model-eb">安全兜底</span><h3>拒答替代</h3></div>
-        <div class="model-st2"><span class="model-tag ${on ? (fallback ? "g" : "a") : "n"}">${on ? (fallback ? "已启用 · 可重试一次" : "已开启 · 没有备用链路") : "未启用"}</span>
+        <div class="model-st2"><span class="model-tag ${on ? (fallback ? "g" : "a") : "n"}">${on ? (fallback ? "已启用" : "已开启 · 没有备用链路") : "未启用"}</span>
           <label class="model-switch"><input type="checkbox" data-refusal-switch ${on ? "checked" : ""} ${locked ? "disabled" : ""}><i></i></label></div></div>
       ${on ? `<div class="model-pol-body"><div class="model-rf2">
-        <label class="model-fd model-refusal-provider"><span class="model-cap">拒答替代模型</span>
-          <select data-refusal-provider aria-label="拒答替代模型" ${locked ? "disabled" : ""}><option value="">不使用备用模型</option>${providers.map(provider => `<option value="${esc(provider.id)}" ${provider.id === fallback ? "selected" : ""}>${esc(providerLabel(provider))}</option>`).join("")}${fallback && !providers.some(provider => provider.id === fallback) ? `<option value="${esc(fallback)}" selected>${esc(fallback)} · 当前不可用</option>` : ""}</select></label>
+        ${supportsFallbackChain(s) ? `<div class="model-fd model-refusal-provider"><label class="model-cap" for="refusal-fallback-add">拒答备用模型</label>
+          ${fallbackEditor({scope:"refusal:" + task.kind, value:fallback, providers, primary:providerFor(task, draft), disabled:locked, id:"refusal-fallback-add"})}</div>`
+          : `<label class="model-fd model-refusal-provider"><span class="model-cap">拒答替代模型</span>
+          <select data-refusal-provider aria-label="拒答替代模型" ${locked ? "disabled" : ""}><option value="">不使用备用模型</option>${providers.map(provider => `<option value="${esc(provider.id)}" ${provider.id === fallback ? "selected" : ""}>${esc(providerLabel(provider))}</option>`).join("")}${fallback && !providers.some(provider => provider.id === fallback) ? `<option value="${esc(fallback)}" selected>${esc(fallback)} · 当前不可用</option>` : ""}</select></label>`}
         <label class="model-fd"><span class="model-cap">拒答匹配词 <em>每行或用分号分隔</em></span>
           <textarea rows="6" maxlength="4096" spellcheck="false" data-refusal-terms ${locked ? "disabled" : ""}>${esc(termsText)}</textarea></label>
         <div class="model-fd"><span class="model-cap">已识别 <b data-refusal-count>${terms.length}</b> 条</span>
           <div class="model-rfchips" data-refusal-chips>${terms.map(term => `<span class="model-kchip">${esc(term)}</span>`).join("")}</div></div>
       </div></div>` : ""}
-      <div class="model-policy-foot">命中后使用备用模型重试一次</div></article>`; }
+      <div class="model-policy-foot">命中后按本任务的备用模型顺序重试</div></article>`; }
+  function normalizePolicyMode(s, task = policyTask(s)) {
+    if (task && coreReply(task) && s.pm === "refuse") s.pm = "kw";
+    return s.pm;
+  }
+  function syncPolicySaveButton(s, kind) {
+    if (!root || !s || !kind) return;
+    const task = taskOf(s, kind), draft = s.drafts.get(kind);
+    if (!task || !draft) return;
+    const save = [...root.querySelectorAll("[data-policy-save]")].find(button => button.dataset.policySave === kind);
+    if (save) save.disabled = s.busy || s.loading || s.denied || draft.stale || draft.pending || !dirty(task, draft);
+  }
   function replacementPolicy(s) { const task = policyTask(s), draft = task && s.drafts.get(task.kind);
+    normalizePolicyMode(s, task);
     const rules = task ? ruleOf(s, task.kind) : [];
     const modes = coreReply(task) ? [["kw", "关键词换模"], ["peak", "高价时段替代"]]
       : [["kw", "关键词换模"], ["peak", "高价时段替代"], ["refuse", "拒答替代"]];
@@ -3469,6 +6400,24 @@ window.CompanionModelsPage = (() => {
     const scopes = [["plugin", "仅插件调用"], ["conversation", "仅普通对话模型"], ["all", "全部生效"]];
     const panel = s.pm === "peak" ? peakPolicy(s) : s.pm === "refuse" && !coreReply(task) ? refusalPolicy(s) : keywordPolicy(s);
     const status = s.loading || (s.notice && s.notice !== "已读取当前任务配置。") ? notice(s) : "";
+    const activeHit = task ? evaluateActiveRule(s, task) : null;
+    const cal = s.status?.calendar_context || null;
+    const mainRoute = task && draft ? (coreReply(task) ? "AstrBot 当前会话模型" : (providerFor(task, draft) || "未设置")) : "";
+    const rulesField = task?.fields.replacement_rules;
+    const routeDraft = task && hasRoutingDraft(task, draft);
+    const previewLabel = routeDraft ? "草稿试算" : "已保存规则";
+    const sourceLabel = rulesField ? configSource(rulesField.source) : "";
+    const activeLabel = routeDraft ? "草稿命中规则" : "当前命中规则";
+    const defaultLabel = !replacementApplies(scope || "all", task?.kind)
+      ? "作用范围未包含此任务"
+      : routeDraft ? "草稿未命中时段规则" : "当前未命中时段规则";
+    const liveStatusBar = task ? `<div class="model-policy-live" role="status" aria-live="polite">
+      ${activeHit
+        ? `<span class="model-tag g model-hit-pill" data-active-rule-badge="${esc(task.kind)}">${activeLabel}：${esc(activeHit.rule_id)} → ${esc(activeHit.provider_id)}${activeHit.model && !coreReply(task) ? ` (${esc(activeHit.model)})` : ""}${activeHit.day_scope && activeHit.day_scope !== "all" ? ` · ${esc(DAY_SCOPE_SHORT[activeHit.day_scope] || activeHit.day_scope)}` : ""}</span>`
+        : `<span class="model-tag n model-hit-pill" data-active-rule-badge="${esc(task.kind)}">${defaultLabel} · 默认路由（${esc(mainRoute)}）</span>`}
+      <span class="model-policy-cal">${previewLabel} · ${s.layer === "window" ? "当前会话" : "角色视图"} · 已保存来源 ${esc(sourceLabel)}</span>
+      ${cal ? `<span class="model-policy-cal">今日日历：${esc(cal.local_date)} · ${esc(cal.holiday_label)}</span>` : ""}
+    </div>` : "";
     return `<div class="model-subpane model-policy">
       <div class="model-policy-bar">
         <div class="model-seg model-policy-modes" role="group" aria-label="替换策略">${modes.map(([id, label]) =>
@@ -3480,6 +6429,7 @@ window.CompanionModelsPage = (() => {
         ${task ? `<div class="model-pol-actions"><button type="button" class="button primary" data-policy-save="${esc(task.kind)}" ${s.busy || s.loading || s.denied || draft.stale || !dirty(task, draft) ? "disabled" : ""}>保存</button>
           <button type="button" class="button" data-policy-discard="${esc(task.kind)}" ${s.busy || s.loading || draft.pending ? "disabled" : ""}>放弃草稿</button></div>` : ""}
       </div>
+      ${liveStatusBar}
       ${status}
       <div class="model-policy-editor">${task ? panel : '<div class="model-empty">当前没有可用的模型任务。</div>'}</div>
     </div>`; }
@@ -3489,26 +6439,45 @@ window.CompanionModelsPage = (() => {
       ? `<section class="model-mlgd-box${s.legendOpen ? " is-open" : ""}"${s.legendOpen ? " open" : ""}><button type="button" class="model-mlgd-toggle" data-model-legend-toggle aria-expanded="${!!s.legendOpen}"><span class="model-mlgd-chev" aria-hidden="true">▸</span><span>模型提供方图例</span><small>${s.status.providers.length} 个 · ${s.legendOpen ? "收起" : "点击展开"}</small></button><div class="model-collapse-shell"><div class="model-collapse-inner"${s.legendOpen ? "" : ' aria-hidden="true" inert'}><div class="model-mlgd legend">${legend}</div></div></div></section>`
       : "";
     const inlineDock = useLiveDom() ? "" : selectionDock(s);
-    return `<div class="model-subpane">${globalDefaultsCard(s)}<div class="model-kpis">${fnKpis(s)}</div>${!(s.bad || s.denied) ? notice(s) : ""}<div class="model-queue-slot">${queue(s)}</div>${quickConfig(s)}${toolbar(s)}${legendBox}${body(s)}${inlineDock}</div>`; }
+    return `<div class="model-subpane">${globalDefaultsCard(s)}${reasoningPolicyCard(s)}${temperatureCard(s)}${staleHealthBanner(s)}<div class="model-kpis">${fnKpis(s)}</div>${!(s.bad || s.denied) ? notice(s) : ""}<div class="model-queue-slot">${queue(s)}</div>${quickConfig(s)}${toolbar(s)}${legendBox}${body(s)}${inlineDock}</div>`; }
   /* ---------- replacement policy: mutations ---------- */
   const ruleTarget = ref => { const [kind, index] = String(ref || "").split(":"); return { kind, index: Number(index) }; };
   /* Every rule edit funnels through here so the JSON the gateway reads stays canonical. */
-  function editRules(s, kind, mutate) { const task = taskOf(s, kind), draft = s.drafts.get(kind);
+  function editRules(s, kind, mutate, { defer = false } = {}) { const task = taskOf(s, kind), draft = s.drafts.get(kind);
     if (!task || !draft || draft.pending || s.busy || s.loading) return;
     const rules = ruleOf(s, kind).slice(); if (mutate(rules) === false) return;
     draft.values.replacement_rules = serializeRules(rules); draft.inherited.replacement_rules = false; draft.touched = true;
-    s.bad = false; s.notice = `${taskName(kind).label} 的替换规则已改动，保存本任务后生效。`; render(); }
+    s.bad = false; s.notice = `${taskName(kind).label} 的替换规则已改动，保存本任务后生效。`;
+    if (defer) { syncPolicySaveButton(s, kind); renderAfterChange(); } else render(); }
   function rulePatch(rule, patch) { Object.assign(rule, patch); }
+  function applyRuleWindowField(rule, t, value) {
+    if (!rule.time_window || typeof rule.time_window !== "object") {
+      rule.time_window = { timezone: "Asia/Shanghai", start: "09:00", end: "18:00", weekdays: [0, 1, 2, 3, 4, 5, 6] };
+    }
+    if (t.matches("[data-rule-start]")) rule.time_window.start = value;
+    else if (t.matches("[data-rule-end]")) rule.time_window.end = value;
+    else rule.time_window.timezone = value || "Asia/Shanghai";
+  }
   function ruleInput(s, event) { const t = event.target;
-    if (t.matches("[data-model-pol-search]")) { s.rule.query = t.value; render();
+    if (t.matches("[data-model-pol-search]")) {
+      if (event.type === "change" && t.value === (s.rule.query || "")) return;
+      const selStart = typeof t.selectionStart === "number" ? t.selectionStart : t.value.length;
+      const selEnd = typeof t.selectionEnd === "number" ? t.selectionEnd : selStart;
+      s.rule.query = t.value; render();
       const next = root.querySelector("[data-model-pol-search]");
-      if (next) { next.focus(); next.setSelectionRange(next.value.length, next.value.length); } return; }
+      if (next) { next.focus(); try { next.setSelectionRange(selStart, selEnd); } catch {} } return; }
     if (t.matches("[data-model-pol-json]")) { if (event.type !== "change") return; const task = policyTask(s); if (!task) return;
       const parsed = parseRules(t.value);
-      try { JSON.parse(t.value || "[]"); } catch { s.bad = true; s.notice = "JSON 解析失败，已保留原有规则。"; render(); return; }
-      editRules(s, task.kind, rules => { rules.length = 0; parsed.forEach(rule => rules.push(rule)); }); return; }
-    if (t.matches("[data-peak-provider]")) { s.peak.provider = t.value; render(); return; }
-    if (t.matches("[data-refusal-provider]")) { const task = policyTask(s), draft = task && s.drafts.get(task.kind);
+      try { JSON.parse(t.value || "[]"); } catch { s.bad = true; s.notice = "JSON 解析失败，已保留原有规则。"; renderAfterChange(); return; }
+      editRules(s, task.kind, rules => { rules.length = 0; parsed.forEach(rule => rules.push(rule)); }, { defer: true }); return; }
+    if (t.matches("[data-peak-provider]")) { if (event.type !== "change") return; s.peak.provider = t.value; render(); return; }
+    if (t.matches("[data-peak-holiday-country]")) {
+      if (event.type !== "change") return;
+      s.peak.holiday_country = t.value === "WEEKEND_ONLY" ? "WEEKEND_ONLY" : "CN";
+      s.peak.workdaysOnly = s.peak.day_scope === "workdays_only" && s.peak.holiday_country === "CN";
+      render(); return;
+    }
+    if (t.matches("[data-refusal-provider]")) { if (event.type !== "change") return; const task = policyTask(s), draft = task && s.drafts.get(task.kind);
       if (!task || !draft || draft.pending || s.busy || s.loading || s.denied) return;
       draft.values.fallback = t.value; draft.inherited.fallback = false;
       const adjusted = fitLimit(s, task, draft); draft.touched = true; s.bad = false;
@@ -3516,8 +6485,10 @@ window.CompanionModelsPage = (() => {
         : `${taskName(task.kind).label} 的拒答备用模型已改动，保存本任务后生效。`;
       render(); return; }
     if (t.matches("[data-peak-start]") || t.matches("[data-peak-end]")) { s.peak[t.matches("[data-peak-start]") ? "start" : "end"] = t.value;
-      if (event.type === "change") { if (timeValid(s.peak.start) && timeValid(s.peak.end) && s.peak.start !== s.peak.end)
-        s.peak.windows = `${s.peak.start}-${s.peak.end}`; render(); } return; }
+      if (timeValid(s.peak.start) && timeValid(s.peak.end) && s.peak.start !== s.peak.end) {
+        s.peak.windows = `${s.peak.start}-${s.peak.end}`;
+      }
+      if (event.type === "change") renderAfterChange(); return; }
     if (t.matches("[data-refusal-terms]")) { const task = policyTask(s), draft = task && s.drafts.get(task.kind);
       if (!task || !draft || draft.pending || s.busy || s.loading || s.denied) return;
       draft.values.refusal_terms = t.value; draft.inherited.refusal_terms = false; draft.touched = true;
@@ -3526,33 +6497,64 @@ window.CompanionModelsPage = (() => {
       if (count) count.textContent = String(terms.length);
       if (chips) chips.innerHTML = terms.length ? terms.map(term => `<span class="model-kchip">${esc(term)}</span>`).join("")
         : '<span class="model-empty">未填写词条 · 仍识别模型提供方的明确拒答标记</span>';
-      const save = [...root.querySelectorAll("[data-policy-save]")].find(button => button.dataset.policySave === task.kind);
-      if (save) save.disabled = draft.stale || draft.pending || !dirty(task, draft);
-      if (event.type === "change") render(); return; }
+      syncPolicySaveButton(s, task.kind);
+      if (event.type === "change") renderAfterChange(); return; }
     const idRef = t.dataset.ruleId, kwRef = t.dataset.ruleKeywords, matchRef = t.dataset.ruleMatch, logicRef = t.dataset.ruleLogic,
       prioRef = t.dataset.rulePriority, provRef = t.dataset.ruleProvider, modelRef = t.dataset.ruleModel,
-      startRef = t.dataset.ruleStart, endRef = t.dataset.ruleEnd, zoneRef = t.dataset.ruleZone;
-    const ref = idRef || kwRef || matchRef || logicRef || prioRef || provRef || modelRef || startRef || endRef || zoneRef;
+      startRef = t.dataset.ruleStart, endRef = t.dataset.ruleEnd, zoneRef = t.dataset.ruleZone,
+      dayScopeRef = t.dataset.ruleDayScope, holidayCountryRef = t.dataset.ruleHolidayCountry;
+    const ref = idRef || kwRef || matchRef || logicRef || prioRef || provRef || modelRef || startRef || endRef || zoneRef || dayScopeRef || holidayCountryRef;
     if (!ref) return;
     const { kind, index } = ruleTarget(ref);
     const name = t.matches("[data-rule-id]") ? "id" : t.matches("[data-rule-keywords]") ? "keywords" : t.matches("[data-rule-match]") ? "match_mode"
       : t.matches("[data-rule-logic]") ? "keyword_logic" : t.matches("[data-rule-priority]") ? "priority" : t.matches("[data-rule-provider]") ? "provider_id"
-      : t.matches("[data-rule-model]") ? "model" : "window";
+      : t.matches("[data-rule-model]") ? "model"
+      : t.matches("[data-rule-day-scope]") ? "day_scope"
+      : t.matches("[data-rule-holiday-country]") ? "holiday_country" : "window";
+    const isTextLike = ["id", "keywords", "model", "priority", "window"].includes(name);
+    if (!isTextLike && event.type !== "change") return;
     const value = name === "keywords" ? keywordChips(t.value) : name === "priority" ? (Number.isFinite(t.valueAsNumber) ? t.valueAsNumber : 0) : t.value;
-    /* Free-text fields must not re-render on every keystroke or the caret is lost. */
-    const typing = (name === "id" || name === "keywords" || name === "model") && event.type === "input";
+    /* Free-text and numeric rule fields must not re-render on every keystroke or focus/caret is lost. */
+    const typing = isTextLike && event.type === "input";
     if (typing) { const task = taskOf(s, kind), draft = s.drafts.get(kind);
       if (!task || !draft || draft.pending) return;
       const rules = ruleOf(s, kind).slice(); if (!rules[index]) return;
-      rules[index][name] = value;
+      if (name === "window") applyRuleWindowField(rules[index], t, value);
+      else rules[index][name] = value;
       draft.values.replacement_rules = serializeRules(rules); draft.inherited.replacement_rules = false; draft.touched = true;
+      syncPolicySaveButton(s, kind);
       return; }
     editRules(s, kind, rules => { const rule = rules[index]; if (!rule) return false;
+      if (name === "day_scope") {
+        const nextScope = DAY_SCOPE_SHORT[value] ? value : "all";
+        if (rule.time_window && typeof rule.time_window === "object") {
+          const nextCountry = rule.time_window.holiday_country || "CN";
+          if (nextScope === "all") {
+            delete rule.time_window.day_scope; delete rule.time_window.holiday_country; delete rule.time_window.workdays_only;
+          } else {
+            rule.time_window.day_scope = nextScope;
+            rule.time_window.holiday_country = nextCountry;
+            rule.time_window.workdays_only = nextScope === "workdays_only" && nextCountry === "CN";
+          }
+          delete rule.day_scope; delete rule.holiday_country;
+        } else {
+          if (nextScope === "all") { delete rule.day_scope; delete rule.holiday_country; }
+          else { rule.day_scope = nextScope; rule.holiday_country = rule.holiday_country || "CN"; }
+        }
+        return;
+      }
+      if (name === "holiday_country") {
+        const nextCountry = value === "WEEKEND_ONLY" ? "WEEKEND_ONLY" : "CN";
+        if (rule.time_window && typeof rule.time_window === "object") {
+          rule.time_window.holiday_country = nextCountry;
+          rule.time_window.workdays_only = ruleDayScope(rule) === "workdays_only" && nextCountry === "CN";
+        } else {
+          rule.holiday_country = nextCountry;
+        }
+        return;
+      }
       if (name !== "window") { rulePatch(rule, { [name]: value }); return; }
-      if (!rule.time_window || typeof rule.time_window !== "object") rule.time_window = { timezone: "Asia/Shanghai", start: "09:00", end: "18:00", weekdays: [0, 1, 2, 3, 4, 5, 6] };
-      if (t.matches("[data-rule-start]")) rule.time_window.start = value;
-      else if (t.matches("[data-rule-end]")) rule.time_window.end = value;
-      else rule.time_window.timezone = value || "Asia/Shanghai"; }); }
+      applyRuleWindowField(rule, t, value); }, { defer: isTextLike }); }
   function ruleClick(s, event) { const t = event.target;
     const save = t.closest("[data-policy-save]"); if (save) { saveTasks(s, [save.dataset.policySave]); return; }
     const discardButton = t.closest("[data-policy-discard]"); if (discardButton) { discard(s, [discardButton.dataset.policyDiscard]); return; }
@@ -3568,36 +6570,89 @@ window.CompanionModelsPage = (() => {
       s.peak.windows = formatWindows(cells); const first = peakSegments(s.peak.windows)[0];
       s.peak.start = first?.[0] || ""; s.peak.end = first?.[1] || "";
       render(); return; }
-    const preset = t.closest("[data-peak-preset]"); if (preset) { s.peak.windows = "09:00-12:00\n14:00-18:00"; s.peak.start = "09:00"; s.peak.end = "12:00"; render(); return; }
+    const peakScope = t.closest("[data-peak-day-scope]");
+    if (peakScope) {
+      const nextScope = DAY_SCOPE_SHORT[peakScope.dataset.peakDayScope] ? peakScope.dataset.peakDayScope : "all";
+      s.peak.day_scope = nextScope;
+      s.peak.workdaysOnly = nextScope === "workdays_only" && (s.peak.holiday_country || "CN") === "CN";
+      render(); return;
+    }
+    const preset = t.closest("[data-peak-preset]"); if (preset) { s.peak.windows = "09:00-12:00\n14:00-18:00"; s.peak.start = "09:00"; s.peak.end = "12:00"; s.peak.workdaysOnly = true; s.peak.day_scope = "workdays_only"; s.peak.holiday_country = "CN"; render(); return; }
     const clear = t.closest("[data-peak-clear]"); if (clear) { s.peak.windows = ""; s.peak.start = ""; s.peak.end = ""; render(); return; }
+    const pause = t.closest("[data-peak-pause]"); if (pause) { const task = policyTask(s); if (!task) return;
+      editRules(s, task.kind, rules => {
+        for (const rule of rules) {
+          if (!ruleKeywordText(rule) && (rule.time_window || ruleDayScope(rule) !== "all")) rule.enabled = false;
+        }
+      }); return; }
     const apply = t.closest("[data-peak-apply]"); if (apply) { const task = policyTask(s); if (!task) return;
       if (s.peak.on && !s.peak.provider) { s.bad = true; s.notice = "先选择时段替代的模型提供方。"; render(); return; }
       const segments = peakSegments(s.peak.windows);
-      if (s.peak.on && !segments.length) { s.bad = true; s.notice = "先设置至少一个有效时段。"; render(); return; }
+      const peakDayScope = DAY_SCOPE_SHORT[s.peak.day_scope] ? s.peak.day_scope : (s.peak.workdaysOnly ? "workdays_only" : "all");
+      const peakHolidayCountry = s.peak.holiday_country === "WEEKEND_ONLY" ? "WEEKEND_ONLY" : "CN";
+      if (s.peak.on && !segments.length && peakDayScope === "all") { s.bad = true; s.notice = "先设置至少一个有效时段，或选择工作日/节假日范围。"; render(); return; }
       editRules(s, task.kind, rules => { for (let index = rules.length - 1; index >= 0; index--)
-        if (!ruleKeywordText(rules[index]) && rules[index].time_window) rules.splice(index, 1);
-        if (s.peak.on) segments.forEach(([start, end]) => rules.push({ ...RULE_SEED,
-          id: "peak-" + start.replace(":", "") + "-" + end.replace(":", ""), provider_id: s.peak.provider,
-          time_window: { timezone: "Asia/Shanghai", start, end, weekdays: [0, 1, 2, 3, 4, 5, 6] } })); }); return; }
+        if (!ruleKeywordText(rules[index]) && (rules[index].time_window || ruleDayScope(rules[index]) !== "all")) rules.splice(index, 1);
+        if (s.peak.on) {
+          if (segments.length) {
+            segments.forEach(([start, end]) => {
+              const tw = { timezone: "Asia/Shanghai", start, end, weekdays: [0, 1, 2, 3, 4, 5, 6],
+                workdays_only: peakDayScope === "workdays_only" && peakHolidayCountry === "CN" };
+              if (peakDayScope !== "all") { tw.day_scope = peakDayScope; tw.holiday_country = peakHolidayCountry; }
+              rules.push({ ...RULE_SEED, id: "peak-" + start.replace(":", "") + "-" + end.replace(":", ""), provider_id: s.peak.provider, time_window: tw });
+            });
+          } else if (peakDayScope !== "all") {
+            rules.push({ ...RULE_SEED, id: "peak-" + peakDayScope, provider_id: s.peak.provider,
+              time_window: { timezone: "Asia/Shanghai", weekdays: [0, 1, 2, 3, 4, 5, 6], day_scope: peakDayScope, holiday_country: peakHolidayCountry,
+                workdays_only: peakDayScope === "workdays_only" && peakHolidayCountry === "CN" } });
+          }
+        } }); return; }
     const scope = t.closest("[data-model-scope]"); if (scope) { const task = policyTask(s), draft = task && s.drafts.get(task.kind);
       if (!draft || draft.pending || s.busy || s.loading || s.denied) return;
       draft.values.replacement_scope = scope.dataset.modelScope; draft.inherited.replacement_scope = false; draft.touched = true;
       s.notice = `${taskName(task.kind).label} 的替换范围已改动，保存本任务后生效。`; s.bad = false; render(); return; } }
   function ruleChange(s, event) { const t = event.target;
-    if (t.matches("[data-model-pol-task]")) { s.pol = t.value; render(); return; }
+    if (t.matches("[data-model-pol-task]")) { closeFallbackPopover(s, { restoreFocus: false, silent: true }); s.pol = t.value; normalizePolicyMode(s); render(); return; }
     if (t.matches("[data-peak-switch]")) { s.peak.on = t.checked; render(); return; }
+    if (t.matches("[data-peak-workdays]")) { s.peak.workdaysOnly = t.checked; s.peak.day_scope = t.checked ? "workdays_only" : "all"; render(); return; }
     if (t.matches("[data-refusal-switch]")) { const task = policyTask(s); const draft = task && s.drafts.get(task.kind);
       if (!task || !draft || draft.pending || s.busy || s.loading) return;
       draft.values.fallback_on_refusal = t.checked; draft.inherited.fallback_on_refusal = false; draft.touched = true;
       s.bad = false; s.notice = t.checked ? `${taskName(task.kind).label} 已开启拒答替代，保存本任务后生效。` : `${taskName(task.kind).label} 已关闭拒答替代，保存本任务后生效。`;
       render(); return; }
-    const enabled = t.dataset.ruleEnabled, window = t.dataset.ruleWindow;
+    const enabled = t.dataset.ruleEnabled, window = t.dataset.ruleWindow, workdays = t.dataset.ruleWorkdays;
     if (enabled) { const { kind, index } = ruleTarget(enabled);
       editRules(s, kind, rules => { const rule = rules[index]; if (!rule) return false; rule.enabled = t.checked; }); return; }
+    if (workdays) { const { kind, index } = ruleTarget(workdays);
+      editRules(s, kind, rules => {
+        if (!rules[index]?.time_window) return false;
+        rules[index].time_window = {
+          ...rules[index].time_window,
+          workdays_only: t.checked,
+          ...(t.checked ? { day_scope: "workdays_only", holiday_country: "CN" } : { day_scope: "all" }),
+        };
+      }); return; }
     if (window) { const { kind, index } = ruleTarget(window);
       editRules(s, kind, rules => { const rule = rules[index]; if (!rule) return false;
-        if (t.checked) rule.time_window = { timezone: "Asia/Shanghai", start: "09:00", end: "18:00", weekdays: [0, 1, 2, 3, 4, 5, 6] };
-        else delete rule.time_window; }); return; }
+        if (t.checked) {
+          const nextTw = { timezone: "Asia/Shanghai", start: "09:00", end: "18:00", weekdays: [0, 1, 2, 3, 4, 5, 6] };
+          if (rule.day_scope && rule.day_scope !== "all") {
+            nextTw.day_scope = rule.day_scope;
+            nextTw.holiday_country = rule.holiday_country || "CN";
+            nextTw.workdays_only = rule.day_scope === "workdays_only" && nextTw.holiday_country === "CN";
+            delete rule.day_scope; delete rule.holiday_country;
+          }
+          rule.time_window = nextTw;
+        } else {
+          if (rule.time_window?.day_scope && rule.time_window.day_scope !== "all") {
+            rule.day_scope = rule.time_window.day_scope;
+            rule.holiday_country = rule.time_window.holiday_country || "CN";
+          } else if (rule.time_window?.workdays_only === true) {
+            rule.day_scope = "workdays_only";
+            rule.holiday_country = "CN";
+          }
+          delete rule.time_window;
+        } }); return; }
     ruleInput(s, event); }
   function fnPane(s) { const sub = s.sub === "pol" ? replacementPolicy(s) : cfgPane(s);
     return `${semanticBanner()}${topbar(s)}${subtabBar(s)}${sub}`; }
@@ -3605,7 +6660,7 @@ window.CompanionModelsPage = (() => {
   function providerDrawerSpec(s) { const id = s.drawer; if (!id) return null;
     const provider = s.status?.providers.find(p => p.id === id); if (!provider) return null;
     const tasks = snapshot(s), asMain = tasks.filter(t => providerFor(t, s.drafts.get(t.kind)) === id);
-    const asFb = tasks.filter(t => rowFallback(t, s.drafts.get(t.kind)) === id);
+    const asFb = tasks.filter(t => fallbackList(rowFallback(t, s.drafts.get(t.kind))).includes(id));
     return {
       mode: "provider",
       kind: id,
@@ -3621,9 +6676,10 @@ window.CompanionModelsPage = (() => {
       <div class="model-sec"><button type="button" class="button primary" style="width:100%" data-drawer-goto="${esc(id)}">在任务路由中筛选此提供方</button></div>`,
     }; }
   function activeOverlaySpec(s) {
+    if (s.tab !== "fn") return null;
     const providerSpec = providerDrawerSpec(s);
     if (providerSpec) return providerSpec;
-    if (s.tab === "fn" && s.sub !== "pol") return taskInspectorSpec(s);
+    if (s.sub !== "pol") return taskInspectorSpec(s);
     return null;
   }
   function overlayMarkup(spec) {
@@ -4013,6 +7069,7 @@ window.CompanionModelsPage = (() => {
     }
   }
   function render() { if (!root || !state) return; const s = state;
+    renderSeq++;
     const spec = activeOverlaySpec(s);
     const mainHtml = `${tabBar(s)}${(s.bad || s.denied) ? notice(s) : ""}${pane(s)}`;
     if (useLiveDom()) {
@@ -4052,6 +7109,7 @@ window.CompanionModelsPage = (() => {
       }
       syncLiveDock(s);
       syncLiveOverlay(spec);
+      syncFbPortal(s);
       syncModelTabsOverflow();
     } else {
       const prevCard = root.querySelector?.("[data-fncard]");
@@ -4064,16 +7122,182 @@ window.CompanionModelsPage = (() => {
       }
     }
     window.lucide?.createIcons?.({attrs: {"aria-hidden": "true"}}); }
+  const EXTERNAL_MODAL_SELECTORS = [
+    "dialog[open]",
+    ".companion-tour",
+    ".ctour-layer",
+    '[data-companion-tour="active"]',
+    "#outputAlbumLightbox",
+    '[role="dialog"][aria-modal="true"]',
+  ];
+  const EXTERNAL_MODAL_QUERY = EXTERNAL_MODAL_SELECTORS.join(", ");
+  function isVisibleOverlayElement(el) {
+    if (!el) return false;
+    if (el.hidden === true || el.inert === true) return false;
+    if (el.getAttribute?.("aria-hidden") === "true") return false;
+    if (el.closest?.('[hidden], [aria-hidden="true"]')) return false;
+    if (typeof getComputedStyle === "function") {
+      try {
+        const cs = getComputedStyle(el);
+        if (cs && (cs.display === "none" || cs.visibility === "hidden")) return false;
+      } catch { }
+    }
+    return true;
+  }
+  function isOwnModelsOverlay(el) {
+    if (!el) return false;
+    return el === wsDrawer
+      || el === fbPortal
+      || Boolean(root?.contains?.(el))
+      || Boolean(fbPortal?.contains?.(el))
+      || Boolean(el.contains?.(root))
+      || Boolean(el.dataset?.fbPopover || el.dataset?.fbPicker)
+      || Boolean(el.matches?.("[data-fb-popover], [data-fb-picker], .model-drawer"))
+      || Boolean(el.closest?.("[data-fb-popover], [data-fb-picker], .model-drawer"));
+  }
+  function hasExternalModalOpen() {
+    if (typeof document === "undefined") return false;
+    if (typeof document.querySelectorAll === "function") {
+      const nodes = document.querySelectorAll(EXTERNAL_MODAL_QUERY);
+      for (const el of nodes) {
+        if (isOwnModelsOverlay(el)) continue;
+        if (isVisibleOverlayElement(el)) return true;
+      }
+      return false;
+    }
+    if (typeof document.querySelector === "function") {
+      for (const sel of EXTERNAL_MODAL_SELECTORS) {
+        const el = document.querySelector(sel);
+        if (el && !isOwnModelsOverlay(el) && isVisibleOverlayElement(el)) return true;
+      }
+    }
+    return false;
+  }
+  function isEditableElement(el) {
+    if (!el) return false;
+    const tag = String(el.tagName || "").toUpperCase();
+    return tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || Boolean(el.isContentEditable);
+  }
+  function resolveKeyFocusNode(event) {
+    const doc = typeof document !== "undefined" ? document : null;
+    const isDocRoot = node => !node || node === doc || node === doc?.body || node === doc?.documentElement;
+    if (!isDocRoot(event?.target)) return event.target;
+    if (!isDocRoot(doc?.activeElement)) return doc.activeElement;
+    return null;
+  }
+  function isFocusOutsideOwnInteractiveSurface(focusNode) {
+    if (!focusNode) return false;
+    const externalDialog = focusNode.closest?.(
+      'dialog[open], .companion-tour, .ctour-layer, [data-companion-tour="active"], #outputAlbumLightbox, [role="dialog"], [role="alertdialog"], [role="menu"]',
+    );
+    if (externalDialog && !isOwnModelsOverlay(externalDialog) && isVisibleOverlayElement(externalDialog)) {
+      return true;
+    }
+    if (isEditableElement(focusNode) && !isOwnModelsOverlay(focusNode)) {
+      return true;
+    }
+    return false;
+  }
   function handleKeydown(event) {
+    if (event.isComposing || event.keyCode === 229) return;
+    if (hasExternalModalOpen()) return;
+    const focusNode = resolveKeyFocusNode(event);
+    if (isFocusOutsideOwnInteractiveSurface(focusNode)) return;
     const s = state; if (!s || !root?.isConnected) return;
+    const consumeKey = () => {
+      event.preventDefault?.();
+      event.stopPropagation?.();
+      event.stopImmediatePropagation?.();
+    };
     if (s.tab === "quota") {
-      if (quotaWorkbench()?.handleKeydown?.(quotaCtx(s), event)) event.preventDefault?.();
+      if (quotaWorkbench()?.handleKeydown?.(quotaCtx(s), event)) consumeKey();
       return;
     }
     if (s.tab !== "fn") return;
+    if (s.fbPop) {
+      if (event.key === "Escape") {
+        closeFallbackPopover(s, { restoreFocus: true });
+        consumeKey();
+        return;
+      }
+      const inFbScope = !focusNode
+        || Boolean(fbPortal?.contains?.(focusNode))
+        || Boolean(focusNode.closest?.("[data-fb-popover], [data-fb-picker]"));
+      if (inFbScope && (event.key === "ArrowDown" || event.key === "ArrowUp")
+          && !(event.altKey || event.ctrlKey || event.metaKey || event.shiftKey)) {
+        if (String(focusNode?.tagName || "").toUpperCase() === "SELECT") return;
+        const ctx = fbPopoverContext(s, s.fbPop.key);
+        if (ctx && !ctx.disabled) {
+          const { selectableIds } = fbPopoverSelectable(
+            ctx.providers, ctx.primary, ctx.current, ctx.disabled, s.fbPop.source || "", s.fbPop.query || "",
+          );
+          if (selectableIds.length) {
+            const focusedToggle = focusNode?.closest?.("[data-fb-pop-toggle]");
+            const focusedId = focusedToggle?.dataset?.fbPopToggle || "";
+            const focusedIdx = focusedId ? selectableIds.indexOf(focusedId) : -1;
+            const cur = focusedIdx >= 0
+              ? focusedIdx
+              : (Number.isInteger(s.fbPop.activeIndex) ? s.fbPop.activeIndex : 0);
+            const delta = event.key === "ArrowDown" ? 1 : -1;
+            s.fbPop.activeIndex = ((cur + delta) % selectableIds.length + selectableIds.length) % selectableIds.length;
+            if (!useLiveDom() || !syncFbActiveOptionInPlace(s, { focusOption: Boolean(focusedToggle) })) {
+              render();
+              const searchEl = root.querySelector("[data-fb-pop-search]");
+              searchEl?.focus?.();
+              root.querySelector('[data-fb-pop-active="true"]')?.scrollIntoView?.({ block: "nearest" });
+            }
+          }
+          event.preventDefault?.();
+          return;
+        }
+      }
+      if (inFbScope && event.key === "Enter" && !(event.altKey || event.ctrlKey || event.metaKey || event.shiftKey)) {
+        const focusedToggle = focusNode?.closest?.("[data-fb-pop-toggle]");
+        if (focusedToggle) {
+          const toggleId = focusedToggle.dataset?.fbPopToggle || "";
+          if (toggleId && !focusedToggle.disabled && !focusedToggle.hasAttribute?.("disabled")) {
+            const ctx = fbPopoverContext(s, s.fbPop.key);
+            if (ctx && !ctx.disabled) {
+              const { selectableIds } = fbPopoverSelectable(
+                ctx.providers, ctx.primary, ctx.current, ctx.disabled, s.fbPop.source || "", s.fbPop.query || "",
+              );
+              const matchIdx = selectableIds.indexOf(toggleId);
+              if (matchIdx >= 0) s.fbPop.activeIndex = matchIdx;
+              fallbackChainInput(s, focusedToggle, "toggle", toggleId, s.fbPop.key, {
+                fromPopover: true,
+                preserveToggleFocus: toggleId,
+              });
+              event.preventDefault?.();
+              event.stopPropagation?.();
+            }
+          }
+          return;
+        }
+        const isActionBtn = Boolean(
+          focusNode?.closest?.(
+            "[data-fb-pop-open], [data-fb-pop-close], [data-fallback-chain-action], [data-fb-pop-source], [data-fb-pop-search-clear], button, a[href], select",
+          ),
+        );
+        if (!isActionBtn) {
+          const ctx = fbPopoverContext(s, s.fbPop.key);
+          if (ctx && !ctx.disabled) {
+            const { selectableIds } = fbPopoverSelectable(
+              ctx.providers, ctx.primary, ctx.current, ctx.disabled, s.fbPop.source || "", s.fbPop.query || "",
+            );
+            const idx = Number.isInteger(s.fbPop.activeIndex) ? s.fbPop.activeIndex : 0;
+            const chosenId = selectableIds[idx];
+            if (chosenId) {
+              fallbackChainInput(s, null, "toggle", chosenId, s.fbPop.key, { fromPopover: true, fromKeyboard: true });
+              event.preventDefault?.();
+              return;
+            }
+          }
+        }
+      }
+    }
     if (event.key === "Escape") {
-      if (s.drawer) { s.drawer = null; render(); event.preventDefault?.(); return; }
-      if (s.expanded) { s.expanded = null; render(); event.preventDefault?.(); return; }
+      if (s.drawer) { s.drawer = null; render(); consumeKey(); return; }
+      if (s.expanded) { s.expanded = null; render(); consumeKey(); return; }
     }
     if ((event.key === "ArrowUp" || event.key === "ArrowDown") && s.sub === "cfg" && s.expanded && !s.drawer) {
       if (event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
@@ -4105,9 +7329,16 @@ window.CompanionModelsPage = (() => {
     else if (id === "pricing" && !s.pricing?.loaded) pricingWorkbench()?.refresh?.(pricingCtx(s));
     else if (id === "quota" && !s.quota?.loaded) quotaWorkbench()?.refresh?.(quotaCtx(s));
   }
+  function clearTransientOverlays(s, { drawer = true, expanded = false, fbPop = true } = {}) {
+    if (!s) return;
+    if (fbPop && s.fbPop) closeFallbackPopover(s, { restoreFocus: false, silent: true });
+    if (drawer) s.drawer = null;
+    if (expanded) s.expanded = null;
+  }
   function selectTab(id, { notify = true } = {}) {
     if (!MODEL_TABS.has(id) || !state || !root?.isConnected) return false;
     if (state.tab !== id) {
+      clearTransientOverlays(state, { drawer: true, expanded: false, fbPop: true });
       state.tab = id;
       if (notify) onTabChange?.(id);
       loadTabData(state, id);
@@ -4120,44 +7351,147 @@ window.CompanionModelsPage = (() => {
     }
     return true;
   }
-  function focusQuota(section = "awareness") {
-    if (!state || !root?.isConnected) return false;
-    selectTab("quota", { notify: false });
-    if (section === "awareness") quotaWorkbench()?.openAwareness?.(quotaCtx(state));
+  let pendingTaskFocus = null;
+  function selectSub(sub, options = {}) {
+    if (!state || !root?.isConnected || !["cfg", "pol"].includes(sub)) return false;
+    selectTab("fn", { notify: false });
+    const nextMode = options && ["kw", "peak", "refuse"].includes(options.mode) ? options.mode : "";
+    let changed = false;
+    if (state.sub !== sub) {
+      clearTransientOverlays(state, { drawer: true, expanded: true, fbPop: true });
+      state.sub = sub;
+      changed = true;
+    }
+    if (sub === "pol" && nextMode) {
+      if (state.pm !== nextMode) {
+        closeFallbackPopover(state, { restoreFocus: false, silent: true });
+        state.pm = nextMode;
+        changed = true;
+      }
+      if (nextMode === "peak" && state.peak && !state.peak.on) {
+        state.peak.on = true;
+        changed = true;
+      }
+    }
+    if (sub === "pol") normalizePolicyMode(state);
+    if (changed) render();
     return true;
   }
+  function focusTask(kind, { openInspector = false } = {}) {
+    if (!kind || !state || !root?.isConnected) return false;
+    const s = state;
+    selectTab("fn", { notify: false });
+    clearTransientOverlays(s, { drawer: true, expanded: false, fbPop: true });
+    s.sub = "cfg";
+    s.view = "tasks";
+    s.providerFilter = null;
+    s.query = "";
+    s.custom = null;
+    s.lane = "all";
+    if (!s.status || s.loading) {
+      pendingTaskFocus = { kind, openInspector };
+      render();
+      return true;
+    }
+    pendingTaskFocus = null;
+    const task = taskOf(s, kind);
+    if (task) {
+      const laneKey = "lane:" + (task.lane === "foreground" ? "foreground" : "background");
+      if (s.groupCollapsed[laneKey]) s.groupCollapsed[laneKey] = false;
+      const ownerGroup = taskGroups(s).find(([, items]) => items.some(([k]) => k === kind));
+      if (ownerGroup && s.groupCollapsed[ownerGroup[0]]) s.groupCollapsed[ownerGroup[0]] = false;
+    }
+    if (openInspector) s.expanded = kind;
+    render();
+    const locate = () => {
+      if (!root?.isConnected) return;
+      const safe = globalThis.CSS?.escape?.(kind) || String(kind).replace(/["\\]/g, "\\$&");
+      const row = root.querySelector(`[data-task-row="${safe}"]`) || root.querySelector(`[data-model-open="${safe}"]`);
+      if (!row) return;
+      const reduced = Boolean(
+        document.body?.classList?.contains?.("reduce-motion")
+        || ["low", "off"].includes(document.documentElement?.dataset?.motion)
+        || window.matchMedia?.("(prefers-reduced-motion: reduce)")?.matches
+      );
+      row.scrollIntoView?.({ behavior: reduced ? "instant" : "smooth", block: "center" });
+      const trigger = row.matches?.("[data-model-open]") ? row : row.querySelector?.(`[data-model-open="${safe}"]`);
+      trigger?.focus?.({ preventScroll: true });
+      window.CompanionSearchHighlight?.(row);
+    };
+    if (typeof requestAnimationFrame === "function") requestAnimationFrame(locate);
+    else locate();
+    return true;
+  }
+  function focusQuota(section = "awareness", field = "") {
+    if (!state || !root?.isConnected) return false;
+    selectTab("quota", { notify: false });
+    if (section === "awareness") quotaWorkbench()?.openAwareness?.(quotaCtx(state), field);
+    return true;
+  }
+  const POINTER_DEFER_SELECTOR = 'button, a, label, summary, [role="button"], [role="tab"], [data-inspector-close], [data-drawer-close], [data-adv-toggle], .model-mask';
+  function handleDocumentClick(event) {
+    const s = state;
+    const startedInsideFb = fbPointerDownInside;
+    fbPointerDownInside = false;
+    if (!s || !s.fbPop || !root?.isConnected) return;
+    if (handledInsideClicks.has(event) || startedInsideFb) return;
+    const path = typeof event.composedPath === "function" ? event.composedPath() : null;
+    if (path) {
+      if (path.includes(root) || (fbPortal && path.includes(fbPortal))) return;
+    } else {
+      if (root.contains?.(event.target) || fbPortal?.contains?.(event.target)) return;
+    }
+    if (event.target && event.target.isConnected === false) return;
+    closeFallbackPopover(s, { restoreFocus: false });
+  }
   function handlePointerDown(event) {
-    if (event.target?.closest?.("button, [data-inspector-close], [data-drawer-close], [data-adv-toggle], .model-mask")) {
+    if (!isPrimaryPointerEvent(event)) return;
+    if (event.target?.closest?.("[data-fb-picker], [data-fb-popover]")) {
+      fbPointerDownInside = true;
+      armPointerGuard();
+    } else {
+      fbPointerDownInside = false;
+    }
+    if (event.target?.closest?.(POINTER_DEFER_SELECTOR)) {
       if (pointerResetTimer) { clearTimeout(pointerResetTimer); pointerResetTimer = null; }
       deferChangeRender = true;
+      armPointerGuard();
     }
   }
   function handlePointerUp() {
-    if (!deferChangeRender) return;
+    if (!deferChangeRender && !fbPointerDownInside) return;
     if (pointerResetTimer) clearTimeout(pointerResetTimer);
     pointerResetTimer = setTimeout(() => {
-      pointerResetTimer = null;
-      deferChangeRender = false;
-      if (deferredRenderPending) {
-        deferredRenderPending = false;
-        render();
-      }
+      resetPointerTransientState({ flushDeferred: true });
     }, 0);
   }
+  function handlePointerAbort() {
+    if (!deferChangeRender && !fbPointerDownInside && !deferredRenderPending && !pointerResetTimer && !pointerGuardTimer) return;
+    resetPointerTransientState({ flushDeferred: true });
+  }
   function click(event) {
-    if (pointerResetTimer) { clearTimeout(pointerResetTimer); pointerResetTimer = null; }
+    handledInsideClicks.add(event);
+    fbPointerDownInside = false;
+    clearPointerTimers();
+    const wasDeferred = deferredRenderPending;
+    const seqBefore = renderSeq;
     deferChangeRender = false;
     deferredRenderPending = false;
-    if (window.CompanionWorkbench.scopeHintClick(event)) return; const s = state; if (!s || !root?.isConnected) return;
+    if (window.CompanionWorkbench.scopeHintClick(event)) return;
+    const s = state; if (!s || !root?.isConnected) return;
     const tab = event.target.closest("[data-model-tab]");
     if (tab) { selectTab(tab.dataset.modelTab); return; }
-    if (s.tab === "voice") { voiceClick(s, event); return; }
-    if (s.tab === "image") { imageClick(s, event); return; }
-    if (s.tab === "search") { searchClick(s, event); return; }
-    if (s.tab === "laya") { layaClick(s, event); return; }
-    if (s.tab === "pricing") { pricingWorkbench()?.handleClick?.(pricingCtx(s), event); return; }
-    if (s.tab === "quota") { quotaWorkbench()?.handleClick?.(quotaCtx(s), event); return; }
-    fnClick(event); }
+    if (s.tab === "voice") voiceClick(s, event);
+    else if (s.tab === "image") imageClick(s, event);
+    else if (s.tab === "search") searchClick(s, event);
+    else if (s.tab === "laya") layaClick(s, event);
+    else if (s.tab === "pricing") pricingWorkbench()?.handleClick?.(pricingCtx(s), event);
+    else if (s.tab === "quota") quotaWorkbench()?.handleClick?.(quotaCtx(s), event);
+    else fnClick(event);
+    if (wasDeferred && renderSeq === seqBefore && root?.isConnected && state === s) {
+      render();
+    }
+  }
   function providerHover(event) {
     window.CompanionWorkbench.scopeHintReset(event);
     const s = state; if (!s || !root?.isConnected) return;
@@ -4176,7 +7510,7 @@ window.CompanionModelsPage = (() => {
   }
   /* ---------- lifecycle ---------- */
   function unmount() { version++;
-    if (pointerResetTimer) { clearTimeout(pointerResetTimer); pointerResetTimer = null; }
+    clearPointerTimers();
     if (overlayCloseTimer) { clearTimeout(overlayCloseTimer); overlayCloseTimer = null; }
     if (dockCloseTimer) { clearTimeout(dockCloseTimer); dockCloseTimer = null; }
     if (reportCloseTimer) { clearTimeout(reportCloseTimer); reportCloseTimer = null; }
@@ -4184,12 +7518,14 @@ window.CompanionModelsPage = (() => {
     if (advAnimTimer) { clearTimeout(advAnimTimer); advAnimTimer = null; }
     if (wsDrawer) wsDrawer.removeEventListener("transitionend", handleDrawerTransitionEnd);
     if (wsDock) wsDock.removeEventListener("transitionend", handleDockTransitionEnd);
+    destroyFbPortal();
     wsShell = wsMain = wsDock = wsMask = wsDrawer = wsQuotaModalHost = null; overlayWasOpen = false; dockWasOpen = false; dockHadReport = false;
-    deferChangeRender = false; deferredRenderPending = false;
+    deferChangeRender = false; deferredRenderPending = false; fbPointerDownInside = false; fbPopComposing = false; fbDragIndex = -1;
     if (root) { window.CompanionWorkbench.dismissScopeHints(root); root.removeEventListener("input", input); root.removeEventListener("change", input); root.removeEventListener("click", click); root.removeEventListener("pointerdown", handlePointerDown); root.removeEventListener("pointerover", providerHover); root.removeEventListener("pointerout", providerHover); root.removeEventListener("keydown", window.CompanionWorkbench.scopeHintKeydown); root.removeEventListener("focusin", window.CompanionWorkbench.scopeHintReset); root.removeEventListener("focusout", window.CompanionWorkbench.scopeHintReset); }
-    if (typeof document !== "undefined" && typeof document.removeEventListener === "function") { document.removeEventListener("keydown", handleKeydown); document.removeEventListener("pointerup", handlePointerUp); document.removeEventListener("pointercancel", handlePointerUp); }
-    if (typeof window !== "undefined" && typeof window.removeEventListener === "function") { window.removeEventListener("resize", handleModelTabsResize); }
-    if (state) { quotaWorkbench()?.unmount?.(state.quota); state.loading = false; state.busy = false; state.globalBusy = false; }
+    if (typeof document !== "undefined" && typeof document.removeEventListener === "function") { document.removeEventListener("keydown", handleKeydown, true); document.removeEventListener("pointerup", handlePointerUp); document.removeEventListener("pointercancel", handlePointerUp); document.removeEventListener("contextmenu", handlePointerAbort); document.removeEventListener("click", handleDocumentClick); }
+    if (typeof window !== "undefined" && typeof window.removeEventListener === "function") { window.removeEventListener("resize", handleModelTabsResize); window.removeEventListener("pointerup", handlePointerUp); window.removeEventListener("pointercancel", handlePointerUp); window.removeEventListener("blur", handlePointerAbort); window.removeEventListener("contextmenu", handlePointerAbort); }
+    if (state) { quotaWorkbench()?.unmount?.(state.quota); state.fbPop = null; state.loading = false; state.busy = false; state.globalBusy = false; }
+    pendingTaskFocus = null;
     root = null; state = null; path = taskPath = key = null; onTabChange = null; }
   function mount(element, options = {}) { unmount(); root = element; if (!root) return; onTabChange = typeof options.onTabChange === "function" ? options.onTabChange : null; const product = window.CompanionProduct;
     /* 这里原先先判断 hosted()，桥还没注入时直接写「从 AstrBot 管理界面打开陪伴小屋后…」。
@@ -4211,13 +7547,19 @@ window.CompanionModelsPage = (() => {
       : !Object.hasOwn(options,"endpoint") && roleEndpoint?.startsWith(PREFIX)
         ? roleEndpoint.slice(PREFIX.length) : taskPath;
     windowAvailable=Object.hasOwn(options,"endpoint") || !product.selection || Boolean(product.selection()?.target_id);
-    key = "companion-model-edit.v2:" + JSON.stringify([identity.installation_id, identity.operator_id, taskPath, windowAvailable]);
-    state = states.get(key) || { status: null, drafts: new Map(), selection: [], expanded: null, layer: "role", view: "tasks", custom: null, lane: "all", providerFilter: null, query: "", sub: "cfg", av: "slot", pm: "kw", slotDraft: {}, quickOpen: false, legendOpen: false, groupCollapsed: {}, advOpen: {}, providerTests: {}, testing: new Set(),
-      globalDraft: null, globalBusy: false, globalNotice: "", globalBad: false, globalRestartRequired: false,
-      drawer: null, expOpen: {}, pol: null, rule: { query: "", picked: [], report: null, testing: false }, peak: { on: true, provider: "", start: "09:00", end: "12:00", windows: "09:00-12:00\n14:00-18:00" },
+    const derivedLayer = options.layer
+      ? options.layer
+      : (!Object.hasOwn(options, "endpoint") && typeof product.selection === "function" && Boolean(product.selection()?.target_id))
+        ? "window"
+        : "role";
+    key = "companion-model-edit.v2:" + JSON.stringify([identity.installation_id, identity.operator_id, taskPath, windowAvailable, derivedLayer]);
+    state = states.get(key) || { status: null, drafts: new Map(), selection: [], expanded: null, layer: derivedLayer, view: "tasks", custom: null, lane: "all", providerFilter: null, query: "", sub: "cfg", av: "slot", pm: "kw", slotDraft: {}, quickOpen: false, legendOpen: false, groupCollapsed: {}, advOpen: {}, providerTests: {}, testing: new Set(),
+      globalDraft: null, globalBusy: false, globalNotice: "", globalBad: false, globalRestartRequired: false, followMatrixOpen: false, followMatrixDraft: {}, fbPop: null,
+      staleReport: null, staleScanned: false, staleBusy: false, staleFrom: "", staleTo: "", staleNotice: "", staleBad: false, staleReceipt: null, staleReceiptOpen: true, staleBannerPref: undefined, staleBannerManual: false, clearStaleFallback: true,
+      drawer: null, expOpen: {}, pol: null, rule: { query: "", picked: [], report: null, testing: false }, peak: { on: true, provider: "", start: "09:00", end: "12:00", windows: "09:00-12:00\n14:00-18:00", workdaysOnly: true, day_scope: "workdays_only", holiday_country: "CN" },
       tab: "fn",
       voice: { data: null, draft: null, loaded: false, loading: false, busy: false, testing: false, bad: false, notice: "", ui: { lang: "ja" },
-        editorOpen: false, catalog: null, catalogLoading: false, editorId: null, editorValues: {}, creating: false, ttsBusy: false, ttsTesting: false, ttsTestResults: {}, createDraft: { type: "", id: "" } },
+        editorOpen: false, catalog: null, catalogLoading: false, editorId: null, editorValues: {}, creating: false, ttsBusy: false, ttsTesting: false, ttsTestResults: {}, createDraft: { key: "", id: "" } },
       image: { data: null, draft: null, loaded: false, loading: false, busy: false, testing: null, endpointTesting: null, endpointTests: {}, endpointTestKeys: {}, bad: false, notice: "",
         view: "generate", config: null, configBase: null, configDraft: null, configText: null, configTextBase: null,
         configLoading: false, configSaving: false, configBad: false, configNotice: "",
@@ -4227,13 +7569,18 @@ window.CompanionModelsPage = (() => {
       pricing: pricingWorkbench()?.createState?.() || { loaded: false, loading: false, busy: false, data: null, draft: null },
       quota: quotaWorkbench()?.createState?.() || { loaded: false, loading: false, busy: false, data: null, wizard: null },
       loading: false, busy: false, bad: false, denied: false, notice: "" };
-    state.layer ||= "role"; if(!windowAvailable)state.layer="role"; state.providerTests ||= {}; state.testing ||= new Set();
+    state.layer = windowAvailable ? derivedLayer : "role"; state.providerTests ||= {}; state.testing ||= new Set();
+    state.staleReport ??= null; state.staleScanned = Boolean(state.staleScanned); state.staleBusy = false; state.staleFrom ||= ""; state.staleTo ||= ""; state.staleNotice ||= ""; state.staleBad = Boolean(state.staleBad); state.staleReceipt ??= null; state.staleReceiptOpen = state.staleReceiptOpen !== false; if (state.staleBannerPref === undefined) state.staleBannerPref = readStaleBannerPref(); state.staleBannerManual = Boolean(state.staleBannerManual); state.clearStaleFallback ??= true;
     state.quickOpen = Boolean(state.quickOpen); state.legendOpen = Boolean(state.legendOpen); state.groupCollapsed ||= {}; state.advOpen ||= {};
-    state.globalDraft ??= null; state.globalBusy = false; state.globalNotice ||= ""; state.globalBad = Boolean(state.globalBad); state.globalRestartRequired = Boolean(state.globalRestartRequired);
+    state.globalDraft ??= null; state.globalBusy = false; state.globalNotice ||= ""; state.globalBad = Boolean(state.globalBad); state.globalRestartRequired = Boolean(state.globalRestartRequired); state.followMatrixOpen = Boolean(state.followMatrixOpen); state.followMatrixDraft ||= {};
     /* 展开状态按对象保存：刷新、切任务、切页回来都保持上次展开的分组，
        不再每次回到“全收起”或“全展开”。 */
-    state.expOpen = { ...restoreExpanded(key), ...(state.expOpen || {}) }; state.voice.lastTest ||= null; state.voice.editorValues ||= {}; state.voice.ttsTestResults ||= {}; state.voice.ttsTesting ||= false; state.voice.createDraft ||= { type: "", id: "" }; state.image.endpointTests ||= {}; state.image.endpointTestKeys ||= {}; state.image.endpointTesting ||= null; state.configDraft ||= null; state.peak ||= { on: true, provider: "", start: "09:00", end: "12:00" }; state.testing ||= new Set(); state.peak.windows ||= "09:00-12:00\n14:00-18:00"; state.laya ||= { data: null, draft: null, logs: [], logsScope: "all", logsScopeKind: "", logsLoading: false, loaded: false, loading: false, busy: false, stale: false, bad: false, notice: "", test: null, preview: null, previewText: "", deployOpen: null }; state.laya.logsScope ||= "all"; state.laya.logsScopeKind ||= ""; state.laya.deployOpen ??= null; state.search ||= { data: null, draft: null, loaded: false, loading: false, busy: false, stale: false, bad: false, notice: "" }; state.pricing ||= pricingWorkbench()?.createState?.() || { loaded: false, loading: false, busy: false, data: null, draft: null }; state.quota ||= quotaWorkbench()?.createState?.() || { loaded: false, loading: false, busy: false, data: null, wizard: null }; state.hoverProvider = "";
+    state.expOpen = { ...restoreExpanded(key), ...(state.expOpen || {}) }; state.voice.lastTest ||= null; state.voice.editorValues ||= {}; state.voice.ttsTestResults ||= {}; state.voice.ttsTesting ||= false; state.voice.createDraft ||= { key: "", id: "" }; state.image.endpointTests ||= {}; state.image.endpointTestKeys ||= {}; state.image.endpointTesting ||= null; state.configDraft ||= null; state.peak ||= { on: true, provider: "", start: "09:00", end: "12:00" }; state.testing ||= new Set(); state.peak.windows ||= "09:00-12:00\n14:00-18:00"; state.laya ||= { data: null, draft: null, logs: [], logsScope: "all", logsScopeKind: "", logsLoading: false, loaded: false, loading: false, busy: false, stale: false, bad: false, notice: "", test: null, preview: null, previewText: "", deployOpen: null }; state.laya.logsScope ||= "all"; state.laya.logsScopeKind ||= ""; state.laya.deployOpen ??= null; state.search ||= { data: null, draft: null, loaded: false, loading: false, busy: false, stale: false, bad: false, notice: "" }; state.pricing ||= pricingWorkbench()?.createState?.() || { loaded: false, loading: false, busy: false, data: null, draft: null }; state.quota ||= quotaWorkbench()?.createState?.() || { loaded: false, loading: false, busy: false, data: null, wizard: null }; state.hoverProvider = "";
     const requestedTab = typeof options.initialTab === "string" && MODEL_TABS.has(options.initialTab) ? options.initialTab : "";
+    state.peak.workdaysOnly ??= true;
+    state.peak.day_scope ||= (state.peak.workdaysOnly ? "workdays_only" : "all");
+    state.peak.holiday_country ||= "CN";
+    state.fbPop = null;
     if (requestedTab) {
       state.tab = requestedTab;
       pricingWorkbench()?.consumePendingTab?.();
@@ -4248,8 +7595,8 @@ window.CompanionModelsPage = (() => {
     states.set(key, state);
     state.sub = options.sub === "pol" ? "pol" : "cfg";
     root.addEventListener("input", input); root.addEventListener("change", input); root.addEventListener("click", click); root.addEventListener("pointerdown", handlePointerDown); root.addEventListener("pointerover", providerHover); root.addEventListener("pointerout", providerHover); root.addEventListener("keydown", window.CompanionWorkbench.scopeHintKeydown); root.addEventListener("focusin", window.CompanionWorkbench.scopeHintReset); root.addEventListener("focusout", window.CompanionWorkbench.scopeHintReset);
-    if (typeof document !== "undefined" && typeof document.addEventListener === "function") { document.addEventListener("keydown", handleKeydown); document.addEventListener("pointerup", handlePointerUp); document.addEventListener("pointercancel", handlePointerUp); }
-    if (typeof window !== "undefined" && typeof window.addEventListener === "function") { window.addEventListener("resize", handleModelTabsResize, { passive: true }); }
+    if (typeof document !== "undefined" && typeof document.addEventListener === "function") { document.addEventListener("keydown", handleKeydown, true); document.addEventListener("pointerup", handlePointerUp); document.addEventListener("pointercancel", handlePointerUp); document.addEventListener("contextmenu", handlePointerAbort); document.addEventListener("click", handleDocumentClick); }
+    if (typeof window !== "undefined" && typeof window.addEventListener === "function") { window.addEventListener("resize", handleModelTabsResize, { passive: true }); window.addEventListener("pointerup", handlePointerUp); window.addEventListener("pointercancel", handlePointerUp); window.addEventListener("blur", handlePointerAbort); window.addEventListener("contextmenu", handlePointerAbort); }
     render();
     loadTabData(state, state.tab); }
   /* Only the mounted scope can block navigation. Retained drafts belonging to
@@ -4257,12 +7604,13 @@ window.CompanionModelsPage = (() => {
   function imageChangedFields(i) {
     const changed = [], same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
     const labels = {enabled:'启用开关', backend:'后端模式', base_url:'API 地址', model:'模型 ID', name:'自定义名称',
-      platform:'协议', timeout_seconds:'超时秒数', api_key:'API Key', clear_api_key:'清除已保存密钥',
+      platform:'协议', timeout_seconds:'超时秒数', idle_unload_seconds:'空闲自动释放显存等待秒数', api_key:'API Key', clear_api_key:'清除已保存密钥',
       custom_headers:'自定义请求头', clear_custom_headers:'清除已保存请求头', quality:'图片质量',
       response_format:'返回格式',
       size_label:'尺寸标签', width:'宽度', height:'高度', max_reference_images:'最多参考图',
       comfyui:'ComfyUI', sd_webui:'SD WebUI', network:'下载网络', download_proxy:'下载代理',
       clear_download_proxy:'清除已保存代理', use_environment_proxy:'使用系统代理',
+      proxy_api_requests:'生图提交也使用图片代理',
       parameters:'生图参数', operation_routes:'调用顺序', generate:'文生图', edit:'改图',
       mask_edit:'蒙版局部改图', workflows:'工作流', legacy_options:'兼容参数'};
     const compare = (base, draft, prefix) => {
@@ -4303,6 +7651,19 @@ window.CompanionModelsPage = (() => {
       if (s.globalDraft.provider_id !== g.provider_id) changed.push('陪伴通用模型 · 全局主模型提供方');
       if (s.globalDraft.fallback_provider_id !== g.fallback_provider_id) changed.push('陪伴通用模型 · 全局备用模型提供方');
     }
+    if (reasoningPolicyDirty(s)) {
+      changed.push('陪伴通用模型 · 后台任务思考强度');
+    }
+    /* 温度卡是独立的框，未保存项也单列：只改温度时上面那组不该出现。 */
+    if (temperatureDirty(s)) {
+      const g = globalDefaultsInfo(s);
+      if (temperatureDraft(s.globalDraft.conversation_temperature) !== g.conversation_temperature) {
+        changed.push('陪伴通用模型 · 对话温度');
+      }
+      if (Boolean(s.globalDraft.background_temperature_locked) !== g.background_temperature_locked) {
+        changed.push('陪伴通用模型 · 后台任务温度锁 0');
+      }
+    }
     for (const task of snapshot(s)) {
       const draft = s.drafts.get(task.kind);
       if (!draft) continue;
@@ -4322,7 +7683,8 @@ window.CompanionModelsPage = (() => {
     if (s.image && imageConfigDirty(s.image)) changed.push(...imageChangedFields(s.image));
     if (s.laya && layaDirty(s.laya)) {
       const labels = {enabled:'启用决策', mode:'运行方式', endpoint:'服务地址', local_model_path:'本地模型路径',
-        remote_model:'判断模型名', api_key:'API Key', proxy:'代理地址', timeout_seconds:'请求超时', followup_confidence_threshold:'连续接话置信阈值'};
+        remote_model:'判断模型名', api_key:'API Key', proxy:'代理地址', timeout_seconds:'请求超时',
+        followup_confidence_threshold:'连续接话置信阈值', turn_intent_bundle_enabled:'单次意图汇总路由'};
       for (const name of Object.keys(layaChanges(s.laya))) {
         if (name === 'decision_fields') changed.push(...LAYA_DECISION_FIELDS.filter(([key]) =>
           s.laya.draft.decision_fields[key] !== (s.laya.data.decision_fields?.[key] !== false)).map(([, label]) => `Laya · ${label}`));
@@ -4344,9 +7706,11 @@ window.CompanionModelsPage = (() => {
       return {error:'模型配置正在处理，请稍后保存。'};
     if ([...s.drafts.values()].some(draft => draft.pending) || s.voice?.pending)
       return {error:'上次保存结果待核对，请回到模型配置中核对原请求。'};
-    if (globalDefaultsDirty(s)) {
+    if (globalDefaultsDirty(s) || reasoningPolicyDirty(s) || temperatureDirty(s)) {
       await saveGlobalDefaults(s);
-      if (globalDefaultsDirty(s)) return {error:s.globalNotice || '陪伴通用模型尚未保存。'};
+      if (globalDefaultsDirty(s) || reasoningPolicyDirty(s) || temperatureDirty(s)) {
+        return {error:s.globalNotice || '陪伴通用模型尚未保存。'};
+      }
     }
     const kinds = snapshot(s).filter(task => {const draft = s.drafts.get(task.kind); return draft && dirty(task, draft);}).map(task => task.kind);
     if (kinds.length) {
@@ -4378,5 +7742,89 @@ window.CompanionModelsPage = (() => {
   }
   const isBusy = () => Boolean(state && (state.busy || state.globalBusy || state.voice?.busy || state.voice?.ttsBusy
     || state.voice?.ttsTesting || state.image?.busy || state.image?.configSaving || state.laya?.busy || state.search?.busy || pricingWorkbench()?.isBusy?.(state.pricing) || quotaWorkbench()?.isBusy?.(state.quota)));
-  return { mount, unmount, selectTab, focusQuota, isDirty, isBusy, changedFields, saveBeforeLeave, discardChanges };
+  window.CompanionSearchRegistry?.register?.("module.models", () => [
+    {
+      group: "models.surface",
+      groupTitle: "模型与连接 · 功能模型",
+      section: "reasoning",
+      sectionTitle: "后台任务思考强度",
+      field: "background_reasoning_policy",
+      label: "后台任务思考强度（跟随提供商 / 智能省流 / 低思考 / 关闭）",
+      help: "控制后台结构化任务的思考强度：默认跟随 AstrBot 模型提供商页配置，也可按需切为智能省流、低思考或尽量关闭思考。",
+      aliases: [
+        "思考强度", "后台思考", "后台任务思考强度", "后台思考强度", "推理强度",
+        "reasoning", "reasoning_policy", "background_reasoning_policy",
+        "跟随模型提供商", "智能省流", "低思考省流", "关闭思考",
+      ],
+      location: {
+        next: "manage", tab: "models", modelsTab: "fn", modelsSub: "cfg",
+        root: "#modelWorkspace",
+        selector: '[data-reasoning-policy-card], [data-global-default-field="background_reasoning_policy"]',
+      },
+    },
+    {
+      group: "models.surface",
+      groupTitle: "模型与连接 · 功能模型",
+      section: "pol",
+      sectionTitle: "替换策略",
+      field: "models_replacement_policy",
+      label: "模型替换策略（关键词换模 / 高价时段替代 / 拒答兜底）",
+      help: "按关键词、高价高峰时段或模型拒答自动切换备选模型路由，保护体验与成本。",
+      aliases: ["替换策略", "关键词换模", "高价时段", "高价时段替代", "拒答兜底", "多备选模型链", "闲时省钱替代"],
+      location: { next: "manage", tab: "models", modelsTab: "fn", modelsSub: "pol", root: "#modelWorkspace", selector: '[data-model-pm="peak"], .model-pol-card, #modelWorkspace' },
+    },
+    {
+      group: "models.surface",
+      groupTitle: "模型与连接 · 模型体检",
+      section: "stale",
+      sectionTitle: "失效模型体检与一键替换",
+      field: "models_stale_health_replace",
+      label: "失效模型体检与一键全局替换（A → B）",
+      help: "自动检测已下线或失效的模型 Provider 绑定，支持显式选择新模型一键跨层替换，绝不静默降级。",
+      aliases: ["失效模型替换", "失效模型体检", "一键替换失效模型", "模型体检", "失效模型", "一键全局替换", "批量替换模型", "全站模型体检"],
+      location: { next: "manage", tab: "models", modelsTab: "fn", root: "#modelWorkspace", selector: "[data-stale-scan], #modelWorkspace" },
+    },
+    {
+      group: "models.surface",
+      groupTitle: "模型与连接 · Laya 决策模型",
+      section: "laya",
+      sectionTitle: "AstrBot 原生判断模型",
+      field: "laya_astrbot_provider_mode",
+      label: "Laya 接入 AstrBot 原生判断提供商（mode=astrbot）",
+      help: "无需独立部署 Laya 服务，直接复用 AstrBot 已配置的轻量判断模型提供方。",
+      aliases: ["AstrBot判断", "AstrBot判断提供商", "AstrBot原生判断", "Laya原生判断", "astrbot_provider_id"],
+      location: { next: "manage", tab: "models", modelsTab: "laya", root: "#modelWorkspace", selector: '[data-laya-field="mode"]' },
+    },
+    {
+      group: "models.surface",
+      groupTitle: "模型与连接 · 语音模型",
+      section: "voice",
+      sectionTitle: "语音分渠道覆盖",
+      field: "voice_channel_overrides",
+      label: "语音分渠道覆盖（私聊 / 群聊按语种独立指定 TTS）",
+      help: "为私聊或群聊场景及不同语种单独指定朗读语音提供方与发音人。",
+      aliases: ["语音渠道覆盖", "语音分渠道覆盖", "分语种语音", "渠道 TTS 覆盖"],
+      location: { next: "manage", tab: "models", modelsTab: "voice", root: "#modelWorkspace" },
+    },
+    {
+      group: "models.surface",
+      groupTitle: "模型与连接 · 计价与汇率",
+      section: "pricing",
+      sectionTitle: "阶梯定价与按次计价",
+      field: "pricing_tier_and_turn_rules",
+      label: "模型阶梯定价、按调用轮次计价与缓存费率细项",
+      help: "按上下文长度分阶梯单价、固定按次计费以及提示词缓存读写费率精确核算费用。",
+      aliases: ["阶梯定价", "按调用轮次计价", "按次计价", "缓存费率", "阶梯费率"],
+      location: { next: "manage", tab: "models", modelsTab: "pricing", root: "#modelWorkspace" },
+    },
+  ]);
+
+  const MODEL_SUBS = Object.freeze(["cfg", "pol"]);
+  const MODEL_POL_MODES = Object.freeze(["kw", "peak", "refuse"]);
+  return {
+    mount, unmount, selectTab, selectSub, focusTask, focusQuota, isDirty, isBusy, changedFields, saveBeforeLeave, discardChanges,
+    MODEL_TABS: Object.freeze([...MODEL_TABS]),
+    MODEL_SUBS,
+    MODEL_POL_MODES,
+  };
 })();

@@ -11,6 +11,85 @@
    - 幂等：保存沿用 operation_key + edit_token，结果未确认时锁编辑并只重试原请求。
    - 草稿：sessionStorage 按 installation + operator + 当前对象/角色 + group 隔离，切页不丢。 */
 "use strict";
+/* 三段式参数微词典（这是什么 / 推荐默认值 / 什么时候需要改）。
+   不承载界面精简开关，避免与三档配置视图（CompanionConfigTiers）产生多套互不连通的开关。 */
+window.CompanionGlossary = (() => {
+  const GLOSSARY = Object.freeze({
+    proactive_intensity_preset: {
+      what: "控制她平时主动找你说话的整体积极度与大致字数节奏。",
+      rec: "推荐「均衡」：既能自然寒暄，又不会频繁刷屏。",
+      when: "觉得太安静时可切到「偏活跃」，想极省流量时改「安静」或关闭主动总开关。",
+    },
+    max_contacts_24h: {
+      what: "限制 24 小时内她最多主动发起几次联系，不含你先发消息时的正常回复。",
+      rec: "默认 4–6 次最接近真人朋友的日常频率。",
+      when: "如果你希望她一天多惦记几次，或者想严控模型费用时调整。",
+    },
+    silence_min_confidence: {
+      what: "主动草稿写完后的「开口把握门槛」（0–1），把握不足就安静不发。",
+      rec: "默认值已经过日常对话校准，一般保持不变即可。",
+      when: "若觉得她经常欲言又止可略微调低；若觉得有些主动消息太生硬可略微调高。",
+    },
+    dedup_min_overlap_ratio: {
+      what: "检测新草稿与最近消息的文字重合度，避免反复说同一句话。",
+      rec: "默认阈值能拦住明显复读，同时不误伤正常问候。",
+      when: "仅当你发现她偶尔重复类似表达，或误杀太多正常消息时再微调。",
+    },
+    group_nsfw_image_review_enabled: {
+      what: "在群聊里发图前，先让视觉审核模型检查一次图片是否适合公开群聊。",
+      rec: "公共群聊强烈建议开启；纯私人测试群可按需关闭。",
+      when: "需要防止群聊误发擦边图、降低封群风险时开启。",
+    },
+    group_nsfw_image_review_mode: {
+      what: "审核发现敏感画面时的处理动作：拦截不发、仅记日志提醒等。",
+      rec: "推荐拦截不发，保护群聊安全。",
+      when: "仅调试审核灵敏度时才临时切到仅记录模式。",
+    },
+    group_nsfw_image_review_sensitivity: {
+      what: "判定敏感画面的松紧尺度：越严格越不容易漏过，但也可能多拦普通泳装/立绘。",
+      rec: "推荐「标准」档位。",
+      when: "群规很严时选「严格」，二次元画风误拦偏多时改「宽松」。",
+    },
+    max_calls_per_turn: {
+      what: "同一轮对话里，允许她最多连续生成几张图片。",
+      rec: "推荐 1–3 次（或选「不限」），防止单轮意外连发多图。",
+      when: "画图费用偏高或群里有人频繁刷图时调小即可。",
+    },
+    enable_daily_token_soft_limit: {
+      what: "每日 Token 软预算闸门：超过预算后优先暂停后台反思、整理等非核心消耗。",
+      rec: "按量付费 API 建议开启，正常聊天不受影响。",
+      when: "想控制每日账单上限时开启。",
+    },
+    part_gap_ms: {
+      what: "一条长回复拆成多句发出时，两句之间的自然打字停顿（毫秒）。",
+      rec: "默认 1200–1800ms 接近真人打字节奏。",
+      when: "希望回复更干脆可调小，喜欢慢节奏打字感可略调大。",
+    },
+    rest_reply_mode: {
+      what: "当角色处于「睡觉 / 休息」时段，你发消息时的回应策略。",
+      rec: "默认智能判断：普通闲聊会轻声迷糊回应，急事仍能叫醒。",
+      when: "希望她作息更严格或永远秒回时调整。",
+    },
+    quiet_enabled: {
+      what: "在设定的深夜/忙碌时段暂停主动联系，不会半夜把你吵醒。",
+      rec: "建议开启并设为 23:00–08:00。",
+      when: "作息昼夜颠倒或希望全天随时可主动找你时修改时段或关闭。",
+    },
+    followup_confidence_threshold: {
+      what: "群聊没人点名时，Laya 判断继续接话所需的最低置信度（0 表示关闭）。",
+      rec: "推荐 40%–55%：自然接住话题又不爱抢话。",
+      when: "觉得她在群里太爱插话就调高，觉得太安静就调低。",
+    },
+  });
+  const glossaryOf = name => (Object.prototype.hasOwnProperty.call(GLOSSARY, name) ? GLOSSARY[name] : null);
+  return {
+    GLOSSARY,
+    glossaryOf,
+    get: glossaryOf,
+    has: name => glossaryOf(name) !== null,
+  };
+})();
+
 window.CompanionWorkbench = (() => {
   const PREFIX = "/astrbot_plugin_private_companion/";
   const STORE = "companion-workbench.v1:";
@@ -50,7 +129,8 @@ window.CompanionWorkbench = (() => {
     configuration_window_selection_required: "此设置包含按窗口或用户关系生效的内容。请先在上方选择窗口，再查看和保存。",
     configuration_window_selection_mismatch: "此设置对应的私聊与所选窗口不同。请在上方选择需要配置的私聊窗口后编辑。",
     configuration_revision_conflict: "配置已经更新。草稿已保留，读取新版本后再核对。",
-    configuration_request_invalid: "请求格式有误或内容过大（角色头像上限 24 KB）。草稿已保留，请调整后再重试。",
+    configuration_payload_too_large: "提交内容过大（角色档案上限 96 KB、头像上限 24 KB，其他分区上限 32 KB）。草稿已保留，请精简内容或重新选择头像后再重试。",
+    configuration_request_invalid: "配置请求未通过校验，已有草稿会保留。请重新读取后重试。",
     configuration_target_unavailable: "所选会话当前不可用，请在账号与会话中重新选择。",
     configuration_target_inactive: "所选私聊与当前配置上下文不一致，请重新选择账号与会话。",
     configuration_target_changed: "所选会话或角色已经变化，请重新读取后再操作。",
@@ -86,7 +166,7 @@ window.CompanionWorkbench = (() => {
     operation_scope_mismatch: "操作与当前作用范围不一致，请重新读取后再试。",
     scope_installation_mismatch: "当前页面对应的安装实例已变化，请刷新页面后重试。",
     role_binding_changed: "当前角色绑定已变化，请重新读取后再保存。",
-    supervisor_fenced: "插件运行代际已切换，请重新读取页面后再试。",
+    supervisor_fenced: "插件已重载，请读取最新设置后再保存。",
     dashboard_identity_required: "请从已登录的 AstrBot 管理界面打开陪伴小屋。",
     core_access_required: "当前账号没有管理权限。",
     staging_not_initialized: "角色数据尚未加载，请重新读取。",
@@ -167,7 +247,7 @@ window.CompanionWorkbench = (() => {
     recall_configuration_invalid: "请核对转写条数、字数与时间窗的取值范围。",
     screen_scope_invalid: "屏幕解读按会话生效，请选择一个已初始化的私聊对象。",
     screen_target_changed: "当前对象或角色绑定已变化，请重新读取。",
-    screen_configuration_invalid: "请核对开关与素材字数上限。",
+    screen_configuration_invalid: "请核对屏幕开关、字数上限以及轮询与冷却时长范围。",
     device_phone_scope_invalid: "手机感知设置按会话生效，请选择一个已初始化的私聊对象。",
     device_phone_target_changed: "当前对象或角色绑定已变化，请重新读取。",
     device_phone_configuration_invalid: "请核对手机感知开关与隐私配置参数。",
@@ -235,7 +315,21 @@ window.CompanionWorkbench = (() => {
 
   const e = value => String(value ?? "").replace(/[&<>"']/g, c =>
     ({"&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"}[c]));
-  const error = (code, confirmed = false) => Object.assign(new Error(code), {code, confirmed});
+  const error = (code, confirmed = false, reason = "") => Object.assign(new Error(code), {
+    code, confirmed, reason: typeof reason === "string" ? reason : "",
+  });
+  const REQUEST_INVALID_REASONS = {
+    "configuration request is too large": "单次提交的配置内容超出上限（角色档案 96 KB，其他分区 32 KB）。草稿已保留，请精简长文本或重新选择头像后再重试。",
+    "configuration request exceeds 96 KB limit": "角色档案单次提交超过 96 KB 上限。草稿已保留，请精简长文本或重新选择头像后再重试。",
+    "configuration request exceeds 32 KB limit": "单次提交的配置内容超过 32 KB 上限。草稿已保留，请精简内容后再重试。",
+    "unexpected configuration query": "配置查询参数格式有误，请刷新页面后重试。",
+    "unknown configuration section": "当前接口不支持该配置分组，请刷新页面后重试。",
+    "setup uses the confirmed administrator window": "引导向导固定编辑已确认的核心管理员窗口，请刷新向导后重试。",
+    "unexpected or missing configuration fields": "配置请求缺少必要字段，请刷新页面后再保存。",
+    "provide a stable operation key, edit token and explicit changes": "配置版本令牌或变更内容无效，请重新读取配置后再保存。",
+    "duplicate field": "配置请求中存在重复字段，请刷新页面后重试。",
+    "nonfinite value": "配置数值包含非法非有限值，请核对数字输入后再保存。",
+  };
   function relative(path) {
     if (typeof path !== "string" || !path.startsWith(PREFIX)) throw error("invalid_response");
     const route = path.slice(PREFIX.length);
@@ -257,9 +351,16 @@ window.CompanionWorkbench = (() => {
     && ["ok", "error"].includes(value.status)
     && Object.keys(value).every(name => ENVELOPE_KEYS.has(name))
     && (value.status === "error" || hasOwn(value, "data"));
-  const localized = (problem, fallback) => errors[problem?.code]
-    || (isCode(problem?.message) ? errors[problem.message] : problem?.message)
-    || fallback;
+  const localized = (problem, fallback) => {
+    const code = problem?.code || (isCode(problem?.message) ? problem.message : "");
+    if (code === "configuration_request_invalid") {
+      const reason = typeof problem?.reason === "string" ? problem.reason.trim() : "";
+      if (reason && REQUEST_INVALID_REASONS[reason]) return REQUEST_INVALID_REASONS[reason];
+    }
+    return errors[problem?.code]
+      || (isCode(problem?.message) ? errors[problem.message] : problem?.message)
+      || fallback;
+  };
   /* 服务端的明确回绝与「结果未知」必须分开处理：
      - 明确回绝：待核对请求必须结束，否则一次校验失败就把编辑器永久锁死；
      - 结果未知：请求可能已落库，继续沿用同一个操作标识核对，不能重发新请求。
@@ -287,16 +388,56 @@ window.CompanionWorkbench = (() => {
      the background refresh still reconciles the edit token. */
   const READ_CACHE = new Map();
   const READ_CACHE_MS = 15000;
+  const IN_FLIGHT_GETS = new Map();
+  let getCacheEpoch = 0;
+  const stableQueryKey = value => {
+    if (value == null) return "";
+    if (typeof value !== "object") return String(value);
+    if (Array.isArray(value)) return "[" + value.map(stableQueryKey).join(",") + "]";
+    const keys = Object.keys(value).filter(k => value[k] !== undefined).sort();
+    return "{" + keys.map(k => JSON.stringify(k) + ":" + stableQueryKey(value[k])).join(",") + "}";
+  };
+  const clonePayload = payload => {
+    if (payload == null || typeof payload !== "object") return payload;
+    try { return JSON.parse(JSON.stringify(payload)); } catch (_) { return payload; }
+  };
   const readCache = key => {
     const item = READ_CACHE.get(key);
     if (!item || Date.now() - item.at > READ_CACHE_MS) { READ_CACHE.delete(key); return null; }
-    return JSON.parse(JSON.stringify(item.payload));
+    return clonePayload(item.payload);
   };
   const writeCache = (key, payload) => {
     if (READ_CACHE.size > 256) READ_CACHE.clear();
-    try { READ_CACHE.set(key, {at: Date.now(), payload: JSON.parse(JSON.stringify(payload))}); } catch {}
+    try { READ_CACHE.set(key, {at: Date.now(), payload: clonePayload(payload)}); } catch {}
   };
-  const clearReadCache = () => READ_CACHE.clear();
+  const clearReadCache = () => {
+    getCacheEpoch += 1;
+    READ_CACHE.clear();
+    IN_FLIGHT_GETS.clear();
+  };
+  const localDedupGet = (cacheKey, fetcher, {bypassCache = false, dedupOnly = false} = {}) => {
+    if (bypassCache) {
+      try { return Promise.resolve(fetcher()); } catch (err) { return Promise.reject(err); }
+    }
+    if (!dedupOnly) {
+      const cached = readCache(cacheKey);
+      if (cached) return Promise.resolve(cached);
+    }
+    if (IN_FLIGHT_GETS.has(cacheKey)) return IN_FLIGHT_GETS.get(cacheKey).then(clonePayload);
+    const epochAtStart = getCacheEpoch;
+    let raw;
+    try { raw = Promise.resolve(fetcher()); } catch (err) { return Promise.reject(err); }
+    const shared = raw.then(value => {
+      if (IN_FLIGHT_GETS.get(cacheKey) === shared) IN_FLIGHT_GETS.delete(cacheKey);
+      if (epochAtStart === getCacheEpoch) writeCache(cacheKey, value);
+      return value;
+    }, err => {
+      if (IN_FLIGHT_GETS.get(cacheKey) === shared) IN_FLIGHT_GETS.delete(cacheKey);
+      throw err;
+    });
+    IN_FLIGHT_GETS.set(cacheKey, shared);
+    return shared.then(clonePayload);
+  };
 
   /* === 字段契约：把后端 FieldDefinition 收敛成渲染所需的最小形状 === */
   function contract(name, definition, choices = null) {
@@ -1127,10 +1268,27 @@ window.CompanionWorkbench = (() => {
       ? ` title="允许范围：${e(exactRange)}"` : "";
     const bounds = item.hasBounds
       ? `<span class="wb-range"${rangeTitle}>${e(minShown)} – ${e(maxShown)}${percent ? "%" : ""}</span>` : "";
-    const unit = percent ? " %" : "";
+    const unit = percent ? "%" : (item.unit || "");
+    if (item.kind === "int" && item.minimum === -1 && !item.choices && item.quotaChips !== false) {
+      const numericVal = Number(value);
+      const isUnlimited = numericVal === -1;
+      const allowZero = item.quotaAllowZero !== false;
+      const isDisabledVal = allowZero && numericVal === 0;
+      const isCustom = !isUnlimited && !isDisabledVal;
+      return `<div class="wb-quota-control" data-wb-quota-control="${e(item.name)}">`
+        + `<div class="wb-quota-chips" role="group" aria-label="${e(item.label || item.name)}快捷预设">`
+        + `<button type="button" class="wb-quota-chip${isUnlimited ? " is-active" : ""}" data-wb-quota-preset="-1" data-wb-quota-field="${e(item.name)}" aria-pressed="${isUnlimited}"${dis}>∞ 不限</button>`
+        + (allowZero ? `<button type="button" class="wb-quota-chip${isDisabledVal ? " is-active" : ""}" data-wb-quota-preset="0" data-wb-quota-field="${e(item.name)}" aria-pressed="${isDisabledVal}"${dis}>禁止</button>` : "")
+        + `<button type="button" class="wb-quota-chip${isCustom ? " is-active" : ""}" data-wb-quota-preset="custom" data-wb-quota-field="${e(item.name)}" aria-pressed="${isCustom}"${dis}>自定义</button>`
+        + `</div>`
+        + `<span class="wb-number wb-quota-input${isCustom ? " is-custom" : " is-preset"}">`
+        + `<input type="number" data-wb-field="${e(item.name)}" min="${e(minRaw)}" max="${e(maxRaw)}" step="${e(step)}" value="${shown}"${isCustom ? "" : ' tabindex="-1" aria-hidden="true"'} aria-label="${e(item.label || item.name)}自定义数值"${dis}>`
+        + (unit && isCustom ? `<span class="wb-unit">${e(unit)}</span>` : "")
+        + `${isCustom ? bounds : ""}</span></div>`;
+    }
     return `<span class="wb-number"><input type="number" data-wb-field="${e(item.name)}"`
       + ` min="${e(minRaw)}" max="${e(maxRaw)}"`
-      + ` step="${e(step)}" value="${shown}"${dis}>${unit ? `<span class="wb-unit">${unit.trim()}</span>` : ""}${bounds}</span>`;
+      + ` step="${e(step)}" value="${shown}"${dis}>${unit ? `<span class="wb-unit">${e(unit)}</span>` : ""}${bounds}</span>`;
   }
 
   function isWideFieldItem(item) {
@@ -1177,19 +1335,118 @@ window.CompanionWorkbench = (() => {
     return {spans, gridMode: ""};
   }
 
-  function fieldMarkup(state, container, name, spanClass = "") {
+  function provenanceBadgeMarkup(state, name, item, provenance, container) {
+    if (container.presentation === "journal") return "";
+    const entry = provenance?.[name];
+    const writeLayer = item.writeLayer || container.writeLayer;
+    if (writeLayer === "window" && container.layers.length > 1 && entry) {
+      if (entry.explicit === true && entry.layer === "window") {
+        return `<span class="wb-prov-badge is-override" data-wb-provenance="override">本会话覆盖</span>`;
+      }
+      if (entry.explicit === false && entry.layer === "role") {
+        return `<span class="wb-prov-badge is-inherit" data-wb-provenance="role">跟随角色</span>`;
+      }
+    }
+    if (writeLayer === "role" && Array.isArray(state.status?.shadowed_window_fields)
+        && state.status.shadowed_window_fields.includes(name)) {
+      return `<span class="wb-prov-badge is-shadowed" data-wb-provenance="shadowed"`
+        + ` title="已有具体会话单独覆盖了此项，角色默认值在该会话不生效">已被会话覆盖</span>`;
+    }
+    return "";
+  }
+
+  function layerBannerMarkup(state, container) {
+    if (!state.status || container.presentation === "journal") return "";
+    if (container.writeLayer === "role") {
+      const shadowed = Array.isArray(state.status.shadowed_window_fields)
+        ? state.status.shadowed_window_fields : [];
+      if (!shadowed.length) return "";
+      const windows = Array.isArray(state.status.shadowed_windows) ? state.status.shadowed_windows : [];
+      const preview = shadowed.slice(0, 3)
+        .map(name => container.fields[name]?.label || name).join("、");
+      const more = shadowed.length > 3 ? ` 等 ${shadowed.length} 项` : "";
+      const winLabel = windows.length ? `有 ${windows.length} 个具体会话` : "有具体会话";
+      const canResetCurrent = Boolean(container.resetWindowPath)
+        && windows.some(item => item && item.is_current_window);
+      return `<div class="wb-layer-banner is-shadowed" role="status" data-wb-layer-banner="shadowed">`
+        + `${icon("layers")}<span>${e(winLabel)}覆盖了 ${e(preview)}${e(more)}；这些会话运行时会优先使用会话覆盖值。</span>`
+        + (canResetCurrent
+          ? `<button type="button" class="button small" data-wb-action="reset-window-all"${state.locked() ? " disabled" : ""}>清除当前会话覆盖</button>`
+          : "")
+        + `</div>`;
+    }
+    if (container.writeLayer === "window" && container.resetWindowPath) {
+      const overrides = Array.isArray(state.status.window_override_fields)
+        ? state.status.window_override_fields
+        : Object.entries(state.status.provenance || {})
+            .filter(([, prov]) => prov?.explicit === true && prov.layer === "window")
+            .map(([name]) => name);
+      if (!overrides.length) return "";
+      return `<div class="wb-layer-banner is-window" role="status" data-wb-layer-banner="window">`
+        + `${icon("layers")}<span>当前会话已单独覆盖 ${overrides.length} 项设置，其余项跟随角色通用默认。</span>`
+        + `<button type="button" class="button small" data-wb-action="reset-window-all"${state.locked() ? " disabled" : ""}>全部恢复跟随角色</button>`
+        + `</div>`;
+    }
+    return "";
+  }
+
+  function glossaryMarkup(state, name) {
+    const entry = window.CompanionGlossary?.glossaryOf?.(name);
+    if (!entry) return "";
+    const open = Boolean(state.openGlossaries?.has?.(name));
+    const popId = `${state.instanceId}-gloss-${name}`;
+    return `<button type="button" class="wb-glossary-btn${open ? " is-open" : ""}" data-wb-glossary-btn="${e(name)}" aria-expanded="${open}" aria-controls="${e(popId)}" title="查看通俗说明">?</button>`
+      + (open
+        ? `<div class="wb-glossary-card" id="${e(popId)}" role="region" aria-label="参数通俗说明">`
+          + `<div><strong>这是什么：</strong><span>${e(entry.what)}</span></div>`
+          + `<div><strong>推荐默认值：</strong><span>${e(entry.rec)}</span></div>`
+          + `<div><strong>什么时候需要改：</strong><span>${e(entry.when)}</span></div>`
+          + `</div>`
+        : "");
+  }
+
+  function resolvePausedMeta(item, draft) {
+    const rule = item?.pausedWhen;
+    if (!rule || typeof rule !== "object") return null;
+    const matches = Object.entries(rule)
+      .filter(([key]) => key !== "note" && key !== "badge")
+      .every(([field, expected]) => draft?.[field] === expected);
+    if (!matches) return null;
+    return {
+      badge: rule.badge || "同频暂停生效",
+      note: rule.note || "",
+    };
+  }
+
+  function fieldMarkup(state, container, name, spanClass = "", tierBadge = "") {
     const item = container.fields[name];
     if (!item) return "";
     const value = state.draft[name];
     const provenance = state.status?.provenance?.[name] || {};
     const inherited = provenance.explicit === false && provenance.layer !== null;
-    const layerEditable = !item.editable.length || item.editable.includes(item.writeLayer || container.writeLayer);
-    const locked = state.locked() || !layerEditable;
+    const writeLayer = item.writeLayer || container.writeLayer;
+    const windowOverridden = provenance.explicit === true && provenance.layer === "window"
+      && writeLayer === "window" && container.layers.length > 1;
+    const layerEditable = !item.editable.length || item.editable.includes(writeLayer);
+    const pausedMeta = resolvePausedMeta(item, state.draft);
+    const locked = state.locked() || !layerEditable || Boolean(pausedMeta);
     const label = e(item.label || name);
-    const reset = inherited && !locked
-      ? `<button type="button" class="wb-reset" data-wb-reset="${e(name)}">${icon("undo-2")}恢复继承</button>` : "";
+    const provBadge = provenanceBadgeMarkup(state, name, item, state.status?.provenance, container);
+    const pausedBadge = pausedMeta
+      ? `<span class="wb-prov-badge is-paused" data-wb-policy-paused-badge>${e(pausedMeta.badge)}</span>` : "";
+    const glossary = glossaryMarkup(state, name);
+    const reset = windowOverridden && !locked && container.resetWindowPath
+      ? `<button type="button" class="wb-reset wb-reset-window" data-wb-reset-window="${e(name)}"`
+        + ` title="清除本会话覆盖，立即恢复跟随角色默认">${icon("undo-2")}恢复跟随角色</button>`
+      : windowOverridden && !locked && container.resettable
+        ? `<button type="button" class="wb-reset" data-wb-reset="${e(name)}">${icon("undo-2")}恢复跟随角色</button>`
+        : inherited && !locked
+          ? `<button type="button" class="wb-reset" data-wb-reset="${e(name)}">${icon("undo-2")}恢复继承</button>` : "";
     const dirty = state.base && value !== state.base[name] ? " is-dirty" : "";
     const inheritClass = inherited ? " is-inherited" : "";
+    const overrideClass = windowOverridden ? " is-window-override" : "";
+    const pausedClass = pausedMeta ? " is-policy-paused" : "";
+    const pausedAttr = pausedMeta ? ' data-wb-policy-paused="true"' : "";
     const visible = !item.visibleWhen || Object.entries(item.visibleWhen)
       .every(([field, expected]) => state.draft?.[field] === expected);
     /* 说明与错误各自有个 id：控件的 aria-describedby 在 paint() 之后统一挂
@@ -1201,25 +1458,28 @@ window.CompanionWorkbench = (() => {
       const html = item.note(value, state) || "";
       return `<div class="wb-field-note" data-wb-field-note="${e(item.name)}">${html}</div>`;
     };
+    const pausedNoteMarkup = pausedMeta?.note
+      ? `<p class="wb-paused-note" data-wb-paused-note="${e(name)}">${e(pausedMeta.note)}</p>` : "";
     if (container.presentation === "policy") {
-      const writeLayer = item.writeLayer || container.writeLayer;
       const overridden = provenance.explicit === true && provenance.layer === writeLayer
         && container.layers.length > 1;
       const pendingReset = Array.isArray(state.resetFields) && state.resetFields.includes(name);
       const policyReset = !locked && (overridden || pendingReset)
         ? `<button type="button" class="wb-reset wb-policy-reset${pendingReset ? " is-pending" : ""}" data-wb-reset="${e(name)}">${icon("undo-2")}<span>${pendingReset ? "已标记恢复继承" : "恢复继承"}</span></button>` : "";
-      return `<div class="wb-field${dirty}${inheritClass}${overridden ? " is-overridden" : ""}${pendingReset ? " is-reset-pending" : ""}${layerEditable ? "" : " is-layer-locked"}" data-wb-row="${e(name)}"${visible ? "" : " hidden"}>`
-        + `<div class="wb-field-main"><div class="wb-field-head"><span class="wb-label">${label}${fieldScopeMarkup(state, name, item, state.status?.provenance, container)}</span>${policyReset}</div>`
+      return `<div class="wb-field${dirty}${inheritClass}${overridden ? " is-overridden" : ""}${pendingReset ? " is-reset-pending" : ""}${layerEditable ? "" : " is-layer-locked"}${pausedClass}" data-wb-row="${e(name)}"${pausedAttr}${visible ? "" : " hidden"}>`
+        + `<div class="wb-field-main"><div class="wb-field-head"><span class="wb-label">${label}${tierBadge}${provBadge}${pausedBadge}${fieldScopeMarkup(state, name, item, state.status?.provenance, container)}${glossary}</span>${policyReset}</div>`
         + (item.help ? `<p class="wb-help" id="${e(helpId)}" title="${e(item.help)}">${e(item.help)}</p>` : "")
         + `<div class="wb-control">${controlMarkup(item, value, locked, state, container)}</div>`
+        + pausedNoteMarkup
         + fieldNoteMarkup(item, value, state)
         + `<p class="wb-field-error" id="${e(errorId)}" data-wb-field-error></p></div></div>`;
     }
-    return `<div class="wb-field${dirty}${inheritClass}${layerEditable ? "" : " is-layer-locked"}${spanClass}" data-wb-row="${e(name)}"${visible ? "" : " hidden"}>`
+    return `<div class="wb-field${dirty}${inheritClass}${overrideClass}${layerEditable ? "" : " is-layer-locked"}${pausedClass}${spanClass}" data-wb-row="${e(name)}"${pausedAttr}${visible ? "" : " hidden"}>`
       + (container.presentation === "journal" ? "" : railMarkup(state, name, item, state.status?.provenance, container))
-      + `<div class="wb-field-main"><span class="wb-label">${label}${fieldScopeMarkup(state, name, item, state.status?.provenance, container)}</span>`
+      + `<div class="wb-field-main"><span class="wb-label">${label}${tierBadge}${provBadge}${pausedBadge}${fieldScopeMarkup(state, name, item, state.status?.provenance, container)}${glossary}</span>`
       + (item.help && container.presentation !== "journal" ? `<p class="wb-help" id="${e(helpId)}" title="${e(item.help)}">${e(item.help)}</p>` : "")
       + `<div class="wb-control">${controlMarkup(item, value, locked, state, container)}</div>`
+      + pausedNoteMarkup
       + fieldNoteMarkup(item, value, state)
       + `<p class="wb-field-error" id="${e(errorId)}" data-wb-field-error></p></div>`
       + `<div class="wb-field-side">${reset}</div></div>`;
@@ -1229,14 +1489,43 @@ window.CompanionWorkbench = (() => {
     const s = state;
     /* 分区可以把自己的字段分成若干逻辑段落（如「分段」「拟人」「语音」）。
        分组只是阅读顺序，不改变作用范围：整张卡仍然共用一个编辑令牌与一次保存。 */
-    const groups = state.visibleGroupIds
+    const rawGroups = state.visibleGroupIds
       ? container.groups.filter(group => state.visibleGroupIds.has(group.id))
       : container.groups;
-    const grouped = groups.length > 1;
     const journal = container.presentation === "journal";
     const policy = container.presentation === "policy";
+    const tiersApi = !journal ? window.CompanionConfigTiers : null;
+    const activeTier = tiersApi?.getTier?.() || "expert";
+    const tierFiltering = Boolean(tiersApi && activeTier !== "expert" && s.status);
+    const groupExpanded = tierFiltering && Boolean(tiersApi.isGroupExpanded?.(container.group));
+    const dirtyFieldSet = tierFiltering
+      ? new Set(Object.keys(container.fields).filter(name =>
+          (s.base && s.draft?.[name] !== s.base[name])
+          || Object.hasOwn(s.conflicts || {}, name)
+          || (Array.isArray(s.resetFields) && s.resetFields.includes(name))))
+      : null;
+    const groupTierResults = new Map();
+    let hiddenByTierTotal = 0;
+    const groups = tierFiltering
+      ? rawGroups.filter(group => {
+          const existing = group.fields.filter(name => container.fields[name]);
+          const filtered = tiersApi.filterFields({
+            tier: activeTier,
+            group: container.group,
+            section: group.id || "",
+            fields: existing,
+            dirtySet: dirtyFieldSet,
+            expandedGroup: groupExpanded,
+          });
+          groupTierResults.set(group, filtered);
+          hiddenByTierTotal += filtered.hiddenCount;
+          return filtered.visibleFields.length > 0;
+        })
+      : rawGroups;
+    const grouped = groups.length > 1;
     const groupMarkup = (group, index) => {
-      const names = group.fields.filter(name => container.fields[name]);
+      const tierResult = groupTierResults.get(group) || null;
+      const names = tierResult ? tierResult.visibleFields : group.fields.filter(name => container.fields[name]);
       if (!names.length) return "";
       const visibleNames = names.filter(name => {
         const item = container.fields[name];
@@ -1246,7 +1535,17 @@ window.CompanionWorkbench = (() => {
       const {spans, gridMode} = !journal && !policy
         ? computeGroupSpans(visibleNames, container.fields)
         : {spans: new Map(), gridMode: ""};
-      let rows = names.map(name => fieldMarkup(s, container, name, spans.get(name) || "")).join("");
+      let rows = names.map(name => {
+        const detail = tierResult?.details?.get?.(name);
+        const badge = detail && (detail.pinnedByDirty || detail.penetratedBySearch)
+          ? tiersApi.renderTierBadge(detail.fieldTier, {
+              dirtyPinned: detail.pinnedByDirty,
+              penetrated: detail.penetratedBySearch,
+              compact: true,
+            })
+          : "";
+        return fieldMarkup(s, container, name, spans.get(name) || "", badge);
+      }).join("");
       if (journal && container.group === "role_profile" && group.id === "identity") {
         /* 原来这里左侧还有一块 3:4 的虚线「像位」，只画姓名首字：
            它不读头像、不可点击、对屏幕阅读器隐藏，纯粹占掉 96px 宽。
@@ -1271,6 +1570,29 @@ window.CompanionWorkbench = (() => {
         : `${heading}${groupHelp}`;
       const gridAttr = gridMode ? ` data-wb-grid="${e(gridMode)}"` : "";
       const singleClass = !journal && !policy && visibleNames.length === 1 ? " is-single-field" : "";
+      if (group.collapsible && !journal && !policy) {
+        const groupId = String(group.id || index);
+        const hasDirty = names.some(name => (s.base && s.draft?.[name] !== s.base[name])
+          || (Array.isArray(s.resetFields) && s.resetFields.includes(name)));
+        const hasPenetration = names.some(name => {
+          const d = tierResult?.details?.get?.(name);
+          return Boolean(d && (d.pinnedByDirty || d.penetratedBySearch));
+        });
+        const enabledOpen = Boolean(group.openWhenField && s.draft?.[group.openWhenField] === true);
+        const remembered = state.collapsibleOpen && Object.prototype.hasOwnProperty.call(state.collapsibleOpen, groupId)
+          ? Boolean(state.collapsibleOpen[groupId])
+          : null;
+        const isOpen = remembered !== null ? remembered : Boolean(group.defaultOpen || enabledOpen || hasDirty || hasPenetration);
+        const statePill = group.openWhenField
+          ? `<span class="wb-group-state ${enabledOpen ? "is-on" : "is-off"}">${enabledOpen ? "已启用" : "未启用"}</span>`
+          : "";
+        return `<details class="wb-group wb-group-collapsible${singleClass}" data-wb-group="${e(groupId)}"${isOpen ? " open" : ""}>`
+          + `<summary class="wb-group-summary" data-wb-collapsible-toggle="${e(groupId)}">`
+          + `<div class="wb-group-copy">${heading}${groupHelp}</div>`
+          + `<span class="wb-group-summary-meta">${statePill}<span class="wb-group-count">${visibleNames.length} 项</span>`
+          + `<span class="wb-group-chevron" aria-hidden="true">›</span></span></summary>`
+          + `<div class="wb-fields"${gridAttr} data-wb-field-count="${visibleNames.length}">${rows}</div></details>`;
+      }
       return `<section class="wb-group${singleClass}" data-wb-group="${e(group.id || index)}">${headerMarkup}`
         + `<div class="wb-fields"${gridAttr} data-wb-field-count="${visibleNames.length}">${rows}</div></section>`;
     };
@@ -1353,11 +1675,27 @@ window.CompanionWorkbench = (() => {
           : "")
         + `</div>`
       : "";
+    const titleRow = container.scopeBadge
+      ? `<div class="wb-card-title-row">${titleAbove === container.title ? "" : `<h3>${e(container.title)}</h3>`}<span class="wb-scope-pill">${e(container.scopeBadge)}</span></div>`
+      : (titleAbove === container.title ? "" : `<h3>${e(container.title)}</h3>`);
     const heading = journal ? "" : `<header class="wb-card-head"><div class="wb-card-copy">`
-      + `${titleAbove === container.title ? "" : `<h3>${e(container.title)}</h3>`}${container.note ? `<p>${e(container.note)}</p>` : ""}</div>`
+      + `${titleRow}${container.note ? `<p>${e(container.note)}</p>` : ""}</div>`
       + `${policyMeta}</header>`;
     const actionsDirty = s.dirty() || s.stale || Object.keys(s.conflicts).length > 0 || s.busy;
-    return `<section class="wb-card${journal ? " wb-journal" : policy ? " wb-policy" : ""}" data-wb-card="${e(container.group)}">`
+    const reviewCollapsed = container.group === "image_review" && s.draft?.enable_group_nsfw_private_fallback === false;
+    const reviewHint = reviewCollapsed
+      ? `<p class="wb-review-collapsed-hint" role="status">已关闭：群聊生成图片将直接发送，不经视觉模型审核。</p>` : "";
+    const tierFoldBar = tierFiltering && (hiddenByTierTotal > 0 || groupExpanded)
+      ? `<div class="wb-tier-fold-bar" data-wb-tier-fold="${e(container.group)}" role="status">`
+        + `<span>${hiddenByTierTotal > 0
+          ? `当前为「${e(tiersApi.tierMeta(activeTier).label)}」视图，已收起 ${hiddenByTierTotal} 项高阶设置（有未保存改动时自动保留显示）。`
+          : `已临时展开本区全部高阶设置。`}</span>`
+        + `<div class="wb-tier-fold-actions">`
+        + `<button type="button" class="button small" data-cfg-expand-group="${e(container.group)}">${groupExpanded ? "恢复按层级收起" : "展开本区全部"}</button>`
+        + (hiddenByTierTotal > 0 ? `<button type="button" class="button small" data-cfg-tier="expert">切到专家实验室</button>` : "")
+        + `</div></div>`
+      : "";
+    return `<section class="wb-card${container.embedded ? " wb-card--embedded" : ""}${journal ? " wb-journal" : policy ? " wb-policy" : ""}" data-wb-card="${e(container.group)}"${reviewCollapsed ? ' data-review-collapsed="true"' : ""}>`
       + heading + `<div class="wb-card-body">`
        + (s.pending ? `<div class="wb-pending"><p>${e(pendingText)}</p>`
            + `<div class="wb-pending-actions">`
@@ -1365,7 +1703,8 @@ window.CompanionWorkbench = (() => {
            + `<button type="button" class="button small" data-wb-action="abandon"${s.busy ? " disabled" : ""}`
            + ` title="不再核对这次请求，读取服务端当前值；草稿会保留">放弃核对并重新读取</button>`
            + `</div></div>` : "")
-      + legend + body
+      + layerBannerMarkup(s, container)
+      + legend + body + reviewHint + tierFoldBar
       + `<div class="wb-actions${actionsDirty ? " is-dirty" : ""}">`
       + `<span class="wb-save-context"><button type="button" class="wb-save${s.busy ? " is-busy" : ""}${s.savedState || ""}"`
       + ` data-wb-action="save"${s.locked() || Object.keys(s.conflicts).length ? " disabled" : ""}>`
@@ -1381,18 +1720,24 @@ window.CompanionWorkbench = (() => {
       + `</div></div></section>`;
   }
 
-   function noticeMarkup(state) {
+   function noticeMarkup(state, restrictionAction = null) {
      /* 未确认保存已经有一个带操作按钮的待核对块；顶部再画同一句失败提示，
         用户会误以为发生了两次保存问题。真正的原因放进待核对块，保留一个入口。 */
      if (!state.notice || state.pending) return "";
     const tone = state.bad ? " is-error" : state.ok ? " is-ok" : "";
+    const extraAction = typeof restrictionAction === "function"
+      ? restrictionAction(state.restrictionCode, state)
+      : (restrictionAction && (!restrictionAction.code || restrictionAction.code === state.restrictionCode)
+        ? restrictionAction : null);
     return `<div class="wb-notice${tone}" role="status" aria-live="polite">`
       + `${icon(state.bad ? "alert-circle" : state.ok ? "check-circle-2" : "info")}`
       + `<span>${e(state.notice)}</span>`
       + (state.restrictionCode?.startsWith("configuration_window_selection_")
         ? `<button type="button" class="button small primary" data-wb-action="pick-window">选择窗口</button>` : "")
+      + (extraAction?.label
+        ? `<button type="button" class="button small" data-wb-action="restriction-secondary">${e(extraAction.label)}</button>` : "")
       + (state.stale ? `<button type="button" class="button small" data-wb-action="reconcile"${state.busy || state.loading || state.pending ? " disabled" : ""}>核对最新配置</button>` : "")
-      + (!state.status && !state.stale ? `<button type="button" class="button small" data-wb-action="reload"${state.busy || state.loading ? " disabled" : ""}>重新读取</button>` : "")
+      + ((!state.status || state.bad) && !state.stale ? `<button type="button" class="button small" data-wb-action="reload"${state.busy || state.loading ? " disabled" : ""}>重新读取</button>` : "")
       + `</div>`;
   }
 
@@ -1401,19 +1746,21 @@ window.CompanionWorkbench = (() => {
     const {
       group, title, note = "", labels = {}, helps = {}, choices = {}, sections = null,
       catalogs = {}, fieldNotes = {}, rows = {}, inputs = {}, suggestions = {}, segmentedChoices = [],
-      visibility = {}, listFields = {}, chipOptions = {}, navigationLimit = 8,
-      presentation = "", sectionTabPrefix = "", initialSection = null,
+      visibility = {}, pausedWhen = {}, listFields = {}, chipOptions = {}, navigationLimit = 8,
+      presentation = "", embedded = false, sectionTabPrefix = "", initialSection = null,
+      quotaNoZero = [], quotaUnits = {},
       mount: mountPoint, endpoint, order = null, pollMs = 0, query = null,
-      prefetch = null, unavailable = "", statusRestriction = null,
+      prefetch = null, unavailable = "", statusRestriction = null, restrictionAction = null,
       audit = null, onStatus = null, scopeKey: scopeKeyOverride = null,
       /* 可选补充说明；保存范围始终由后端 scope 和字段 write_layer 确定。 */
-      scopeNote = "", scopeObject = null,
+      scopeNote = "", scopeBadge = "", scopeObject = null,
       /* 有分区的读取键不是 `settings`、保存端点不是 `/configure`、
          令牌字段与重置字段也各有叫法。这些在 spec 里声明，不一处分叉一份内核。
          `resetKey` 默认不发送：只有真的支持恢复继承的分区才声明它，
          否则多带一个字段会被严格校验的分区直接拒掉。 */
       valuesKey = "settings", savePath = "/configure", requestSection = null,
       tokenKey = "edit_token", sendTokenKey = null, resetKey = null,
+      resetWindowPath = "", saveLayer = null,
       /* 字段名在读取侧与写入侧可以不同：记忆分区读短名 `enabled`、
          写长名 `memory.enabled`（后端 `_normalize_patch` 按 field_id 查表，
          而它自己的测试就断言长名）。声明的函数把草稿名翻成网线上的名字。 */
@@ -1448,7 +1795,7 @@ window.CompanionWorkbench = (() => {
       notice: "", bad: false, ok: false, savedState: "", ticket: 0,
       drawRails: true, container: null, timer: null, restrictionCode: "",
       instanceId: `wb-${++instanceSequence}`, activeGroupId: initialSection, resetFields: [],
-      visibleGroupIds: null, navigationLimit,
+      visibleGroupIds: null, navigationLimit, collapsibleOpen: {},
     };
     /* 被显式「恢复继承」的字段：保存时要作为 reset_to_inherit 发出去，
        而不是留一份与继承值相同的显式副本。 */
@@ -1566,6 +1913,8 @@ window.CompanionWorkbench = (() => {
         fields[name].label = labels[name] || name;
         fields[name].help = helps[name] || "";
         fields[name].writeLayer = definitions[name].write_layer || "";
+        if (definitions[name].default !== undefined) fields[name].default = definitions[name].default;
+        if (definitions[name].tier) fields[name].tier = definitions[name].tier;
         /* 目录型控件（选项来自读取结果，如 TTS 扩展）与多行文本框行数。 */
         if (typeof catalogs[name] === "function") fields[name].catalog = catalogs[name];
         if (typeof fieldNotes[name] === "function") fields[name].note = fieldNotes[name];
@@ -1576,9 +1925,12 @@ window.CompanionWorkbench = (() => {
        if (Array.isArray(suggestions[name])) fields[name].suggestions = suggestions[name];
         if (segmentedChoices.includes(name)) fields[name].segmented = true;
         if (visibility[name]) fields[name].visibleWhen = {...visibility[name]};
+        if (pausedWhen[name]) fields[name].pausedWhen = {...pausedWhen[name]};
         if (listFields[name]) fields[name].listPolicy = {...listFields[name]};
         /* 词条快选的候选与模式（single/multi）：候选只是往 data-wb-field 里填值。 */
         if (chipOptions[name]) fields[name].chipOptions = {...chipOptions[name]};
+        if (Array.isArray(quotaNoZero) && quotaNoZero.includes(name)) fields[name].quotaAllowZero = false;
+        if (quotaUnits && quotaUnits[name]) fields[name].unit = quotaUnits[name];
       }
       /* 段落：spec.sections 声明 [{id, title, help, fields}]。
          没声明时退化成一段，标题留空——单段不强加小标题。
@@ -1591,7 +1943,8 @@ window.CompanionWorkbench = (() => {
         members.forEach(name => declared.add(name));
         if (members.length) {
           groups.push({id: group.id || `g${index}`, title: group.title || "", help: group.help || "",
-                       fields: members});
+                       fields: members, collapsible: Boolean(group.collapsible),
+                       defaultOpen: Boolean(group.defaultOpen), openWhenField: group.openWhenField || ""});
         }
       }
       const rest = names.filter(name => !declared.has(name));
@@ -1602,14 +1955,15 @@ window.CompanionWorkbench = (() => {
       const layers = Array.isArray(status.layers) && status.layers.length
         ? status.layers : ["installation", "role", "window"];
       return {
-        group, title, note, order: names, fields, layers, groups, scopeNote,
+        group, title, note, order: names, fields, layers, groups, scopeNote, scopeBadge,
         navigationLimit: state.navigationLimit,
         scopeObject: typeof scopeObject === "function" ? scopeObject() : scopeObject || scopeObjectForEndpoint(endpoint),
-        presentation, sectionTabPrefix,
+        presentation, embedded: Boolean(embedded), sectionTabPrefix,
         writeLayer: status.scope || layers[layers.length - 1],
         /* 只有声明了 resetKey 的分区才提供「全部恢复继承」：
            没有这条协议的分区点了会写出错误请求。 */
         resettable: Boolean(resetKey),
+        resetWindowPath: resetWindowPath || "",
         drawRails: state.drawRails,
       };
     }
@@ -1620,54 +1974,86 @@ window.CompanionWorkbench = (() => {
       paint();
     }
 
-    async function api(method, path, body, query) {
-      let timer;
-      try {
-        /* 等桥注进来，别一眼看空就报「未连接」：桥的注入晚于脚本执行是正常时序。
-           写法必须是 `bridgeNow() || await bridgeFor()`，不能是对 `whenBridgeReady`
-           用 `??`——`??` 的右半边会立刻求值，product 没提供等待器时捕到的是
-           undefined，接着 bridge?.apiGet 判空就报「没接上」，而真正该发生的
-           「去等」根本没发生。 */
-        const product = window.CompanionProduct;
-        const bridge = product?.bridgeNow?.() || (product?.bridgeFor
-          ? await product.bridgeFor() : window.AstrBotPluginPage);
-        if (!bridge?.apiGet) throw error("bridge_unavailable");
-        const route = relative(path);
-        /* 发给桥的必须是**插件相对**路径：桥的 endpoint 不带前导斜杠、也不带插件
-           目录名，宿主自己拿插件名与它拼成真实路由。这里原来发的是拼回全路径的
-           `path`（`route` 算完就被丢掉），于是宿主再拼一次插件名 →
-           「未找到该路由」+「Plugin bridge endpoint is invalid.」。
-           同一约定见 product-page.js 的 relative() 注释。 */
-        const response = await Promise.race([
-          method === "GET" ? bridge.apiGet(route, query || body) : bridge.apiPost(route, body),
-          new Promise((_, reject) => {timer = setTimeout(() => reject(error("bridge_timeout")), 15000);}),
-        ]);
-        const wrapped = isEnvelope(response) ? response : isEnvelope(response?.data) ? response.data : null;
-        if (wrapped?.status === "error") throw error(codeOf(wrapped) || "invalid_response", true);
-        let value = wrapped ? wrapped.data : response;
-        /* Some Dashboard bridge versions leave one anonymous {data: ...} wrapper. */
-        if (!wrapped && response && typeof response === "object" && !Array.isArray(response)
-            && !hasOwn(response, "status") && hasOwn(response, "data")
-            && response.data && typeof response.data === "object" && !Array.isArray(response.data)) {
-          value = response.data;
-        }
-        if (!value || typeof value !== "object" || Array.isArray(value)) throw error("invalid_response");
-        if (method !== "GET") clearReadCache();
-        return value;
-      } catch (problem) {
-        /* 未注册的路由会被宿主直接拒绝，消息就是「未找到该路由」，没有机器码。
-           常见于插件刚更新但没重载，或角色路由还没挂上；换成可操作的提示，
-           别把宿主原文同时摊到四张卡上。 */
-        if (typeof problem?.message === "string" && /未找到该路由|route not found/i.test(problem.message)) {
-          throw error("plugin_route_missing");
-        }
-        /* 页面桥只把信封里的 message 转发过来：机器码落在 Error.message 上，
-           code 与 confirmed 都没有。认识的域内码说明服务端确实回过话，补上
-           confirmed，保存循环才会按「明确回绝」结束，而不是无限核对。 */
-        const routed = !problem?.code && isCode(problem?.message) ? problem.message : "";
-        if (routed && errors[routed] && !isUncertainCode(routed)) throw error(routed, true);
-        throw problem;
-      } finally { clearTimeout(timer); }
+    function api(method, path, body, query, options = {}) {
+      const verb = String(method || "GET").toUpperCase();
+      const execute = async () => {
+        let timer;
+        try {
+          /* 等桥注进来，别一眼看空就报「未连接」：桥的注入晚于脚本执行是正常时序。
+             写法必须是 `bridgeNow() || await bridgeFor()`，不能是对 `whenBridgeReady`
+             用 `??`——`??` 的右半边会立刻求值，product 没提供等待器时捕到的是
+             undefined，接着 bridge?.apiGet 判空就报「没接上」，而真正该发生的
+             「去等」根本没发生。 */
+          const product = window.CompanionProduct;
+          const bridge = product?.bridgeNow?.() || (product?.bridgeFor
+            ? await product.bridgeFor() : window.AstrBotPluginPage);
+          if (!bridge?.apiGet) throw error("bridge_unavailable");
+          const route = relative(path);
+          /* 发给桥的必须是**插件相对**路径：桥的 endpoint 不带前导斜杠、也不带插件
+             目录名，宿主自己拿插件名与它拼成真实路由。这里原来发的是拼回全路径的
+             `path`（`route` 算完就被丢掉），于是宿主再拼一次插件名 →
+             「未找到该路由」+「Plugin bridge endpoint is invalid.」。
+             同一约定见 product-page.js 的 relative() 注释。 */
+          const response = await Promise.race([
+            verb === "GET" ? bridge.apiGet(route, query || body) : bridge.apiPost(route, body),
+            new Promise((_, reject) => {timer = setTimeout(() => reject(error("bridge_timeout")), 15000);}),
+          ]);
+          const wrapped = isEnvelope(response) ? response : isEnvelope(response?.data) ? response.data : null;
+          if (wrapped?.status === "error") {
+            throw error(codeOf(wrapped) || "invalid_response", true, typeof wrapped.reason === "string" ? wrapped.reason : "");
+          }
+          let value = wrapped ? wrapped.data : response;
+          /* Some Dashboard bridge versions leave one anonymous {data: ...} wrapper. */
+          if (!wrapped && response && typeof response === "object" && !Array.isArray(response)
+              && !hasOwn(response, "status") && hasOwn(response, "data")
+              && response.data && typeof response.data === "object" && !Array.isArray(response.data)) {
+            value = response.data;
+          }
+          if (!value || typeof value !== "object" || Array.isArray(value)) throw error("invalid_response");
+          if (verb !== "GET") {
+            clearReadCache();
+            product?.invalidateGetCache?.();
+          }
+          return value;
+        } catch (problem) {
+          /* 未注册的路由会被宿主直接拒绝，消息就是「未找到该路由」，没有机器码。
+             常见于插件刚更新但没重载，或角色路由还没挂上；换成可操作的提示，
+             别把宿主原文同时摊到四张卡上。 */
+          if (typeof problem?.message === "string" && /未找到该路由|route not found/i.test(problem.message)) {
+            throw error("plugin_route_missing");
+          }
+          /* 页面桥只把信封里的 message 转发过来：机器码落在 Error.message 上，
+             code 与 confirmed 都没有。认识的域内码说明服务端确实回过话，补上
+             confirmed，保存循环才会按「明确回绝」结束，而不是无限核对。 */
+          const httpStatus = Number(problem?.status || problem?.statusCode || problem?.response?.status || 0);
+          const isClient4xx = httpStatus >= 400 && httpStatus < 500;
+          const routed = !problem?.code && isCode(problem?.message) ? problem.message : "";
+          if (routed && !isUncertainCode(routed)) throw error(routed, true);
+          if (isClient4xx && !isUncertainCode(problem?.code || routed)) {
+            throw error(
+              problem?.code || (httpStatus === 413 ? "configuration_payload_too_large" : "configuration_request_invalid"),
+              true,
+              typeof problem?.reason === "string" ? problem.reason : "",
+            );
+          }
+          throw problem;
+        } finally { clearTimeout(timer); }
+      };
+      if (verb !== "GET") {
+        clearReadCache();
+        window.CompanionProduct?.invalidateGetCache?.();
+        return execute();
+      }
+      const product = window.CompanionProduct;
+      const scopePart = scopeKeyOverride || product?.scopeKey?.() || "";
+      const route = relative(path);
+      const dedupKey = `wb|${scopePart}|GET|${route}|${stableQueryKey(query || body)}`;
+      const bypassCache = options?.bypassCache === true;
+      const dedupOnly = options?.dedupOnly === true;
+      if (typeof product?.dedupGet === "function") {
+        return product.dedupGet(dedupKey, execute, {ttlMs: READ_CACHE_MS, bypassCache, dedupOnly});
+      }
+      return localDedupGet(dedupKey, execute, {bypassCache, dedupOnly});
     }
 
     /* 说明与错误接到控件上。屏幕阅读器停在某个输入框时，
@@ -1732,6 +2118,11 @@ window.CompanionWorkbench = (() => {
       const control = row.querySelector("[data-wb-field]");
       control?.setAttribute?.("aria-invalid", "true");
       if (!jump) return;
+      const details = row.closest?.("details");
+      if (details) {
+        if (details.dataset?.wbGroup) openCollapsibleGroup(details.dataset.wbGroup);
+        details.open = true;
+      }
       /* 保存按钮在表单底部，出错的字段可能在顶部：不跳过去的话，
          用户按完保存看到的只是「什么都没发生」。 */
       row.scrollIntoView?.({block: "center", behavior: REDUCED() ? "auto" : "smooth"});
@@ -1763,17 +2154,17 @@ window.CompanionWorkbench = (() => {
       notifyStatus();
       if (!root) return;
       if (!state.status && !state.loading) {
-        root.innerHTML = noticeMarkup(state);
+        root.innerHTML = noticeMarkup(state, restrictionAction);
         return;
       }
       if (!state.container) {
-        root.innerHTML = `<div class="wb">${noticeMarkup(state)}`
+        root.innerHTML = `<div class="wb">${noticeMarkup(state, restrictionAction)}`
           + `<p class="wb-notice">${icon("info")}<span>正在读取设置…</span></p></div>`;
         return;
       }
       const wasDrawing = state.drawRails;
       state.resetFields = resets_;
-      root.innerHTML = `<div class="wb">${noticeMarkup(state)}${conflictMarkup()}${cardMarkup(state, state.container, root.closest?.(".console-section, .decision-stage")?.querySelector?.(":scope > header h2")?.textContent?.trim())}</div>`;
+      root.innerHTML = `<div class="wb">${noticeMarkup(state, restrictionAction)}${conflictMarkup()}${cardMarkup(state, state.container, root.closest?.(".console-section, .decision-stage")?.querySelector?.(":scope > header h2")?.textContent?.trim())}</div>`;
       /* 层轨绘制只做一次：重绘之后不再重播。 */
       if (wasDrawing && state.status) {
         state.drawRails = false;
@@ -2156,9 +2547,10 @@ window.CompanionWorkbench = (() => {
       state.savedState = "";
       state.ok = false;
       const affectsVisibility = Object.values(state.container.fields)
-        .some(field => field.visibleWhen && Object.hasOwn(field.visibleWhen, name));
+        .some(field => (field.visibleWhen && Object.hasOwn(field.visibleWhen, name))
+          || (field.pausedWhen && Object.hasOwn(field.pausedWhen, name)));
       if (affectsVisibility) {
-        const restoreChoiceFocus = el.type === "radio" || el.type === "checkbox";
+        const restoreChoiceFocus = el.type === "radio" || el.type === "checkbox" || el.tagName === "SELECT";
         paint();
         if (restoreChoiceFocus) {
           const next = [...(mountPoint()?.querySelectorAll?.("[data-wb-field]") || [])]
@@ -2191,6 +2583,30 @@ window.CompanionWorkbench = (() => {
       }
       const toggle = el.closest(".wb-switch")?.querySelector(".wb-switch-state");
       if (toggle) toggle.textContent = raw ? "已开启" : "已关闭";
+      if (group === "image_review" && name === "enable_group_nsfw_private_fallback") {
+        paint();
+        return;
+      }
+      if (item.kind === "int" && item.minimum === -1 && !item.choices && item.quotaChips !== false && row) {
+        const ctrl = row.querySelector("[data-wb-quota-control]");
+        if (ctrl) {
+          const n = Number(raw);
+          const isUnl = n === -1;
+          const isDis = item.quotaAllowZero !== false && n === 0;
+          const isCust = !isUnl && !isDis;
+          ctrl.querySelectorAll("[data-wb-quota-preset]").forEach(btn => {
+            const mode = btn.dataset.wbQuotaPreset;
+            const active = (mode === "-1" && isUnl) || (mode === "0" && isDis) || (mode === "custom" && isCust);
+            btn.classList.toggle("is-active", active);
+            btn.setAttribute("aria-pressed", String(active));
+          });
+          const numWrap = ctrl.querySelector(".wb-quota-input");
+          if (numWrap) {
+            numWrap.classList.toggle("is-custom", isCust);
+            numWrap.classList.toggle("is-preset", !isCust);
+          }
+        }
+      }
       if (row && typeof item.note === "function") {
         const noteSlot = row.querySelector?.("[data-wb-field-note]");
         if (noteSlot) {
@@ -2221,6 +2637,17 @@ window.CompanionWorkbench = (() => {
       if (conflict) { resolveConflict(conflict.dataset.wbConflict, conflict.dataset.wbChoice); return; }
       const clearDate = event.target.closest("[data-wb-date-clear]");
       if (clearDate) { composeDateField(clearDate.dataset.wbDateClear, true); return; }
+      const collapsibleSummary = event.target.closest("[data-wb-collapsible-toggle]");
+      if (collapsibleSummary) {
+        const gId = collapsibleSummary.dataset.wbCollapsibleToggle;
+        const detailsEl = collapsibleSummary.closest("details");
+        if (gId && detailsEl) {
+          state.collapsibleOpen ||= {};
+          // Click fires before native <details> toggles its open attribute.
+          state.collapsibleOpen[gId] = !detailsEl.open;
+        }
+        return;
+      }
       const section = event.target.closest("[data-wb-section]");
       if (section) { selectSection(section.dataset.wbSection, true); return; }
       const removeWord = event.target.closest("[data-wb-word-remove]");
@@ -2253,8 +2680,43 @@ window.CompanionWorkbench = (() => {
           Number(removeReplacementButton.dataset.wbReplacementIndex));
         return;
       }
+      const glossaryBtn = event.target.closest("[data-wb-glossary-btn]");
+      if (glossaryBtn) {
+        const gName = glossaryBtn.dataset.wbGlossaryBtn;
+        state.openGlossaries ||= new Set();
+        if (state.openGlossaries.has(gName)) state.openGlossaries.delete(gName);
+        else state.openGlossaries.add(gName);
+        paint();
+        return;
+      }
       const chipOption = event.target.closest("[data-wb-chip]");
       if (chipOption) { applyChipOption(chipOption.dataset.wbChip, chipOption.dataset.wbChipValue); return; }
+      const quotaPreset = event.target.closest("[data-wb-quota-preset]");
+      if (quotaPreset && state.draft && !locked()) {
+        const fieldName = quotaPreset.dataset.wbQuotaField;
+        const preset = quotaPreset.dataset.wbQuotaPreset;
+        const item = state.container?.fields?.[fieldName];
+        if (item) {
+          let nextVal;
+          if (preset === "-1") nextVal = -1;
+          else if (preset === "0") nextVal = 0;
+          else {
+            const currentVal = Number(state.draft[fieldName]);
+            const fallbackDefault = fieldName === "max_calls_per_turn" ? 3 : 10;
+            nextVal = currentVal > 0 ? currentVal : Math.min(item.maximum ?? fallbackDefault, Math.max(1, fallbackDefault));
+          }
+          state.draft[fieldName] = nextVal;
+          resets_ = resets_.filter(f => f !== fieldName);
+          state.bad = false; state.ok = false; state.savedState = "";
+          paint();
+          if (preset === "custom") {
+            const inp = mountPoint()?.querySelector?.(`[data-wb-field="${fieldName}"]`);
+            inp?.focus?.();
+            inp?.select?.();
+          }
+        }
+        return;
+      }
       const tagAdd = event.target.closest("[data-wb-tag-add]");
       if (tagAdd) {
         const input = tagAdd.closest(".wb-tag-form")?.querySelector("[data-wb-tag-input]");
@@ -2299,6 +2761,8 @@ window.CompanionWorkbench = (() => {
         updateOrder(orderNatural.dataset.wbOrderNatural, [], "已恢复自然顺序。", null);
         return;
       }
+      const resetWindow = event.target.closest("[data-wb-reset-window]");
+      if (resetWindow) { void resetWindowOverrides([resetWindow.dataset.wbResetWindow]); return; }
       const reset = event.target.closest("[data-wb-reset]");
       if (reset) { revertField(reset.dataset.wbReset); return; }
       const action = event.target.closest("[data-wb-action]")?.dataset.wbAction;
@@ -2306,6 +2770,7 @@ window.CompanionWorkbench = (() => {
       if (action === "save") { void save(false); return; }
       if (action === "retry") { void save(true); return; }
       if (action === "abandon") { void abandonPending(); return; }
+      if (action === "reset-window-all") { void resetWindowOverrides(null); return; }
       if (action === "pick-window") {
         const picker = document.querySelector("[data-role-window]");
         if (picker) {
@@ -2317,6 +2782,13 @@ window.CompanionWorkbench = (() => {
           state.notice = "请先在页面顶部的「会话」中选择窗口。";
           state.bad = false; paint();
         }
+        return;
+      }
+      if (action === "restriction-secondary") {
+        const resolved = typeof restrictionAction === "function"
+          ? restrictionAction(state.restrictionCode, state)
+          : restrictionAction;
+        resolved?.onClick?.(mountPoint(), state);
         return;
       }
       if (action === "reload") { void refresh({force: true}); return; }
@@ -2794,8 +3266,8 @@ window.CompanionWorkbench = (() => {
       const previousConflicts = state.conflicts;
       const keepDraft = !options?.discardDraft && dirty();
       const cacheKey = JSON.stringify([endpoint, group, query || null,
-        window.CompanionProduct?.scopeKey?.() || "",
-        window.CompanionProduct?.selection?.() || null]);
+        scopeKeyOverride || window.CompanionProduct?.scopeKey?.() || "",
+        scopeKeyOverride ? null : window.CompanionProduct?.selection?.() || null]);
       const prefetched = options?.prefetched && typeof options.prefetched === "object" ? options.prefetched : null;
       const cached = prefetched || (options?.allowCache && !options?.force && !keepDraft && !state.pending
         ? readCache(cacheKey) : null);
@@ -2819,8 +3291,11 @@ window.CompanionWorkbench = (() => {
               ? (window.CompanionProduct?.selection?.() || {}) : {};
             const targetQuery = selection.target_id
               ? {target_id: selection.target_id, ...(selection.role_id ? {role_id: selection.role_id} : {})} : null;
+            const bypassGetCache = Boolean(options?.force || options?.discardDraft || state.stale || options?.allowCache === false);
+            const dedupOnlyGet = !options?.allowCache || keepDraft || Boolean(state.pending);
             payload = await api("GET", endpoint, null,
-              targetQuery ? {...(query || {}), ...targetQuery} : (query || undefined));
+              targetQuery ? {...(query || {}), ...targetQuery} : (query || undefined),
+              {bypassCache: bypassGetCache, dedupOnly: dedupOnlyGet});
             writeCache(cacheKey, payload);
             break;
           } catch (problem) {
@@ -3013,6 +3488,7 @@ window.CompanionWorkbench = (() => {
           [writeTokenKey]: request.edit_token,
           changes: request.changes,
           ...(resetKey ? {[resetKey]: request.reset_to_inherit || []} : {}),
+          ...(saveLayer ? {layer: saveLayer} : {}),
         };
         /* /config/configure multiplexes groups and requires `section`; the
            reply/expression/memory routes identify their group in the path and
@@ -3093,15 +3569,18 @@ window.CompanionWorkbench = (() => {
         state.bad = true;
         const problemCode = problem?.code || (isCode(problem?.message) ? problem.message : "");
         const conflict = problemCode === "configuration_revision_conflict";
+        const fenced = ["supervisor_fenced", "supervisor_generation_conflict"].includes(problemCode);
         /* 明确回绝：服务端已答复「没有写入」，待核对请求到此为止；草稿保留，
            用户改完可以重新保存。只有连接层/宿主内部错误才继续等待核对——
            那两种情况写入可能已经落库，重发会变成第二次写。 */
-        const refused = problem.confirmed || conflict
+        const httpStatus = Number(problem?.status || problem?.statusCode || problem?.response?.status || 0);
+        const isClient4xx = httpStatus >= 400 && httpStatus < 500;
+        const refused = problem.confirmed || conflict || isClient4xx
           || (!!problemCode && !isUncertainCode(problemCode));
         if (refused) {
            state.pending = null; state.pendingReason = ""; savePending();
            clearAutoRecovery(request.operation_key);
-           state.stale = conflict;
+           state.stale = conflict || fenced;
            state.notice = conflict
              ? localized(problem, "配置已经更新。草稿已保留，读取新版本后再核对。")
              : refusalNotice(problem, problemCode);
@@ -3116,6 +3595,7 @@ window.CompanionWorkbench = (() => {
            state.bad = false;
          }
         paint();
+        if (fenced && refused && dirty()) await refresh({force: true});
       }
     }
 
@@ -3133,6 +3613,25 @@ window.CompanionWorkbench = (() => {
       state.bad = false; state.ok = false;
       paint();
       await refresh({force: true, allowCache: false});
+    }
+
+    function stageFields(changes) {
+      const entries = Object.entries(changes);
+      if (!entries.length || locked() || !state.draft || state.stale
+          || Object.keys(state.conflicts).length) return false;
+      if (!entries.every(([name, value]) => {
+        const item = state.container?.fields[name];
+        return item && (!item.editable.length || item.editable.includes(item.writeLayer || state.container.writeLayer))
+          && valid(item, value);
+      })) return false;
+      const names = Object.keys(changes);
+      Object.assign(state.draft, changes);
+      resets_ = resets_.filter(name => !names.includes(name));
+      state.savedState = "";
+      state.notice = "";
+      state.bad = false; state.ok = false;
+      paint();
+      return true;
     }
 
     async function saveField(name, value) {
@@ -3168,12 +3667,17 @@ window.CompanionWorkbench = (() => {
     }
     function stop() { clearTimeout(state.timer); state.timer = null; }
 
+    const onConfigTierChanged = () => {
+      if (state.status && mountPoint()?.isConnected !== false) paint();
+    };
+
     function mount() {
       /* 登记在上面的两个提前返回之前：宿主判断「有没有未保存改动」时，
          一个正在显示「未连接」提示的实例不该被漏掉（它的草稿可能还在）。 */
       registerInstance(handle);
       bind();
       window.addEventListener("companion:catalogs-updated", refreshCatalogs);
+      window.addEventListener("companion:config-tier-changed", onConfigTierChanged);
       if (!window.CompanionProduct?.hosted?.()) {
         const root = mountPoint();
         if (root) root.innerHTML = `<p class="wb-notice">${icon("info")}`
@@ -3202,6 +3706,7 @@ window.CompanionWorkbench = (() => {
        不重复读取，避免切换区域产生多余往返。
        endpoint 变了（换了对象或角色）才需要真正重挂。 */
     function attach() {
+      registerInstance(handle);
       bind();
       paint();
     }
@@ -3215,6 +3720,7 @@ window.CompanionWorkbench = (() => {
       autoRecoveryKey = "";
       unbind();
       window.removeEventListener("companion:catalogs-updated", refreshCatalogs);
+      window.removeEventListener("companion:config-tier-changed", onConfigTierChanged);
        state.status = null; state.container = null; state.draft = null; state.base = null;
        state.pendingReason = "";
       state.busy = false; state.loading = false; state.notice = ""; state.bad = false;
@@ -3222,6 +3728,7 @@ window.CompanionWorkbench = (() => {
       state.stale = false; state.conflicts = {};
       state.visibleGroupIds = null;
       state.navigationLimit = navigationLimit;
+      state.collapsibleOpen = {};
       resets_ = [];
       emitState();
     }
@@ -3266,14 +3773,130 @@ window.CompanionWorkbench = (() => {
       return true;
     }
 
+    async function resetWindowOverrides(fields = null) {
+      if (!resetWindowPath || state.busy || state.loading || state.denied || state.pending || !state.status) return;
+      const targetFields = Array.isArray(fields) && fields.length ? fields : null;
+      const ticket = state.ticket;
+      state.busy = true;
+      state.bad = false;
+      state.ok = false;
+      state.notice = targetFields ? "正在恢复跟随角色默认…" : "正在清除当前会话覆盖…";
+      paint();
+      try {
+        const body = {
+          operation_key: crypto.randomUUID(),
+          ...(requestSection ? {section: requestSection} : {}),
+          ...(targetFields ? {fields: targetFields.map(wireName)} : {}),
+          ...(saveLayer ? {layer: saveLayer} : {}),
+        };
+        const result = await api("POST", endpoint + resetWindowPath, body);
+        if (ticket !== state.ticket) return;
+        const fresh = result.status?.sections ? result.status.sections[group] : result.status;
+        const freshValues = fresh && fresh[valuesKey];
+        if (freshValues && typeof freshValues === "object") {
+          if (valuesKey !== "settings") fresh.settings = freshValues;
+          if (tokenKey !== "edit_token" && typeof fresh[tokenKey] === "string") {
+            fresh.edit_token = fresh[tokenKey];
+          }
+          const nextContainer = buildContainer(fresh);
+          normalizeWordLists(fresh.settings, nextContainer.fields);
+          state.status = fresh;
+          state.container = nextContainer;
+          state.base = {...fresh.settings};
+          state.draft = draftFrom(fresh.settings, fresh);
+          state.conflicts = {};
+          state.stale = false;
+          resets_ = targetFields ? resets_.filter(name => !targetFields.includes(name)) : [];
+          if (onStatus) onStatus(fresh);
+        }
+        state.busy = false;
+        state.ok = true;
+        const resetCount = Array.isArray(result.reset_fields) ? result.reset_fields.length : 0;
+        if (targetFields && targetFields.length === 1) {
+          const fieldLabel = labels[targetFields[0]] || targetFields[0];
+          state.notice = `「${fieldLabel}」已恢复跟随角色默认。`;
+        } else {
+          state.notice = resetCount
+            ? `已清除 ${resetCount} 项会话覆盖并恢复跟随角色默认。`
+            : "当前会话已与角色通用默认一致。";
+        }
+        paint();
+        if (!freshValues) void refresh({quiet: true, force: true});
+      } catch (problem) {
+        if (ticket !== state.ticket) return;
+        state.busy = false;
+        state.bad = true;
+        state.notice = localized(problem, "恢复跟随角色失败，请刷新核对后重试。");
+        paint();
+      }
+    }
+
+    function refreshFieldNotes() {
+      const root = mountPoint();
+      if (!root || !state.container || !state.draft) return;
+      for (const [name, item] of Object.entries(state.container.fields || {})) {
+        if (typeof item.note !== "function") continue;
+        const slot = root.querySelector?.(`[data-wb-field-note="${name}"]`);
+        if (slot) {
+          slot.innerHTML = item.note(state.draft[name], state) || "";
+          window.lucide?.createIcons?.({nodes: slot.querySelectorAll?.("[data-lucide]")});
+        }
+      }
+    }
+
+    function openCollapsibleGroup(groupId) {
+      const id = String(groupId || "").trim();
+      if (!id) return false;
+      state.collapsibleOpen ||= {};
+      const ownsGroup = Boolean(
+        state.container?.groups?.some(group => String(group.id || "") === id)
+        || (Array.isArray(sections) && sections.some(group => String(group.id || "") === id))
+      );
+      const root = mountPoint();
+      const safeId = globalThis.CSS?.escape?.(id) || id.replace(/["\\]/g, "\\$&");
+      const details = root?.querySelector?.(`details[data-wb-group="${safeId}"]`) || null;
+      if (!ownsGroup && !details) return false;
+      state.collapsibleOpen[id] = true;
+      if (details) details.open = true;
+      return true;
+    }
+
     /* 句柄不能叫 api：同一作用域里已有一个 async function api（桥调用）。 */
-    const handle = {group, title, mount, attach, unmount, refresh, state, save, saveField, stop,
-      start: schedule, selectSection, setVisibleGroups, dirty, changedFields, saveBeforeLeave, discard,
+    const handle = {group, title, mount, attach, unmount, refresh, refreshFieldNotes, state, save, saveField, stageFields, resetWindowOverrides, stop,
+      start: schedule, selectSection, setVisibleGroups, openCollapsibleGroup, dirty, changedFields, saveBeforeLeave, discard,
+      mountPoint,
       connected: () => { const root = mountPoint(); return !!root && root.isConnected !== false; }};
     return handle;
   }
 
-  return {create, dismissScopeHints, scopeHintMarkup, scopeHintClick, scopeHintKeydown, scopeHintReset, scopeObjectForEndpoint, saveScopeLabel, errors, LAYER_LABELS, contract, valid, toDisplay, fromDisplay, choiceText,
+  function openCollapsibleGroup(groupId, scopeNode = null) {
+    const id = String(groupId || "").trim();
+    if (!id) return false;
+    let opened = false;
+    for (const entry of LIVE) {
+      try {
+        if (scopeNode) {
+          const host = entry.mountPoint?.();
+          const matchesScope = !host
+            || host === scopeNode
+            || (typeof host.contains === "function" && host.contains(scopeNode))
+            || (typeof scopeNode.contains === "function" && scopeNode.contains(host));
+          if (!matchesScope) continue;
+        }
+        if (entry.openCollapsibleGroup?.(id)) opened = true;
+      } catch {}
+    }
+    if (!opened && scopeNode) {
+      for (const entry of LIVE) {
+        try {
+          if (entry.openCollapsibleGroup?.(id)) opened = true;
+        } catch {}
+      }
+    }
+    return opened;
+  }
+
+  return {create, openCollapsibleGroup, dismissScopeHints, scopeHintMarkup, scopeHintClick, scopeHintKeydown, scopeHintReset, scopeObjectForEndpoint, saveScopeLabel, errors, LAYER_LABELS, contract, valid, toDisplay, fromDisplay, choiceText,
     /* 来源清单的点击裁决是纯函数，事件处理器与测试共用它，避免界面与写回值各算一套。 */
     resolveSourceToggle,
     /* 词条解析也对外：配置覆盖自检要拿它验证注册默认值读得懂，避免审计脚本

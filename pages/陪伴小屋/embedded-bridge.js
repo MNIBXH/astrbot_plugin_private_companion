@@ -16,7 +16,7 @@
   catch { target.randomUUID = randomUUID; }
 })();
 (() => {
-  const pending=new Map(),pendingConfirms=new Map();let count=0,context=null,readyResolve,draftHandler=null;
+  const pending=new Map(),pendingConfirms=new Map(),readingSources=new Map();let count=0,context=null,readyResolve,draftHandler=null;
   const DEFAULT_REQUEST_TIMEOUT_MS=18000,MAX_REQUEST_TIMEOUT_MS=300000;
   const ready=new Promise(resolve=>{readyResolve=resolve;});
   const send=payload=>parent.postMessage({channel:"companion-workspace",...payload},"*");
@@ -86,6 +86,16 @@
         const reduced=window.matchMedia?.("(prefers-reduced-motion: reduce)")?.matches
           ||["low","off"].includes(document.documentElement?.dataset?.motion);
         node.scrollIntoView?.({behavior:reduced?"instant":"smooth",block:"center"});
+        const rect=(target||node).getBoundingClientRect?.();
+        if(rect&&Number.isFinite(rect.top)){
+          const scrollY=Number.isFinite(window.scrollY)?window.scrollY:0;
+          send({
+            kind:"focus-scroll",
+            top:rect.top+scrollY,
+            height:Number.isFinite(rect.height)?rect.height:0,
+            reduced:Boolean(reduced),
+          });
+        }
         if(node.matches?.("button,input,select,textarea,a"))node.focus?.({preventScroll:true});
         else if(typeof node.focus==="function"){
           if(!node.hasAttribute?.("tabindex"))node.tabIndex=-1;
@@ -105,6 +115,10 @@
     if(message.kind==="confirm-result"&&pendingConfirms.has(message.requestId)){
       const item=pendingConfirms.get(message.requestId);pendingConfirms.delete(message.requestId);
       item.resolve(message.code?null:message.confirmed===true);return;
+    }
+    if(message.kind==="reading-source-result"&&readingSources.has(message.requestId)){
+      const resolve=readingSources.get(message.requestId);readingSources.delete(message.requestId);
+      resolve(message.saved===null?null:message.saved===true);return;
     }
     if(message.kind!=="response"||!pending.has(message.requestId))return;
     const item=pending.get(message.requestId);pending.delete(message.requestId);clearTimeout(item.timer);
@@ -131,7 +145,14 @@
     pendingConfirms.set(requestId,{resolve});
     send({kind:"confirm",requestId,request});
   });}
+  function addReadingSource(viewToken,titles){return new Promise(resolve=>{
+    if(context?.readingSource!==true){resolve(null);return;}
+    const requestId="reading-source-"+(++count);
+    readingSources.set(requestId,resolve);
+    send({kind:"reading-source",requestId,viewToken,titles});
+  });}
   window.AstrBotPluginPage={ready:()=>ready,getContext:()=>context,
+    addReadingSource,
     confirm:request=>hostConfirm(request),
     registerDraftHandler:handler=>{draftHandler=handler;},
     reportDraft:metadata=>send({kind:"draft-state",draft:metadata}),
@@ -160,6 +181,26 @@
     }
     return Math.ceil(body.offsetHeight||body.scrollHeight||0);
   };
+  const isEditableTarget=target=>{
+    if(!target||typeof target!=="object")return false;
+    const tag=String(target.tagName||"").toUpperCase();
+    if(tag==="INPUT"||tag==="TEXTAREA"||tag==="SELECT")return true;
+    if(target.isContentEditable)return true;
+    return Boolean(target.closest?.('input,textarea,select,[contenteditable=""],[contenteditable="true"]'));
+  };
+  document.addEventListener("keydown",event=>{
+    if(!event||event.isComposing||event.keyCode===229)return;
+    const key=String(event.key||"");
+    if((event.metaKey||event.ctrlKey)&&key.toLowerCase()==="k"){
+      event.preventDefault();
+      send({kind:"open-search",toggle:true});
+      return;
+    }
+    if(key==="/"&&!event.ctrlKey&&!event.metaKey&&!event.altKey&&!isEditableTarget(event.target)){
+      event.preventDefault();
+      send({kind:"open-search",toggle:false});
+    }
+  });
   document.addEventListener("DOMContentLoaded",async()=>{
     document.querySelectorAll("#start-host,#stop-host").forEach(el=>el.hidden=true);
     await ready;

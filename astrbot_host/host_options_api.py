@@ -19,6 +19,27 @@ from companion_v2.execution.models import TaskError, digest
 from companion_v2.foundation.outcome import Outcome
 
 from .management_identity import current_request_username, require_management_operator
+from .perception_summary_cache import cache_get, cache_set, invalidate_perception_cache
+from .qq_emoji_react import (
+    MAX_GROUP_RATE_LIMIT_PER_MIN as QQ_EMOJI_MAX_GROUP_RATE_LIMIT,
+    MAX_MAX_MESSAGES_PER_TURN as QQ_EMOJI_MAX_MESSAGES_PER_TURN,
+    MAX_MAX_PER_MESSAGE as QQ_EMOJI_MAX_PER_MESSAGE,
+    MAX_MAX_PER_TURN as QQ_EMOJI_MAX_PER_TURN,
+    MAX_PACING_MS as QQ_EMOJI_MAX_PACING_MS,
+    MIN_GROUP_RATE_LIMIT_PER_MIN as QQ_EMOJI_MIN_GROUP_RATE_LIMIT,
+    MIN_MAX_MESSAGES_PER_TURN as QQ_EMOJI_MIN_MESSAGES_PER_TURN,
+    MIN_MAX_PER_MESSAGE as QQ_EMOJI_MIN_PER_MESSAGE,
+    MIN_MAX_PER_TURN as QQ_EMOJI_MIN_PER_TURN,
+    MIN_PACING_MS as QQ_EMOJI_MIN_PACING_MS,
+    read_settings as read_qq_emoji_react_settings,
+)
+from .qq_pre_reply_reaction import (
+    PICKER_MODE_ALIASES as QQ_REACTION_PICKER_ALIASES,
+    PICKER_MODES as QQ_REACTION_PICKER_MODES,
+    normalize_picker_mode,
+    read_settings as read_qq_pre_reply_reaction_settings,
+)
+from .settings import DEFAULT_GROUP_MAX_TOOL_STEPS, GROUP_MAX_TOOL_STEPS_MAX
 from .service_balance import (NEWAPI_DEFAULT_DIVISOR, configured_balance_port,
                               configured_balance_source, display_amount,
                               balance_observation_data, balance_failure_data,
@@ -32,8 +53,42 @@ VOICE_SWITCHES = ("enabled", "singsing_enabled")
 VOICE_FIELDS = frozenset((*VOICE_SWITCHES, "probability", "private_probability", "group_probability"))
 POKE_FIELDS = frozenset(("enabled", "trigger_probability", "replies", "back_probability", "back_times",
                          "model_reply_enabled", "model_reply_probability",
-                         "context_reply_enabled", "context_delay_seconds"))
+                         "context_reply_enabled", "context_delay_seconds",
+                         "poke_response_mode", "poke_decision_engine",
+                         "super_poke_enabled", "super_poke_probability",
+                         "super_poke_times", "super_poke_cooldown_seconds"))
 FORWARD_FIELDS = frozenset(("max_forwards", "max_nodes", "max_depth", "parse_nested"))
+GROUP_TOOL_BUDGET_FIELDS = frozenset(("group_max_tool_steps",))
+QQ_REACTION_FIELDS = frozenset((
+    "enabled",
+    "semantics_mode",
+    "emoji_id",
+    "scope",
+    "channel_scope",
+    "clear_after_reply",
+    "picker_mode",
+    "turn_note_enabled",
+))
+QQ_REACTION_SCOPES = frozenset(("all", "companion"))
+QQ_REACTION_SEMANTICS_MODES = frozenset(("auto", "emotional_keep", "processing_ack", "keep", "ack", "indicator"))
+QQ_REACTION_CHANNEL_SCOPES = frozenset(("group_only", "all"))
+QQ_EMOJI_REACT_FIELDS = frozenset((
+    "max_per_turn",
+    "max_per_message",
+    "max_messages_per_turn",
+    "group_rate_limit_per_min",
+    "pacing_min_ms",
+    "pacing_max_ms",
+    "allow_private",
+))
+QQ_EMOJI_REACT_INT_BOUNDS = {
+    "max_per_turn": (QQ_EMOJI_MIN_PER_TURN, QQ_EMOJI_MAX_PER_TURN),
+    "max_per_message": (QQ_EMOJI_MIN_PER_MESSAGE, QQ_EMOJI_MAX_PER_MESSAGE),
+    "max_messages_per_turn": (QQ_EMOJI_MIN_MESSAGES_PER_TURN, QQ_EMOJI_MAX_MESSAGES_PER_TURN),
+    "group_rate_limit_per_min": (QQ_EMOJI_MIN_GROUP_RATE_LIMIT, QQ_EMOJI_MAX_GROUP_RATE_LIMIT),
+    "pacing_min_ms": (QQ_EMOJI_MIN_PACING_MS, QQ_EMOJI_MAX_PACING_MS),
+    "pacing_max_ms": (QQ_EMOJI_MIN_PACING_MS, QQ_EMOJI_MAX_PACING_MS),
+}
 
 
 def _document(raw):
@@ -66,6 +121,11 @@ class HostOptionsWebAPI:
                 (PREFIX + "/voice", self.voice, ["POST"], "Save host voice defaults"),
                 (PREFIX + "/poke", self.poke, ["POST"], "Save received-poke replies"),
                 (PREFIX + "/forward_intake", self.forward_intake, ["POST"], "Save forward intake limits"),
+                (PREFIX + "/group_tool_budget", self.group_tool_budget, ["POST"], "Save group tool step cap"),
+                (PREFIX + "/qq_pre_reply_reaction", self.qq_pre_reply_reaction, ["POST"],
+                 "Save QQ pre-reply reaction settings"),
+                (PREFIX + "/qq_emoji_react", self.qq_emoji_react, ["POST"],
+                 "Save QQ emoji react tool settings"),
                 (PREFIX + "/balance", self.balance_status, ["GET"], "Read service balance source status"),
                 (PREFIX + "/balance", self.balance, ["POST"], "Save service balance source"),
                 (PREFIX + "/balance/test", self.balance_test, ["POST"], "Test a service balance source"),
@@ -113,6 +173,10 @@ class HostOptionsWebAPI:
                 max_depth=runtime_config.get("forward_max_depth", defaults.max_depth),
                 parse_nested=runtime_config.get("forward_parse_nested", defaults.parse_nested),
             )
+            raw_group_steps = runtime_config.get("group_max_tool_steps", DEFAULT_GROUP_MAX_TOOL_STEPS)
+            if type(raw_group_steps) is not int or not 0 <= raw_group_steps <= GROUP_MAX_TOOL_STEPS_MAX:
+                raise ValueError("group_max_tool_steps must be an integer within supported range")
+            group_tool_budget = {"group_max_tool_steps": raw_group_steps}
         except (TaskError, TypeError, ValueError) as error:
             raise TaskError("host_options_invalid", "check the host voice, received-poke and forward settings") from error
 
@@ -124,8 +188,29 @@ class HostOptionsWebAPI:
                 "back_times": poke_policy.back_times, "model_reply_enabled": poke_policy.model_reply_enabled,
                 "model_reply_probability": poke_policy.model_reply_probability,
                 "context_reply_enabled": poke_policy.context_reply_enabled,
-                "context_delay_seconds": poke_policy.context_delay_seconds}
+                "context_delay_seconds": poke_policy.context_delay_seconds,
+                "poke_response_mode": poke_policy.poke_response_mode,
+                "poke_decision_engine": poke_policy.poke_decision_engine,
+                "super_poke_enabled": poke_policy.super_poke_enabled,
+                "super_poke_probability": poke_policy.super_poke_probability,
+                "super_poke_times": poke_policy.super_poke_times,
+                "super_poke_cooldown_seconds": poke_policy.super_poke_cooldown_seconds}
         forward_intake = asdict(forward_policy)
+        raw_qq_reaction = self._config_group(config, "qq_pre_reply_reaction")
+        parsed_qq_reaction = read_qq_pre_reply_reaction_settings({"qq_pre_reply_reaction": raw_qq_reaction})
+        qq_pre_reply_reaction = {
+            "enabled": parsed_qq_reaction["enabled"],
+            "semantics_mode": parsed_qq_reaction["semantics_mode"],
+            "emoji_id": parsed_qq_reaction["emoji_id"],
+            "scope": parsed_qq_reaction["scope"],
+            "channel_scope": parsed_qq_reaction["channel_scope"],
+            "clear_after_reply": parsed_qq_reaction["clear_after_reply"],
+            "picker_mode": parsed_qq_reaction["picker_mode"],
+            "supported_picker_modes": list(QQ_REACTION_PICKER_MODES),
+            "turn_note_enabled": parsed_qq_reaction["turn_note_enabled"],
+        }
+        raw_qq_emoji_react = self._config_group(config, "qq_emoji_react")
+        qq_emoji_react = read_qq_emoji_react_settings({"qq_emoji_react": raw_qq_emoji_react})
         installation_id = self.controller.runtime.installation_id
         balance_config = self._config_group(config, "service_balance")
         balance_key = balance_config.get("api_key", "")
@@ -165,32 +250,82 @@ class HostOptionsWebAPI:
                    "has_advanced_proxy_url": bool(balance_config.get("advanced_proxy_url")),
                    "edit_token": digest([installation_id, "service_balance", balance_config])}
         return {"voice_reply": voice, "poke": poke, "forward_intake": forward_intake,
+                "group_tool_budget": group_tool_budget,
+                "qq_pre_reply_reaction": qq_pre_reply_reaction,
+                "qq_emoji_react": qq_emoji_react,
                 "service_balance": balance,
                 "forward_bounds": {"max_forwards": MAX_FORWARDS, "max_nodes": MAX_NODES, "max_depth": MAX_DEPTH},
+                "group_tool_budget_bounds": {"max_steps": GROUP_MAX_TOOL_STEPS_MAX},
                 "edit_tokens": {"voice": digest([installation_id, "voice_reply", voice]),
                                 "poke": digest([installation_id, "poke", poke]),
                                 "forward_intake": digest([installation_id, "forward_intake", forward_intake]),
+                                "group_tool_budget": digest([installation_id, "group_tool_budget", group_tool_budget]),
+                                "qq_pre_reply_reaction": digest([installation_id, "qq_pre_reply_reaction", qq_pre_reply_reaction]),
+                                "qq_emoji_react": digest([installation_id, "qq_emoji_react", qq_emoji_react]),
                                 "balance": balance["edit_token"]},
                 "apply_modes": {"voice": "restart_host", "poke": "immediate",
-                                "forward_intake": "immediate_next_input", "balance": "immediate"}}
+                                "forward_intake": "immediate_next_input",
+                                "group_tool_budget": "immediate_next_input",
+                                "qq_pre_reply_reaction": "immediate",
+                                "qq_emoji_react": "immediate",
+                                "balance": "immediate"}}
+
+    def read_balance_config_cached(self, *, bypass_cache: bool = False):
+        if not bypass_cache:
+            hit, cached = cache_get(self.controller, "balance_config", "balance")
+            if hit:
+                return cached
+        view = self._view()
+        payload = {
+            "service_balance": view["service_balance"],
+            "edit_tokens": {"balance": view["edit_tokens"]["balance"]},
+        }
+        cache_set(self.controller, "balance_config", "balance", payload)
+        return payload
 
     async def _run(self, group):
         from .web_api import outcome_response
 
         try:
+            if group in {"weather_status", "status", "balance_status"}:
+                username = current_request_username(request)
+                if type(username) is not str or not username.strip() or username.startswith("api_key:"):
+                    raise TaskError("dashboard_identity_required", "sign in to the AstrBot Dashboard")
+                if request.query:
+                    raise TaskError("host_options_request_invalid", "host settings do not accept query overrides")
+                controller = self.controller
+                async with controller._control_lock:
+                    if getattr(controller, "_terminated", False):
+                        raise TaskError("staging_host_terminated", "plugin is stopped")
+                    runtime = controller.runtime
+                    if runtime is None:
+                        raise TaskError("staging_not_initialized", "load the V2 profile first")
+                    at = controller.now()
+
+                def _read_options():
+                    require_management_operator(runtime, username, at=at)
+                    if group == "weather_status":
+                        return Outcome.success(WeatherHostSettings(controller).view())
+                    if group == "balance_status":
+                        hit, cached = cache_get(controller, "balance_config", "view")
+                        if hit:
+                            return Outcome.success(cached)
+                        view = self._view()
+                        cache_set(controller, "balance_config", "view", view)
+                        return Outcome.success(view)
+                    return Outcome.success(self._view())
+
+                result = await asyncio.to_thread(_read_options)
+                return outcome_response(result)
             async with self.controller._control_lock:
                 operator = self._operator()
-                if group == "weather_status":
-                    result = Outcome.success(WeatherHostSettings(self.controller).view())
-                elif group in {"status", "balance_status"}:
-                    result = Outcome.success(self._view())
-                else:
-                    raw = await request.body()
-                    if len(raw) > (65536 if group == "balance" else 8192):
-                        raise ValueError("request is too large")
-                    data = _document(raw)
-                    result = Outcome.success(WeatherHostSettings(self.controller).configure(data)
-                        if group == "weather" else self._configure(operator, group, data))
+                raw = await request.body()
+                if len(raw) > (65536 if group == "balance" else 8192):
+                    raise ValueError("request is too large")
+                data = _document(raw)
+                result = Outcome.success(WeatherHostSettings(self.controller).configure(data)
+                    if group == "weather" else self._configure(operator, group, data))
+                invalidate_perception_cache(self.controller, "balance_config", "native_perception")
                 return outcome_response(result)
         except TaskError as error:
             return outcome_response(Outcome.failed(error.code, str(error)))
@@ -200,7 +335,7 @@ class HostOptionsWebAPI:
             return outcome_response(Outcome.failed("host_options_save_failed", "the host settings could not be saved"))
 
     def _configure(self, operator, group, data):
-        if group not in {"voice", "poke", "forward_intake", "balance"}:
+        if group not in {"voice", "poke", "forward_intake", "group_tool_budget", "qq_pre_reply_reaction", "qq_emoji_react", "balance"}:
             raise TaskError("host_options_request_invalid", "unknown host settings group")
         current = self._view()
         token = current["edit_tokens"][group]
@@ -210,11 +345,112 @@ class HostOptionsWebAPI:
         if group == "balance":
             return self._configure_balance(changes)
         allowed = {"voice": VOICE_FIELDS, "poke": POKE_FIELDS,
-                   "forward_intake": FORWARD_FIELDS}[group]
+                   "forward_intake": FORWARD_FIELDS,
+                   "group_tool_budget": GROUP_TOOL_BUDGET_FIELDS,
+                   "qq_pre_reply_reaction": QQ_REACTION_FIELDS,
+                   "qq_emoji_react": QQ_EMOJI_REACT_FIELDS}[group]
         if set(changes) - allowed:
             raise TaskError("host_options_request_invalid", "only the listed host settings can be changed here")
 
         candidate = deepcopy(dict(self.controller.config))
+        if group == "qq_emoji_react":
+            section = candidate.setdefault("qq_emoji_react", {})
+            if type(section) is not dict:
+                raise TaskError("host_options_invalid", "the QQ emoji react section has an invalid shape")
+            normalized_changes = {}
+            for key, value in changes.items():
+                if key == "allow_private":
+                    if type(value) is not bool:
+                        raise TaskError("host_options_invalid", "QQ emoji react allow_private must be boolean")
+                    normalized_changes[key] = value
+                elif key in QQ_EMOJI_REACT_INT_BOUNDS:
+                    low, high = QQ_EMOJI_REACT_INT_BOUNDS[key]
+                    if type(value) is not int or value < low or value > high:
+                        raise TaskError(
+                            "host_options_invalid",
+                            f"QQ emoji react {key} must be an integer between {low} and {high}",
+                        )
+                    normalized_changes[key] = value
+            effective_min = normalized_changes.get("pacing_min_ms", current["qq_emoji_react"]["pacing_min_ms"])
+            effective_max = normalized_changes.get("pacing_max_ms", current["qq_emoji_react"]["pacing_max_ms"])
+            if effective_min > effective_max:
+                raise TaskError("host_options_invalid", "QQ emoji react pacing_min_ms must not exceed pacing_max_ms")
+            section.update(normalized_changes)
+            save = getattr(self.controller, "save_plugin_config", None)
+            if not callable(save):
+                raise TaskError("host_options_save_unavailable", "restart with Dashboard configuration support")
+            save(candidate)
+            return {"saved": True, "apply_mode": "immediate", **self._view()}
+        if group == "group_tool_budget":
+            section = candidate.setdefault("runtime", {})
+            if type(section) is not dict:
+                raise TaskError("host_options_invalid", "the runtime settings section has an invalid shape")
+            steps = changes.get("group_max_tool_steps")
+            if type(steps) is not int or not 0 <= steps <= GROUP_MAX_TOOL_STEPS_MAX:
+                raise TaskError("host_options_invalid", "group_max_tool_steps must be an integer between 0 and 256")
+            section["group_max_tool_steps"] = steps
+            try:
+                self._validate_host_settings(candidate)
+            except (TaskError, TypeError, ValueError) as error:
+                raise TaskError("host_options_invalid", "group tool step limit cannot be applied with the current host settings") from error
+            save = getattr(self.controller, "save_plugin_config", None)
+            if not callable(save):
+                raise TaskError("host_options_save_unavailable", "restart with Dashboard configuration support")
+            save(candidate)
+            refresh = getattr(self.controller, "refresh_settings", None)
+            if callable(refresh):
+                refresh()
+            settings_error = getattr(self.controller, "settings_error", None)
+            if settings_error is not None:
+                raise TaskError(settings_error.code, str(settings_error))
+            return {"saved": True, "apply_mode": "immediate_next_input", **self._view()}
+        if group == "qq_pre_reply_reaction":
+            section = candidate.setdefault("qq_pre_reply_reaction", {})
+            if type(section) is not dict:
+                raise TaskError("host_options_invalid", "the QQ pre-reply reaction section has an invalid shape")
+            normalized_changes = {}
+            for key, value in changes.items():
+                if key in ("enabled", "clear_after_reply", "turn_note_enabled"):
+                    if type(value) is not bool:
+                        raise TaskError("host_options_invalid", "QQ reaction switches must be boolean")
+                    normalized_changes[key] = value
+                elif key == "emoji_id":
+                    if type(value) is not int or value < 0 or value > 0x10FFFF:
+                        raise TaskError("host_options_invalid", "QQ reaction emoji_id must be a valid non-negative integer")
+                    normalized_changes[key] = value
+                elif key == "scope":
+                    if type(value) is not str or value not in QQ_REACTION_SCOPES:
+                        raise TaskError("host_options_invalid", "QQ reaction scope must be all or companion")
+                    normalized_changes[key] = value
+                elif key == "channel_scope":
+                    if type(value) is not str or value.strip().lower() not in QQ_REACTION_CHANNEL_SCOPES:
+                        raise TaskError("host_options_invalid", "QQ reaction channel_scope must be group_only or all")
+                    normalized_changes[key] = value.strip().lower()
+                elif key == "semantics_mode":
+                    if type(value) is not str or value.strip().lower() not in QQ_REACTION_SEMANTICS_MODES:
+                        raise TaskError(
+                            "host_options_invalid",
+                            "QQ reaction semantics_mode must be auto, emotional_keep, or processing_ack",
+                        )
+                    cleaned_sem = value.strip().lower()
+                    if cleaned_sem in ("emotional_keep", "keep"):
+                        normalized_changes[key] = "emotional_keep"
+                    elif cleaned_sem in ("processing_ack", "ack", "indicator"):
+                        normalized_changes[key] = "processing_ack"
+                    else:
+                        normalized_changes[key] = "auto"
+                elif key == "picker_mode":
+                    cleaned = value.strip().lower() if type(value) is str else ""
+                    if cleaned not in QQ_REACTION_PICKER_MODES and cleaned not in QQ_REACTION_PICKER_ALIASES:
+                        raise TaskError("host_options_invalid", "QQ reaction picker_mode is unsupported")
+                    normalized_changes[key] = normalize_picker_mode(cleaned)
+            section.update(normalized_changes)
+            apply_mode = "immediate"
+            save = getattr(self.controller, "save_plugin_config", None)
+            if not callable(save):
+                raise TaskError("host_options_save_unavailable", "restart with Dashboard configuration support")
+            save(candidate)
+            return {"saved": True, "apply_mode": apply_mode, **self._view()}
         if group == "voice":
             section = candidate.setdefault("voice_reply", {})
             if type(section) is not dict:
@@ -468,6 +704,15 @@ class HostOptionsWebAPI:
 
     async def forward_intake(self):
         return await self._run("forward_intake")
+
+    async def group_tool_budget(self):
+        return await self._run("group_tool_budget")
+
+    async def qq_pre_reply_reaction(self):
+        return await self._run("qq_pre_reply_reaction")
+
+    async def qq_emoji_react(self):
+        return await self._run("qq_emoji_react")
 
     async def balance(self):
         return await self._run("balance")

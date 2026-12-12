@@ -11,6 +11,7 @@ import logging
 from companion_v2.capabilities.privacy import is_core
 from companion_v2.capabilities.repositories import CapabilityRepository
 from companion_v2.conversation.health_context import project_health_context
+from companion_v2.conversation.unified_health import project_daily_health_context
 from companion_v2.execution.models import require
 from companion_v2.foundation.refs import ScopeKind
 from companion_v2.storage.codec import scope_values
@@ -62,7 +63,28 @@ def _role_enabled(runtime, context):
     return bool(selection and selection.enabled)
 
 
-def authorized_mobile_snapshot(application, context):
+def reality_mobile_window_capable(application, context) -> bool:
+    """Return True when this private window has Reality mobile sensing enabled and consented.
+
+    Strictly checks window/role capability state without reading per-turn mobile
+    snapshots so static contract feature-gating remains turn-invariant.
+    """
+    if getattr(getattr(context, "scope", None), "kind", None) != ScopeKind.PRIVATE:
+        return False
+    runtime = getattr(application, "runtime", None)
+    registry = _reality_registry(application)
+    if runtime is None or registry is None:
+        return False
+    service = registry.active_service(REALITY_EXTENSION)
+    if service is None or not callable(getattr(service, "mobile_context", None)):
+        return False
+    try:
+        return bool(_role_enabled(runtime, context) and _consent_active(runtime, context))
+    except Exception:
+        return False
+
+
+def authorized_mobile_snapshot(application, context, *, precise_location=False):
     """Return the mobile snapshot this private window is allowed to read.
 
     The gateway cache is already scoped to the current private user.  Role
@@ -87,22 +109,53 @@ def authorized_mobile_snapshot(application, context):
         user_id = getattr(principal, "native_account_id", "") if principal is not None else ""
         if not isinstance(user_id, str) or not user_id.strip():
             return None
+        if precise_location:
+            return service.mobile_context(user_id.strip(), precise_location=True)
         return service.mobile_context(user_id.strip())
     except Exception as error:
         logger.warning("[CompanionV2] 核心回复手机感知降级 error_type=%s", type(error).__name__)
         return None
 
 
+def _captured_epoch(projected):
+    if not isinstance(projected, dict):
+        return -1.0
+    raw = projected.get("captured_at")
+    if not isinstance(raw, str) or not raw:
+        return 0.0
+    from datetime import datetime
+    try:
+        return datetime.fromisoformat(raw).timestamp()
+    except ValueError:
+        return 0.0
+
+
 def health_perception_snapshot(application, context, at):
-    """Return a bounded health projection only for an authorized private window."""
+    """Return a bounded health projection only for an authorized private window.
+
+    Evaluates both legacy short-lived mobile telemetry and platform-agnostic
+    daily health snapshots (Apple HealthKit / Health Connect / Mi Fitness / etc.)
+    and picks the single freshest reading without stacking sources.
+    """
     snapshot = authorized_mobile_snapshot(application, context)
     if snapshot is None:
         return None
     try:
-        return project_health_context(snapshot, observed_at=at)
+        telemetry_proj = project_health_context(snapshot, observed_at=at)
+        daily_records = snapshot.get("health_daily") if isinstance(snapshot, dict) else None
+        daily_proj = (
+            project_daily_health_context(daily_records, observed_at=at)
+            if isinstance(daily_records, list) and daily_records
+            else None
+        )
+        if telemetry_proj is None:
+            return daily_proj
+        if daily_proj is None:
+            return telemetry_proj
+        return daily_proj if _captured_epoch(daily_proj) >= _captured_epoch(telemetry_proj) else telemetry_proj
     except Exception as error:
         logger.warning("[CompanionV2] 核心回复健康感知降级 error_type=%s", type(error).__name__)
         return None
 
 
-__all__ = ["authorized_mobile_snapshot", "health_perception_snapshot"]
+__all__ = ["authorized_mobile_snapshot", "health_perception_snapshot", "reality_mobile_window_capable"]

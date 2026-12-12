@@ -1,18 +1,21 @@
-"""Exercise Drama 3 through AstrBot's real TTS adapter, without network IO."""
+"""Exercise Fish Audio through AstrBot's TTS adapter, without network IO."""
 
+from io import BytesIO
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace as NS
 import unittest
 from unittest.mock import AsyncMock, patch
+import wave
 
 from tests import test_astrbot_staging_host as _host_import
 import httpx
 import ormsgpack
 from astrbot.core.provider.sources.fishaudio_tts_api_source import ProviderFishAudioTTSAPI
-from astrbot_host.fish_audio import DRAMA_DIRECTION, provider_direction
+from astrbot_host.fish_audio import DRAMA_DIRECTION, S1_DIRECTION, S2_DIRECTION, provider_direction
 from astrbot_host.voice import NativeVoiceReply
-from companion_v2.conversation.voice_reply import VoiceReplyPolicy
+from companion_v2.conversation.voice_reply import AuthoredSpeech, VoiceReplyPolicy
 from companion_v2.foundation.refs import ScopeKind
+from companion_v2.system_prompts.catalog import S3_PRO_DIRECTION
 
 
 class FishAudioTests(unittest.IsolatedAsyncioTestCase):
@@ -36,12 +39,16 @@ class FishAudioTests(unittest.IsolatedAsyncioTestCase):
                 context = NS(get_provider_by_id=lambda _: provider, get_all_tts_providers=lambda: [provider])
                 task = NS(scope=NS(kind=ScopeKind.PRIVATE, platform="test", session_id="private"))
                 speech = "[像在轻声安慰]大丈夫。<soft>ゆっくり休んでね。</soft>"
-                async with httpx.AsyncClient(base_url=provider.api_base,
-                        transport=httpx.MockTransport(handle)) as client:
-                    with patch("astrbot.core.provider.sources.fishaudio_tts_api_source.AsyncClient", return_value=client), \
-                            patch("astrbot.core.provider.sources.fishaudio_tts_api_source.get_astrbot_temp_path", return_value=root), \
-                            patch("astrbot_host.voice.get_astrbot_temp_path", return_value=root):
-                        result = await NativeVoiceReply(context).render(task, speech, provider_id="fish-test")
+                def _make_client(*_args, **_kwargs):
+                    return httpx.AsyncClient(
+                        base_url=provider.api_base,
+                        transport=httpx.MockTransport(handle),
+                    )
+
+                with patch("astrbot.core.provider.sources.fishaudio_tts_api_source.AsyncClient", side_effect=_make_client), \
+                        patch("astrbot.core.provider.sources.fishaudio_tts_api_source.get_astrbot_temp_path", return_value=root), \
+                        patch("astrbot_host.voice.get_astrbot_temp_path", return_value=root):
+                    result = await NativeVoiceReply(context).render(task, speech, provider_id="fish-test")
                 self.assertEqual(result["type"], "record")
                 self.assertEqual(str(sent[0].url), "https://api.fish.audio/v1/tts")
                 self.assertEqual(sent[0].headers["model"], model)
@@ -59,11 +66,54 @@ class FishAudioTests(unittest.IsolatedAsyncioTestCase):
         policy = VoiceReplyPolicy(generation_mode="model_tag", language="ja", ja_provider_id="ja-voice")
         self.assertEqual(await provider_direction(context, policy, "qq:FriendMessage:1"), DRAMA_DIRECTION)
         provider.set_model("s2.1-pro-free")
+        self.assertEqual(await provider_direction(context, policy, "qq:FriendMessage:1"), S2_DIRECTION)
+        provider.set_model("s1")
+        self.assertEqual(await provider_direction(context, policy, "qq:FriendMessage:1"), S1_DIRECTION)
+        provider.set_model("unknown-fish-v0")
         self.assertEqual(await provider_direction(context, policy, "qq:FriendMessage:1"), "")
+        provider.set_model("s3-pro-free")
+        self.assertEqual(await provider_direction(context, policy, "qq:FriendMessage:1"), S3_PRO_DIRECTION)
         provider.provider_config["type"] = "other_tts"
         provider.set_model("drama-3")
         self.assertEqual(await provider_direction(context, policy, "qq:FriendMessage:1"), "")
         self.assertNotIn("synthetic-key", DRAMA_DIRECTION)
+
+    async def test_s3_sends_selected_variant_and_balanced_scoped_tags_with_language(self):
+        buffer = BytesIO()
+        with wave.open(buffer, "wb") as stream:
+            stream.setparams((1, 2, 16000, 0, "NONE", "not compressed"))
+            stream.writeframes(b"\x00\x00" * 1600)
+        audio = buffer.getvalue()
+        speech = AuthoredSpeech("［小声］<soft>大丈夫<breath/>午後3時。[轻笑]", lang="ja")
+        task = NS(scope=NS(kind=ScopeKind.PRIVATE, platform="test", session_id="private"))
+        for model, statuses in (("s3-pro", [200]), ("s3-pro-free", [429, 200]), ("s3-pro", [402])):
+            with self.subTest(model=model, statuses=statuses):
+                provider = self.provider(model)
+                context = NS(get_provider_by_id=lambda _: provider, get_all_tts_providers=lambda: [provider])
+                sent = []
+
+                def handle(request):
+                    status = statuses[len(sent)]
+                    sent.append(request)
+                    return httpx.Response(status, headers={"content-type": "audio/wav"}, content=audio)
+
+                client = httpx.AsyncClient(base_url=provider.api_base, transport=httpx.MockTransport(handle))
+                with patch("httpx.AsyncClient", return_value=client), \
+                        patch("astrbot_host.fish_audio.asyncio.sleep", new_callable=AsyncMock):
+                    result = await NativeVoiceReply(context).render(task, speech, provider_id="fish-test")
+                self.assertEqual(len(sent), len(statuses))
+                if statuses[-1] == 200:
+                    self.assertEqual(result["type"], "record")
+                else:
+                    self.assertIsNone(result)
+                for request in sent:
+                    self.assertEqual(request.headers["model"], model)
+                    body = ormsgpack.unpackb(request.content)
+                    self.assertEqual(body, {
+                        "text": "[小声]<soft>大丈夫[breath]午後3時。[轻笑]</soft>",
+                        "language": "ja", "reference_id": provider.reference_id,
+                        "format": "wav", "latency": "balanced",
+                    })
 
     async def test_default_provider_lookup_is_async_and_optional(self):
         provider = self.provider()

@@ -19,7 +19,7 @@ function element() {
 
 // Run the real app, shell and editor (in their published order) with recorded timers, navigation,
 // and a substitute only for the host/data and WebGL APIs. No open tab can leak IO into the tests.
-function cottage({mode = 'lite', hash = '#life', engineLoaded = false, hidden = false} = {}) {
+function cottage({mode = 'lite', hash = '#life', engineLoaded = false, hidden = false, hostedLayouts} = {}) {
   const names = ['navigationList','main','shellPanel','shellSide','stageFurniture','stageScene','detailDialog',
     'searchDialog','globalSearch','searchButton','toast','homeShell'];
   const nodes = Object.fromEntries(names.map(name => ['#' + name, element()]));
@@ -31,10 +31,9 @@ function cottage({mode = 'lite', hash = '#life', engineLoaded = false, hidden = 
   const document = {
     documentElement: {dataset: {performanceMode: mode}}, body: element(), hidden,
     addEventListener(name, cb) { (listeners[name] ||= []).push(cb); },
-    getElementById(id) { return id === 'companion-full-assets'
-      ? {content: {querySelector: s => s === 'script[data-voxel-engine]' ? {src: engineURL} : null}}
-      : nodes['#' + id] || null; },
+    getElementById(id) { return nodes['#' + id] || null; },
     querySelector(s) {
+      if (s === 'script[data-voxel-engine]') return {src: engineURL};
       if (s === '.room-stage canvas') return events.mounts > events.disposals ? canvas : null;
       if (s === '#roomEditor') return nodes['#shellSide'].innerHTML.includes('id="roomEditor"') ? editor : null;
       if (s === '[data-home-agenda-clock]') return nodes['#shellSide'].innerHTML.includes('data-home-agenda-clock') ? directoryCount : null;
@@ -43,7 +42,14 @@ function cottage({mode = 'lite', hash = '#life', engineLoaded = false, hidden = 
     querySelectorAll: () => [], createElement: () => element(), head: {appendChild: script => scripts.push(script)},
   };
   const window = {addEventListener() {}, scrollTo() {}, matchMedia: () => ({matches: false}),
-    CompanionProduct: {connect: () => new Promise(() => {}), scopeKey: () => scope, hosted: () => false,
+    CompanionProduct: {connect: () => new Promise(() => {}), scopeKey: () => scope, hosted: () => Boolean(hostedLayouts),
+      roomLayoutScope: () => hostedLayouts ? JSON.stringify(["installation", "bot", null, scope]) : null,
+      request: async (method, endpoint, data) => {
+        assert.equal(endpoint, "page/room-layout");
+        if (method === "GET") return {layout: hostedLayouts.get(data.scope) || null};
+        hostedLayouts.set(data.scope, structuredClone(data.layout));
+        return {saved: true};
+      },
       role: () => null, roleTarget: () => null, capability: () => null, appearance: () => ({motion: 'full'}),
       renderScope() { events.scopes++; }, connection: () => ({state: 'checking'}),
       stateCard: () => '<p>当前状态</p>', scheduleCard: () => '<p>今日安排</p>', syncLight() {},
@@ -64,7 +70,10 @@ function cottage({mode = 'lite', hash = '#life', engineLoaded = false, hidden = 
   if (engineLoaded) window.PrivateCompanionHomeRoom3D = engine;
   const location = {hash};
   const history = {replaceState: (_s, _t, next) => { location.hash = next; }, pushState: (_s, _t, next) => { location.hash = next; }};
-  const context = vm.createContext({window, document, location, history, structuredClone, localStorage: {getItem: () => null, setItem() {}},
+  const localStorage = hostedLayouts ? {
+    getItem() { throw new Error("sandbox"); }, setItem() { throw new Error("sandbox"); },
+  } : {getItem: () => null, setItem() {}};
+  const context = vm.createContext({window, document, location, history, structuredClone, localStorage,
     matchMedia: window.matchMedia, console: {warn: (...args) => warnings.push(args)},
     setTimeout(cb, delay) { timers.set(++nextId, {cb, delay}); return nextId; }, clearTimeout: id => timers.delete(id),
     requestAnimationFrame: cb => frames.push(cb), queueMicrotask: cb => microtasks.push(cb),
@@ -132,6 +141,41 @@ test('下载布置资源时切换页面、角色或隐藏标签页不会启动�
     assert.equal(c.events.mounts, 0);
     assert.equal(c.document.body.classList.contains('room-editing'), false);
   }
+});
+
+test("浏览器禁用存储时，重开小屋仍恢复同一角色的宿主布局", async () => {
+  const hostedLayouts = new Map();
+  const first = cottage({engineLoaded: true, hostedLayouts});
+  await first.run("openRoomEditor()");
+  first.run("voxelController.getLayout().houseStyle='washitsu';voxelController.getLayout().items.desk={x:9}");
+  assert.equal(await first.run("finishRoomEditor(true)"), true);
+
+  const reopened = cottage({engineLoaded: true, hostedLayouts});
+  await reopened.run("openRoomEditor()");
+  assert.equal(reopened.run("voxelController.getLayout().houseStyle"), "washitsu");
+  assert.equal(reopened.run("voxelController.getLayout().items.desk.x"), 9);
+  reopened.run("finishRoomEditor(false)");
+  reopened.setScope("role-b");
+  await reopened.run("openRoomEditor()");
+  assert.equal(reopened.run("voxelController.getLayout().items.desk"), undefined);
+});
+
+test("读取宿主布局失败时保留原布局，重试成功后才打开布置", async () => {
+  const saved = {version: 1, houseStyle: "cabin", items: {desk: {x: 7}}};
+  const c = cottage({engineLoaded: true, hostedLayouts: new Map([
+    ['["installation","bot",null,"role-a"]', saved],
+  ])});
+  const product = c.window.CompanionProduct;
+  const request = product.request;
+  product.request = async () => { throw new Error("connection lost"); };
+
+  await c.run("openRoomEditor()");
+  assert.equal(c.events.mounts, 0);
+  assert.match(c.nodes['#toast'].textContent, /重试/);
+
+  product.request = request;
+  await c.run("openRoomEditor()");
+  assert.equal(c.run("voxelController.getLayout().items.desk.x"), 7);
 });
 
 test('按需加载失败仍能导航和重试', async () => {

@@ -5,13 +5,30 @@ window.CompanionPerceptionOverviewPage = (() => {
   const icon = name => `<i data-lucide="${name}" aria-hidden="true"></i>`;
   const modelAvailabilityLabel = value => ({ready:"已就绪",disabled:"已关闭",missing:"尚未配置",unavailable:"暂不可用",
     unknown:"状态待核对",invalid:"配置待核对",failed:"读取失败",unsupported:"暂不支持"})[value] || "状态待核对";
+  function weatherConditionIcon(condition, available) {
+    if (!available) return "cloud-sun";
+    const text = String(condition || "").toLowerCase();
+    if (/雷|暴|thunder|storm/.test(text)) return "cloud-lightning";
+    if (/雪|冻|冰|霜|snow|sleet|hail/.test(text)) return "cloud-snow";
+    if (/雨|rain|drizzle|shower/.test(text)) return "cloud-rain";
+    if (/雾|霾|沙|尘|fog|mist|haze/.test(text)) return "cloud-fog";
+    if (/大风|狂风|劲风|wind/.test(text)) return "wind";
+    if (/阴|overcast/.test(text)) return "cloud";
+    if (/多云|少云|局部|partly|cloudy/.test(text)) return "cloud-sun";
+    if (/晴|clear|sun/.test(text)) return "sun";
+    return "cloud-sun";
+  }
   let root = null, scope = "", snapshot = null, runtimeSnapshot = null, runtimeState = "loading";
   let modelStatus = null, modelState = "loading", voiceStatus = null, voiceState = "loading";
   let imageStatus = null, imageState = "loading", semanticStatus = null, semanticState = "loading";
   let recallStatus = null, recallState = "loading", recallError = "", mihomeStatus = null, mihomeState = "loading";
   let huaweiHealth = null, huaweiHealthState = "loading", huaweiHealthError = "";
   let materialPool = null, materialPoolState = "loading", materialPoolError = "";
-  let itemPreviewMarkup = new Map(), activePreviewItemId = "", activeSummaryState = "";
+  let itemPreviewMarkup = new Map(), itemPreviewBadge = new Map(), activePreviewItemId = "", activeSummaryState = "";
+  let previewPanel = null;
+  const expandedPreviewLists = new Set();
+  const expandedPreviewItems = new Set();
+  let tracesDrawerOpen = false, tracesShowAll = false;
   let balanceConfig = null, balanceDraft = null, balanceExpanded = false, balanceConfigLoading = false;
   let balanceWorkspace = null, balanceMarkup = "", selectedDestination = "", selectedModelTab = "", selectedItemId = "";
   let balanceStatus = null, balanceStatusLoading = false, balanceStatusRefreshQueued = false, balanceStatusError = "";
@@ -19,6 +36,53 @@ window.CompanionPerceptionOverviewPage = (() => {
   let balanceResultScope = "", balanceResultConfigToken = "", balanceResultConfigKey = "", balanceResultIsDraft = false;
   let balanceMessage = "", balanceError = "", balanceTestError = "";
   let unsubscribe = null, clockTimer = null, abort = null, generation = 0, lastDay = "";
+  let pendingRenderFrame = 0, pendingRenderBalanceSource = false;
+  let lastRenderedRootHtml = "", suspended = false;
+  const OVERVIEW_FRESH_MS = 15000;
+  const unsupportedSummaryRoutes = new Set();
+  const refreshing = {
+    runtime:false, model:false, voice:false, image:false, semantic:false,
+    recall:false, mihome:false, huaweiHealth:false, materialPool:false,
+  };
+  function resetRefreshing() {
+    for (const key of Object.keys(refreshing)) refreshing[key] = false;
+  }
+  function isRefreshingAny() {
+    return Object.values(refreshing).some(Boolean) || balanceStatusLoading || balanceConfigLoading;
+  }
+  function cancelScheduledRender() {
+    if (!pendingRenderFrame) return;
+    if (typeof cancelAnimationFrame === "function") cancelAnimationFrame(pendingRenderFrame);
+    pendingRenderFrame = 0;
+    pendingRenderBalanceSource = false;
+  }
+  function scheduleRender({balanceSource=true} = {}) {
+    if (!root?.isConnected) return;
+    if (typeof requestAnimationFrame !== "function") {
+      renderNow({balanceSource});
+      return;
+    }
+    pendingRenderBalanceSource = pendingRenderBalanceSource || balanceSource;
+    if (pendingRenderFrame) return;
+    const ticket = generation;
+    pendingRenderFrame = requestAnimationFrame(() => {
+      pendingRenderFrame = 0;
+      const includeBalance = pendingRenderBalanceSource;
+      pendingRenderBalanceSource = false;
+      if (validRoot(ticket)) renderNow({balanceSource:includeBalance});
+    });
+  }
+  function render(options = {}) {
+    cancelScheduledRender();
+    renderNow(options);
+  }
+  function beginRefresh(key, currentState, setLoading) {
+    refreshing[key] = true;
+    if (currentState !== "ready" && currentState !== "loading") {
+      setLoading();
+      scheduleRender();
+    }
+  }
   /* 感知页每次换路由都会重新挂载。最近一次成功快照只在当前页面内存中
      按角色/会话和宿主路由保留，返回时先展示它，再异步核对最新状态。 */
   const overviewCache = new Map();
@@ -307,6 +371,101 @@ window.CompanionPerceptionOverviewPage = (() => {
     if (seconds < 86400) return `${Math.floor(seconds / 3600)} 小时前`;
     return new Intl.DateTimeFormat("zh-CN", {month:"numeric", day:"numeric", hour:"2-digit", minute:"2-digit"}).format(date);
   }
+  function formatLocalTimestamp(value) {
+    const raw = String(value || "").trim();
+    if (!raw) return "";
+    if (!/T\d{2}:\d{2}|(?:Z|[+-]\d{2}:?\d{2})$/i.test(raw)) return raw;
+    const date = new Date(raw);
+    if (Number.isNaN(date.getTime())) return raw;
+    try {
+      const parts = Object.fromEntries(new Intl.DateTimeFormat("zh-CN", {
+        timeZone:clockZone(),
+        year:"numeric", month:"2-digit", day:"2-digit",
+        hour:"2-digit", minute:"2-digit", hourCycle:"h23",
+      }).formatToParts(date).filter(part => part.type !== "literal").map(part => [part.type, part.value]));
+      if (parts.year && parts.month && parts.day && parts.hour && parts.minute) {
+        return `${parts.year}-${parts.month}-${parts.day} ${parts.hour}:${parts.minute}`;
+      }
+    } catch (_) {}
+    const pad = n => String(n).padStart(2, "0");
+    return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${pad(date.getHours())}:${pad(date.getMinutes())}`;
+  }
+  function normalizeVoiceLang(value) {
+    const raw = String(value || "").trim().toLowerCase().replace(/_/g, "-");
+    if (!raw) return "";
+    if (raw === "ja" || raw === "jp" || raw.startsWith("ja-") || raw.includes("日语") || raw.includes("日文") || raw.includes("japanese")) return "ja";
+    if (raw === "zh" || raw === "cn" || raw.startsWith("zh-") || raw.includes("中文") || raw.includes("汉语") || raw.includes("chinese")) return "zh";
+    if (raw === "en" || raw === "eng" || raw.startsWith("en-") || raw.includes("英语") || raw.includes("英文") || raw.includes("english")) return "en";
+    return raw;
+  }
+  function voiceLangDisplay(code, fallback = "") {
+    const norm = normalizeVoiceLang(code);
+    return ({zh:"中文", ja:"日语", en:"英语"})[norm] || fallback || String(code || "默认语种");
+  }
+  function resolveActiveVoice(status) {
+    const languages = Array.isArray(status?.languages) ? status.languages.filter(item => item && typeof item === "object") : [];
+    const providers = Array.isArray(status?.providers) ? status.providers.filter(item => item && typeof item === "object") : [];
+    const channels = Array.isArray(status?.channels) ? status.channels.filter(item => item && typeof item === "object") : [];
+    const explicitLang = normalizeVoiceLang(status?.active_language || status?.voice_language || "");
+    const activeChannel = String(status?.active_channel || "").trim().toLowerCase();
+    const matchByLang = lang => languages.find(item => normalizeVoiceLang(item.k || item.n) === lang) || null;
+    const channelBindFor = lang => {
+      if (!activeChannel || !lang) return "";
+      const ch = channels.find(item => String(item.k || "").trim().toLowerCase() === activeChannel);
+      const map = ch?.bindings && typeof ch.bindings === "object" ? ch.bindings : null;
+      if (!map) return "";
+      const direct = map[lang];
+      if (typeof direct === "string" && direct.trim()) return direct.trim();
+      for (const [k, v] of Object.entries(map)) {
+        if (normalizeVoiceLang(k) === lang && typeof v === "string" && v.trim()) return v.trim();
+      }
+      return "";
+    };
+    let primary = explicitLang ? matchByLang(explicitLang) : null;
+    if (!primary && explicitLang) {
+      primary = {k:explicitLang, n:voiceLangDisplay(explicitLang), bind:String(status?.active_provider_id || "").trim()};
+    }
+    if (!primary) {
+      primary = languages.find(item => typeof item.bind === "string" && item.bind.trim())
+        || matchByLang("zh")
+        || languages[0]
+        || null;
+    }
+    const primaryKey = normalizeVoiceLang(primary?.k || primary?.n || explicitLang);
+    const effectiveBind = String(
+      (explicitLang && status?.active_provider_id)
+      || channelBindFor(primaryKey)
+      || primary?.bind
+      || status?.active_provider_id
+      || ""
+    ).trim();
+    const provider = effectiveBind ? providers.find(item => item.id === effectiveBind) || null : null;
+    const otherBound = languages.filter(item => {
+      if (!item || item === primary) return false;
+      const itemKey = normalizeVoiceLang(item.k || item.n);
+      if (primaryKey && itemKey === primaryKey) return false;
+      return Boolean((typeof item.bind === "string" && item.bind.trim()) || channelBindFor(itemKey));
+    });
+    const enabled = status?.effective_voice_enabled !== undefined
+      ? status.effective_voice_enabled !== false
+      : status?.voice_enabled !== false;
+    return {
+      primary, primaryKey,
+      primaryLabel: primary ? (primary.n || voiceLangDisplay(primary.k)) : (explicitLang ? voiceLangDisplay(explicitLang) : ""),
+      effectiveBind, provider, otherBound, enabled, languages, providers,
+    };
+  }
+  function isProactiveTraceItem(item) {
+    if (!item || typeof item !== "object") return false;
+    return Boolean(
+      item.trace_window_id
+      || item.scope === "window"
+      || item.source === "主动念头记录"
+      || item.source === "主动消息记录"
+      || item.category === "未发送的念头"
+      || item.category === "主动消息"
+    );
+  }
   function reasonLabel(code) {
     return ({capability_consent_missing:"等待此私聊授权", capability_consent_revoked:"此私聊已撤回授权",
       camera_consent_missing:"等待此私聊授权", camera_tool_unavailable:"摄像头工具暂不可用",
@@ -402,6 +561,9 @@ window.CompanionPerceptionOverviewPage = (() => {
       const weekdayFormatter = new Intl.DateTimeFormat("zh-CN", {timeZone:timezone, weekday:"long"});
       write("[data-context-clock-time]", formatter.format(now));
       write("[data-context-clock-zone]", timezone);
+      const periodText = typeof calendar?.period === "string" ? calendar.period : "";
+      const periodNode = write("[data-context-clock-period]", periodText);
+      if (periodNode) periodNode.hidden = !periodText;
       /* 服务端日历在手就用它的农历与节假日；读不到才退回本机推算，且不再假装有农历。 */
       const serverLabel = serverDateLabel();
       write("[data-context-clock-date]", serverLabel || dateFormatter.format(now));
@@ -410,6 +572,15 @@ window.CompanionPerceptionOverviewPage = (() => {
       const tag = write("[data-context-clock-tag]", today);
       if (tag) tag.hidden = !today;
       const parts = localParts(now, timezone), day = `${parts.year}-${parts.month}-${parts.day}`;
+      const timeParts = Object.fromEntries(formatter.formatToParts(now).filter(part => part.type !== "literal").map(part => [part.type, Number(part.value)]));
+      const dayMinutes = Number(timeParts.hour) * 60 + Number(timeParts.minute);
+      if (Number.isFinite(dayMinutes)) {
+        const dayPct = `${Math.max(0, Math.min(100, (dayMinutes / 1440) * 100)).toFixed(1)}%`;
+        const progressFill = root.querySelector("[data-context-clock-progress]");
+        if (progressFill?.style) progressFill.style.width = dayPct;
+        const progressDot = root.querySelector("[data-context-clock-dot]");
+        if (progressDot?.style) progressDot.style.left = dayPct;
+      }
       /* 跨日不能本地推算：重新拉取 /runtime，让服务端按新的一天算农历与节假日。 */
       if (lastDay && day !== lastDay) { lastDay = day; refreshRuntime(); return; }
       lastDay = day;
@@ -513,7 +684,7 @@ window.CompanionPerceptionOverviewPage = (() => {
   }
   function balanceConfigMarkup() {
     if (!balanceExpanded) return "";
-    if (balanceConfigLoading) return '<div id="perception-balance-source" class="perception-balance-config" role="status">正在读取余额数据源…</div>';
+    if (balanceConfigLoading && !balanceConfig) return '<div id="perception-balance-source" class="perception-balance-config" role="status">正在读取余额数据源…</div>';
     if (!balanceConfig) return `<div id="perception-balance-source" class="perception-balance-config" role="status">
       <p>${esc(balanceError || "余额数据源配置暂不可读。")}</p><button type="button" data-balance-reload ${balanceSaving || balanceTesting ? "disabled" : ""}>重新读取</button></div>`;
     const draft = balanceDraft || emptyBalanceDraft(balanceConfig);
@@ -619,7 +790,6 @@ window.CompanionPerceptionOverviewPage = (() => {
     if (savedFocus) restoreBalanceFocus(savedFocus);
   }
   function syncSelection() {
-    for (const card of root?.querySelectorAll?.(".perception-board-card") || []) card.classList.remove("is-selected");
     for (const button of root?.querySelectorAll?.("[data-board-goto]") || []) {
       const active = selectedItemId
         ? button.dataset.perceptionItem === selectedItemId
@@ -627,7 +797,6 @@ window.CompanionPerceptionOverviewPage = (() => {
           && (!button.dataset.boardModelTab || button.dataset.boardModelTab === selectedModelTab);
       button.setAttribute("aria-expanded", String(active));
       button.classList.toggle("is-selected", active);
-      if (active) button.closest(".perception-board-card")?.classList.add("is-selected");
     }
   }
   function select(destination, {modelTab="", itemId=""} = {}) {
@@ -640,19 +809,32 @@ window.CompanionPerceptionOverviewPage = (() => {
     renderBalanceSource();
     if (balanceExpanded && !balanceConfig && !balanceConfigLoading) void readBalanceConfig(generation);
   }
+  function bindPreviewPanel(panel) {
+    if (!panel || panel === previewPanel) return;
+    previewPanel = panel;
+    if (abort) previewPanel.addEventListener?.("click", previewClick, {signal:abort.signal});
+  }
   function preview(itemId) {
     activePreviewItemId = String(itemId || "").trim();
-    const panel = typeof document !== "undefined" ? document.getElementById("perceptionSingleItemPreview") : null;
+    const panel = typeof document !== "undefined" ? document.getElementById?.("perceptionSingleItemPreview") : null;
+    const statusChip = typeof document !== "undefined" ? document.getElementById?.("perceptionSingleItemStatus") : null;
+    if (panel) bindPreviewPanel(panel);
     if (!activePreviewItemId) {
       if (panel) { panel.hidden = true; panel.innerHTML = ""; }
+      if (statusChip) { statusChip.hidden = true; statusChip.innerHTML = ""; }
       return "";
     }
     const markup = itemPreviewMarkup.get(activePreviewItemId)
       || `<p class="perception-preview-empty">这一项暂无可展示的内容。</p>`;
     if (panel) { panel.innerHTML = markup; panel.hidden = false; }
+    if (statusChip) {
+      const badgeHtml = itemPreviewBadge.get(activePreviewItemId) || "";
+      statusChip.innerHTML = badgeHtml;
+      statusChip.hidden = !badgeHtml;
+    }
     return markup;
   }
-  function render({balanceSource=true} = {}) {
+  function renderNow({balanceSource=true} = {}) {
     if (!root?.isConnected) return;
     const active = window.document?.activeElement;
     const focusedId = active && root.contains?.(active) ? active.id : "";
@@ -668,8 +850,16 @@ window.CompanionPerceptionOverviewPage = (() => {
     const modelStateLabel = modelInfo ? "路由已读取" : modelState === "loading" ? "正在读取模型路由" : "模型路由暂不可读";
     const news = snapshot?.news || {};
     const windowRequired = !selectedWindowRole() || snapshot?.windowRequired === true;
-    const poolItemList = Array.isArray(materialPool?.items) ? materialPool.items.filter(item => item && typeof item.title === "string") : [];
-    const poolCount = poolItemList.length || (Number.isInteger(materialPool?.count) ? materialPool.count : 0);
+    const rawPoolItems = Array.isArray(materialPool?.items) ? materialPool.items.filter(item => item && typeof item.title === "string") : [];
+    const poolItemList = rawPoolItems.filter(item => !isProactiveTraceItem(item));
+    const traceItemList = rawPoolItems.filter(item => isProactiveTraceItem(item));
+    const traceItemCount = materialPool?.compact === true
+      ? Math.max(traceItemList.length, Number.isInteger(materialPool?.trace_count) ? materialPool.trace_count : 0)
+      : traceItemList.length;
+    const poolCount = poolItemList.length
+      || (Number.isInteger(materialPool?.shared_count) ? materialPool.shared_count
+        : traceItemCount > 0 ? 0
+        : (Number.isInteger(materialPool?.count) ? materialPool.count : 0));
     const locationName = environment.locationName || "";
     const balanceEnabled = snapshot?.contact?.balanceAwarenessEnabled;
     const balanceAllowed = snapshot?.contact?.automaticAllowed;
@@ -707,6 +897,8 @@ window.CompanionPerceptionOverviewPage = (() => {
     const explorationEnabled = news.explorationEnabled === true;
     const sourceAssembled = news.assembled ?? news.ready;
     const networkSucceeded = news.networkStatus === "succeeded";
+    const sourcePaused = news.networkStatus === "configuration_error";
+    const sourceFix = news.failureMessage || "请核对资讯来源设置。";
     const networkLabel = news.networkStatus === "failed" ? "上次网络检查失败"
       : news.networkStatus === "succeeded" ? "网络检查通过"
         : sourceAssembled ? "网络尚未检查" : "来源未装配";
@@ -716,13 +908,14 @@ window.CompanionPerceptionOverviewPage = (() => {
     const externalValue = !ready ? configurationFailed ? "外部来源设置读取失败" : "正在读取外部来源"
       : externalWindowPending
         ? poolCount > 0 ? `角色资讯池已有 ${poolCount} 条 · 请选择私聊窗口` : "请选择私聊窗口"
+      : sourcePaused ? `${news.label || "资讯源"}已暂停`
       : searchSource
       ? explorationEnabled ? networkSucceeded ? news.label || "网络搜索检查通过" : sourceAssembled ? `网络搜索已配置 · ${networkLabel}` : "网络探索已启用，搜索源未装配" : "网络探索未启用"
       : dailySource ? `AI 日报已装配 · ${networkSucceeded ? "后台持续维护" : networkLabel}`
         : sourceAssembled ? `${news.label || "资讯来源"} · ${networkSucceeded ? "后台持续维护" : networkLabel}`
           : explorationEnabled ? (explorationSearchReady === false ? "网络探索已启用，搜索源未装配" : "网络探索已启用")
             : "尚未配置外部来源";
-    const externalState = !ready || externalWindowPending ? "pending" : searchSource && explorationEnabled
+    const externalState = !ready || externalWindowPending || sourcePaused ? "pending" : searchSource && explorationEnabled
       ? networkSucceeded ? "ready" : "pending"
       : networkSucceeded ? "ready" : sourceAssembled ? "pending"
         : explorationEnabled ? (explorationSearchReady === false ? "pending" : "ready") : "off";
@@ -731,15 +924,16 @@ window.CompanionPerceptionOverviewPage = (() => {
           ? `当前角色资讯池已有 ${poolCount} 条素材；选择私聊窗口后查看外部资讯来源与搜索探索配置。`
           : "外部资讯来源与搜索探索配置按私聊窗口读取；请先选择当前角色的私聊窗口。")
       : [
-      searchSource ? "AstrBot 网页搜索或自定义搜索源" : dailySource ? "内置 AI 日报来源" : `来源类型 ${news.sourceKind || "未选择"}`,
+      sourcePaused ? sourceFix
+        : searchSource ? "AstrBot 网页搜索或自定义搜索源" : dailySource ? "内置 AI 日报来源" : `来源类型 ${news.sourceKind || "未选择"}`,
       parallelExplore ? (explorationSearchReady === false ? "网络探索已开启（搜索源未装配）" : "已并行开启网络探索") : "",
       news.explorationInterests ? `兴趣：${news.explorationInterests}` : "未指定搜索兴趣",
       Number.isInteger(news.explorationIntervalHours) ? `最短间隔 ${news.explorationIntervalHours} 小时` : "",
       Number.isInteger(news.explorationResultCount) ? `每次最多 ${news.explorationResultCount} 条` : "",
-      Number.isInteger(news.itemCount) ? `最近检查 ${news.itemCount} 条` : "",
-      networkLabel,
-      news.lastAttemptAt ? `最近尝试 ${news.lastAttemptAt}` : "",
-      news.lastCheckedAt ? `最近同步 ${news.lastCheckedAt}` : "",
+      !sourcePaused && Number.isInteger(news.itemCount) ? `最近检查 ${news.itemCount} 条` : "",
+      sourcePaused ? "" : networkLabel,
+      news.lastAttemptAt ? `最近尝试 ${formatLocalTimestamp(news.lastAttemptAt)}` : "",
+      news.lastCheckedAt ? `最近同步 ${formatLocalTimestamp(news.lastCheckedAt)}` : "",
     ].filter(Boolean).join(" · ");
     const weatherValue = weather.state === "available"
       ? `${weather.location || environment.locationName || "当前位置"} · ${weather.condition || "天气已读取"}${weather.temperature_c == null ? "" : ` · ${weather.temperature_c}°C`}`
@@ -757,13 +951,19 @@ window.CompanionPerceptionOverviewPage = (() => {
     const detailForRoute = route => route
       ? `Provider ${route.provider}${route.fallback ? ` · 备用 ${route.fallback}` : " · 无备用"} · 来源 ${routeSourceLabel(route.source)}`
       : modelState === "error" ? "任务路由暂不可读" : "此任务当前没有可用路由";
-    const voiceLanguage = voiceStatus?.languages?.find(item => /^(zh|zh[-_])|中文/i.test(item.k || item.n || ""))
-      || voiceStatus?.languages?.[0];
-    const voiceProvider = voiceStatus?.providers?.find(item => item.id === voiceLanguage?.bind);
+    const voiceResolved = resolveActiveVoice(voiceStatus);
+    const voiceLanguage = voiceResolved.primary;
+    const voiceProvider = voiceResolved.provider;
+    const voiceBindId = voiceResolved.effectiveBind;
+    const voiceEnabled = voiceResolved.enabled;
     const voiceValue = voiceState === "loading" ? "正在读取语音绑定"
       : voiceState === "error" ? "TTS 绑定暂不可读"
-        : voiceStatus?.voice_enabled === false ? "语音回复未启用"
-          : voiceProvider?.model || voiceProvider?.label || voiceProvider?.name || voiceLanguage?.bind || "尚未绑定 TTS";
+        : !voiceEnabled ? "语音回复未启用"
+          : voiceProvider?.model || voiceProvider?.label || voiceProvider?.name || voiceBindId || "尚未绑定 TTS";
+    const voiceOtherLabels = voiceResolved.otherBound.map(item => item.n || voiceLangDisplay(item.k)).filter(Boolean);
+    const voiceDetail = voiceResolved.primaryLabel
+      ? `${voiceResolved.primaryLabel}${voiceOtherLabels.length ? `（当前）· 另配${voiceOtherLabels.join("、")}` : ""} · ${modelAvailabilityLabel(voiceStatus?.catalog_state)}`
+      : "按语种绑定，配置在模型与连接页。";
     const generated = imageStatus?.actions?.find(item => item.action === "image.generate");
     const imageRoute = modelRoute("image.generate");
     const preferredImage = imageStatus?.preferred_image && typeof imageStatus.preferred_image === "object"
@@ -892,17 +1092,36 @@ window.CompanionPerceptionOverviewPage = (() => {
     const coreDetail = modelInfo
       ? `Provider ${modelInfo.provider}${modelInfo.fallback ? ` · 备用 ${modelInfo.fallback}` : " · 无备用"} · AstrBot 配置：${hostRoute.config?.name || "AstrBot 默认配置"}`
       : detailForRoute(modelInfo);
-    channel("model-conversation", "models", {tab:tabModel, modelTab:"fn", icon:"cpu", title:"核心管理员对话",
-      value:coreValue, detail:coreDetail,
+    const coreChips = modelInfo ? [
+      `Provider ${modelInfo.provider}`,
+      modelInfo.fallback ? `备用 ${modelInfo.fallback}` : "无备用",
+      hostRoute.config?.name || "AstrBot 默认配置",
+    ].filter(Boolean) : [];
+    const voiceChips = voiceResolved.primaryLabel ? [
+      `${voiceResolved.primaryLabel}${voiceOtherLabels.length ? `（+${voiceOtherLabels.length} 语种）` : ""}`,
+      modelAvailabilityLabel(voiceStatus?.catalog_state),
+    ].filter(Boolean) : [];
+    const imageChips = imageRoute
+      ? [generated?.owner || "", modelAvailabilityLabel(generated?.state)].filter(Boolean)
+      : preferredImageModel
+        ? [preferredImage.name || preferredImage.route || "在线生图模型", preferredImage.enabled ? "首选" : "已停用"].filter(Boolean)
+        : generated?.owner
+          ? [generated.owner, modelAvailabilityLabel(generated.state)].filter(Boolean)
+          : [];
+    const visionChips = visionRoute
+      ? [`Provider ${visionRoute.provider}`, visionRoute.fallback ? `备用 ${visionRoute.fallback}` : "无备用", `来源 ${routeSourceLabel(visionRoute.source)}`].filter(Boolean)
+      : analysisProvider ? ["语义视觉分析 Provider"] : [];
+    channel("model-conversation", "models", {tab:tabModel, modelTab:"fn", icon:"cpu", title:"对话模型",
+      value:coreValue, detail:coreDetail, chips:coreChips,
       state:modelInfo ? "ready" : "pending", tag:modelInfo ? "实际路由" : modelStateLabel});
     channel("model-tts", "models", {tab:tabModel, modelTab:"voice", icon:"audio-lines", title:"语音模型",
       value:voiceValue,
-      detail:voiceLanguage ? `${voiceLanguage.n || voiceLanguage.k} · ${modelAvailabilityLabel(voiceStatus?.catalog_state)}` : "按语种绑定，配置在模型与连接页。",
-      state:voiceState === "error" || voiceState === "loading" ? "pending" : voiceStatus?.voice_enabled === false || !voiceLanguage?.bind ? "off" : "ready",
-      tag:voiceState === "error" ? "读取失败" : voiceState === "loading" ? "读取中" : voiceStatus?.voice_enabled === false ? "未启用" : voiceLanguage?.bind ? "已绑定" : "未绑定"});
+      detail:voiceDetail, chips:voiceChips,
+      state:voiceState === "error" || voiceState === "loading" ? "pending" : !voiceEnabled || !voiceBindId ? "off" : "ready",
+      tag:voiceState === "error" ? "读取失败" : voiceState === "loading" ? "读取中" : !voiceEnabled ? "未启用" : voiceBindId ? "已绑定" : "未绑定"});
     channel("model-image", "models", {tab:tabModel, modelTab:"image", icon:"image", title:"生图模型",
       value:imageValue,
-      detail:imageDetail,
+      detail:imageDetail, chips:imageChips,
       state:imageState !== "ready" ? "pending"
         : imageRoute ? "ready"
         : preferredImageModel ? preferredImage.enabled ? "ready" : "off"
@@ -911,10 +1130,12 @@ window.CompanionPerceptionOverviewPage = (() => {
         : imageRoute ? "已分配"
         : preferredImageModel ? preferredImage.enabled ? "首选模型" : "已停用"
         : generated?.state === "ready" ? "可调用" : generated?.state === "disabled" ? "已关闭" : "待检查"});
-    if (visionRoute || analysisProvider) channel("model-vision", "models", {tab:tabModel, modelTab:"fn", icon:"scan-eye", title:"视觉模型",
-      value:visionRoute?.model || analysisProvider,
-      detail:visionRoute ? detailForRoute(visionRoute) : "语义视觉分析 Provider",
-      state:"ready", tag:"已配置"});
+    channel("model-vision", "models", {tab:tabModel, modelTab:"fn", icon:"scan-eye", title:"视觉模型",
+      value:visionRoute?.model || analysisProvider || routeLabel(null, modelState === "loading"),
+      detail:visionRoute ? detailForRoute(visionRoute) : analysisProvider ? "语义视觉分析 Provider" : "",
+      chips:visionChips,
+      state:visionRoute || analysisProvider ? "ready" : modelState === "ready" ? "off" : "pending",
+      tag:visionRoute || analysisProvider ? "已配置" : modelState === "ready" ? "未配置" : modelStateLabel});
 
     /* 日期与历法：服务端 project_local_date 的产出必须有出口。
        每一项都只在服务端真的给出时才显示——历法项各有一个总开关，没开就是没开。 */
@@ -937,28 +1158,60 @@ window.CompanionPerceptionOverviewPage = (() => {
         detail.push(`宜 ${cal.almanac.yi} · 忌 ${cal.almanac.ji}`);
       return {
         labels: labels.length ? labels.join(" · ") : "历法已启用",
+        period: typeof cal.period === "string" ? cal.period : "",
+        timezoneMode: typeof cal.timezone_mode === "string" ? cal.timezone_mode : "",
         detail: detail.length ? detail.join(" · ") : "农历、节气与黄历各有独立开关；没有明细时先检查这几项。",
       };
     })();
-    if (calendarView) channel("env-calendar", "environment", {tab:tabCalendar, icon:"calendar-days", title:"日期与历法",
-      value:calendarView.labels, detail:calendarView.detail, state:"ready", tag:"服务端日历"});
+    const clockTimezoneMode = calendarView?.timezoneMode || snapshot?.environment?.timezoneMode || snapshot?.environment?.timezone_mode || "";
+    channel(calendarView ? "env-calendar" : "env-time", "environment", {tab:tabCalendar, icon:"calendar-days", title:"日期与历法",
+      value:clockZone(), detail:calendarView?.detail || "", period:calendarView?.period || "", timezoneMode:clockTimezoneMode,
+      state:"ready", tag:calendarView ? "服务端日历" : "本地时间"});
+    const locationZone = locationName ? (snapshot?.environment?.timezone || clockZone()) : "";
     channel("env-location", "environment", {tab:tabPlace, icon:"map-pin", title:"所在地",
       value:locationName || (!ready ? `角色地点${configurationState}` : "尚未设置角色地点"),
       /* 已配置时不再补一句「用角色配置的区域、不显示经纬度」：值本身已经写着区域，
          经纬度这件事属于「在哪里设置」的说明，点击后的预览卡里已经有用途与口径。 */
       detail:locationName ? "" : "在下方环境配置里填写角色地点。",
+      locationZone,
       state:locationName ? "ready" : ready ? "off" : "pending", tag:locationName ? "已配置" : !ready ? configurationFailed ? "读取失败" : "读取中" : "待设置"});
-    channel("env-weather", "environment", {tab:tabPlace, icon:"cloud-sun", title:"天气实况",
+    const weatherMetrics = weather.state === "available" ? {
+      temp: weather.temperature_c,
+      condition: weather.condition || "天气已读取",
+      chips: [
+        weather.humidity_pct == null ? "" : `湿度 ${weather.humidity_pct}%`,
+        weather.wind_kph == null ? "" : `风速 ${weather.wind_kph} km/h`,
+        [weather.provider || "天气来源", weather.observed_at ? ageLabel(weather.observed_at) : ""].filter(Boolean).join(" · "),
+      ].filter(Boolean),
+    } : null;
+    channel("env-weather", "environment", {tab:tabPlace, icon:weatherConditionIcon(weather.condition, weather.state === "available"), title:"天气实况",
       value:weather.state === "available"
         ? `${weather.condition || "天气已读取"}${weather.temperature_c == null ? "" : ` · ${weather.temperature_c}°C`}`
         : weatherValue,
-      detail:weatherDetail,
+      detail:weatherDetail, weatherMetrics,
       state:weather.state === "available" ? "ready" : weather.state === "disabled" ? "off" : "pending",
       tag:weather.state === "available" ? "实况" : weather.state === "disabled" ? "未启用" : weather.state === "unconfigured" ? "待配置" : runtimeState === "loading" ? "读取中" : "读取失败"});
-    if (alertList.length) channel("env-alert", "environment", {tab:tabPlace, icon:"triangle-alert", title:"天气预警",
+    const alertFailed = runtimeState === "error" || (!ready && configurationFailed);
+    const alertSeverityKey = alertList.length ? (() => {
+      const severityText = String(alertList[0].severity || "").toLowerCase();
+      const titleText = String(alertList[0].title || alertList[0].event_name || "");
+      return /extreme|severe|红|橙|极|严重/i.test(severityText)
+        || /kälte|frost|寒潮|暴雪|冰冻|极寒|高温红|台风|暴雨/i.test(titleText)
+        ? "severe"
+        : "warn";
+    })() : "";
+    channel("env-alert", "environment", alertList.length ? {
+      tab:tabPlace, icon:"triangle-alert", title:"天气预警",
       value:alertList[0].title || alertList[0].event_name || "有官方预警",
-      detail:`${({minor:"蓝色 · 一般",moderate:"黄色 · 较重",severe:"橙色 · 严重",extreme:"红色 · 特别严重"}[alertList[0].severity] || alertList[0].severity || "级别待核对")}${alertList[0].ends_at ? ` · 至 ${new Date(alertList[0].ends_at).toLocaleString("zh-CN")}` : ""}${alertList.length > 1 ? ` · 另有 ${alertList.length - 1} 条` : ""}`,
-      state:"ready", tag:`${alertList.length} 条预警`});
+      detail:`${({minor:"蓝色 · 一般",moderate:"黄色 · 较重",severe:"橙色 · 严重",extreme:"红色 · 特别严重"}[alertList[0].severity] || alertList[0].severity || "级别待核对")}${alertList[0].ends_at ? ` · 至 ${formatLocalTimestamp(alertList[0].ends_at)}` : ""}${alertList.length > 1 ? ` · 另有 ${alertList.length - 1} 条` : ""}`,
+      state:"ready", tone:"alert", alertSeverity:alertSeverityKey, tag:`${alertList.length} 条预警`,
+    } : {
+      tab:tabPlace, icon:"triangle-alert", title:"天气预警",
+      value:alertFailed ? "预警读取失败" : environment.alertsReady ? "当前无预警" : "预警状态未配置",
+      detail:weather.state === "available" ? `${weather.provider || "天气来源"} · 已检查` : "天气不可用时不会沿用旧预警",
+      state:alertFailed ? "pending" : environment.alertsReady ? "ready" : "off",
+      tag:alertFailed ? "读取失败" : environment.alertsReady ? "无预警" : "未配置",
+    });
     const daysText = days => days === 0 ? "今天" : days === 1 ? "明天" : `${days} 天后`;
     const datesLookahead = Number.isInteger(snapshot?.contact?.lookahead_days)
       ? snapshot.contact.lookahead_days
@@ -980,6 +1233,9 @@ window.CompanionPerceptionOverviewPage = (() => {
     const datesTag = windowRequired ? "未选择窗口"
       : events.length ? `${events.length} 项`
         : configuredDateCount > 0 ? `已配置 ${configuredDateCount} 项` : "未配置";
+    const datesCountdown = windowRequired ? ""
+      : events.length ? daysText(events[0].days)
+        : nextUpcomingDate && Number.isInteger(nextUpcomingDate.days_until) ? daysText(nextUpcomingDate.days_until) : "";
     const datesValue = windowRequired
       ? "请选择私聊窗口"
       : events.length
@@ -1000,15 +1256,21 @@ window.CompanionPerceptionOverviewPage = (() => {
           : "可在角色档案、私聊资料或下方重要日期设置中添加";
     channel("env-dates", "environment", {tab:"config-environment:perception-detail-important-days",
       icon:"calendar-heart", title:"重要日期", value:datesValue, detail:datesDetail,
-      state:datesState, tag:datesTag});
+      countdown:datesCountdown, state:datesState, tag:datesTag});
     channel("ext-external", "external", {tab:"config-news:perception-detail-external", icon:"globe-2", title:"外部资讯",
-      value:externalValue, detail:externalDetail + (news.failureCode ? ` · ${news.failureCode}` : ""),
+      value:externalValue, detail:externalDetail + (!sourcePaused && news.failureCode ? ` · ${news.failureCode}` : ""),
       state:externalState,
-      tag:!ready ? configurationFailed ? "读取失败" : "读取中" : externalWindowPending ? "未选择窗口" : externalState === "ready" ? "检查通过" : externalState === "off" ? "未启用" : news.networkStatus === "failed" ? "检查失败" : "待检查"});
+      tag:!ready ? configurationFailed ? "读取失败" : "读取中" : externalWindowPending ? "未选择窗口" : sourcePaused ? "待修复"
+        : externalState === "ready" ? "检查通过" : externalState === "off" ? "未启用" : news.networkStatus === "failed" ? "检查失败" : "待检查"});
     channel("ext-balance", "external", {tab:"config-balance:perception-detail-balance-source", icon:"wallet-cards", title:"余额感知",
-      value:balanceValue, detail:[balanceDetail, balanceObservation ? `${balanceResultIsDraft ? "草稿测试" : "最近查询"} ${formatBalanceAmount(balanceObservation.amount)} ${balanceObservation.currency_label || "额度"}` : "尚无余额查询结果"].join(" · "),
+      value:balanceObservation ? `${formatBalanceAmount(balanceObservation.amount)} ${balanceObservation.currency_label || "额度"}` : balanceValue,
+      detail:balanceObservation ? [balanceDetail, balanceObservation.provider_label || "NewAPI",
+        balanceObservation.observed_at ? ageLabel(balanceObservation.observed_at) : ""].filter(Boolean).join(" · ")
+        : [balanceDetail, balanceTestError || balanceError || balanceStatusError].filter(Boolean).join(" · "),
       state:balanceObservation ? "ready" : balanceWindowPending || balanceSourceConfigured || balanceSourceInvalid || balanceEnabled === true || !ready || balanceError || balanceTestError || balanceStatusError ? "pending" : "off",
-      tag:balanceTag});
+      tag:balanceEnabled === true && balanceAllowed === false ? balanceTag
+        : balanceObservation ? balanceObservationIsDraft ? "草稿测试" : "最近查询"
+          : balanceTestError || balanceError || balanceStatusError ? "读取失败" : balanceTag});
 
     const realityNeedsConsent = /capability_role_disabled|capability_consent_missing|consent/.test(realityResult.reason || "");
     channel("device-location", "devices", {tab:"config-screen:perception-detail-reality-access", icon:"smartphone", title:"当前定位",
@@ -1040,33 +1302,42 @@ window.CompanionPerceptionOverviewPage = (() => {
     const healthBlocked = /consent|capability_role_disabled|reality_provider|reality_tool/.test(realityResult.reason || "");
     const huaweiReady = huaweiHealthState === "ready";
     const huaweiBound = huaweiReady && huaweiHealth?.bound === true;
+    const mobileSnap = huaweiReady && huaweiHealth?.mobile_snapshots && huaweiHealth.mobile_snapshots.available === true
+      ? huaweiHealth.mobile_snapshots : null;
+    const mobileSourceLabelMap = { healthkit: "Apple 健康", health_connect: "Health Connect", mi_fitness: "小米健康", huawei_health: "华为手机端", samsung_health: "三星健康", garmin: "Garmin", custom: "自定义手机端" };
+    const mobileSnapSource = mobileSnap ? (mobileSourceLabelMap[mobileSnap.latest_source] || mobileSnap.latest_source || "手机端") : "";
     const huaweiLatest = huaweiBound && huaweiHealth?.latest && typeof huaweiHealth.latest === "object"
       ? huaweiHealth.latest : null;
     const huaweiSummary = huaweiLatest && typeof huaweiLatest.summary === "string"
       ? huaweiLatest.summary.split("\n").map(line => line.trim()).find(Boolean) || "" : "";
-    const healthTitleValue = huaweiBound
-      ? huaweiLatest ? huaweiSummary.slice(0, 120) : "已绑定 · 尚无健康摘要"
-      : healthAvailable ? healthValue
-        : huaweiReady ? "运动健康账号未绑定"
-          : huaweiHealthState === "error" ? "运动健康状态暂不可读"
-            : "正在读取运动健康";
-    const healthTitleDetail = huaweiBound
-      ? huaweiLatest ? `运动健康 · ${ageLabel(huaweiLatest.observed_at)} · 只作交流背景，不做医疗判断`
-        : "账号已绑定；在「健康感知」页拉取最新摘要"
-      : healthAvailable ? `手机端最近授权上报 ${ageLabel(health.captured_at)}${huaweiReady ? " · 运动健康账号未绑定" : ""} · 只作交流背景`
-        : huaweiReady ? "在「感知 → 健康感知」里绑定运动健康账号"
-          : huaweiHealthState === "error" ? huaweiHealthError || "运动健康状态暂不可读，请到健康感知页重新读取"
-            : healthSourceDisabled ? "打开「感知 → 健康感知」里的健康摘要，并在「运动健康」卡绑定账号。"
-              : healthReason === "no_recent_telemetry" ? "接收已开启，等待手机端下一次上报；刷新不会触发采集。"
-                : healthReason === "telemetry_expired" ? "上次上报已超过有效期；等手机重新上报后再使用。"
-                  : healthBlocked ? "打开健康感知后，在「运动健康」卡完成 Cookie 或账号密码登录。"
-                    : "只显示最近一次已授权健康摘要；运动健康账号绑定和取数入口在健康感知页。";
-    const healthState = huaweiBound ? huaweiLatest ? "ready" : "pending"
-      : healthAvailable ? "ready" : huaweiReady ? "off" : huaweiHealthState === "error" ? "pending"
+    const healthTitleValue = mobileSnap
+      ? `${mobileSnapSource} · 已同步 ${Number(mobileSnap.total_days) || 0} 天（最近 ${mobileSnap.latest_date || "近期"}）`
+      : huaweiBound
+        ? huaweiLatest ? huaweiSummary.slice(0, 120) : "华为云端已绑定 · 尚无摘要"
+        : healthAvailable ? healthValue
+          : huaweiReady ? "支持手机端同步或华为直连"
+            : huaweiHealthState === "error" ? "运动健康状态暂不可读"
+              : "正在读取运动健康";
+    const healthTitleDetail = mobileSnap
+      ? `跨平台健康快照 · ${ageLabel(mobileSnap.latest_captured_at)} · 无需华为账号，只作交流背景`
+      : huaweiBound
+        ? huaweiLatest ? `华为运动健康 · ${ageLabel(huaweiLatest.observed_at)} · 只作交流背景，不做医疗判断`
+          : "华为账号已绑定；在「健康感知」页拉取最新摘要"
+        : healthAvailable ? `手机端最近授权上报 ${ageLabel(health.captured_at)} · 只作交流背景`
+          : huaweiReady ? "iOS / Android 配对手机 App 后自动同步；华为用户也可在「健康感知」页直连绑定"
+            : huaweiHealthState === "error" ? huaweiHealthError || "运动健康状态暂不可读，请到健康感知页重新读取"
+              : healthSourceDisabled ? "在「感知 → 健康感知」开启健康摘要；支持手机端自动同步或华为账号直连。"
+                : healthReason === "no_recent_telemetry" ? "接收已开启，等待手机端下一次上报；刷新不会触发采集。"
+                  : healthReason === "telemetry_expired" ? "上次上报已超过有效期；等手机重新上报后再使用。"
+                    : healthBlocked ? "在「健康感知」页开启健康感知，支持手机端跨平台同步或华为账号直连。"
+                      : "支持手机端跨平台同步（Apple 健康 / Health Connect / 小米等）或华为账号云端直连。";
+    const healthState = (mobileSnap || (huaweiBound && huaweiLatest) || healthAvailable) ? "ready"
+      : huaweiBound ? "pending" : huaweiReady ? "off" : huaweiHealthState === "error" ? "pending"
         : healthSourceDisabled || healthBlocked ? "off" : "pending";
-    const healthTag = huaweiBound ? huaweiLatest ? "已同步" : "待拉取"
-      : healthAvailable ? "手机快照" : huaweiReady ? "未绑定"
-        : huaweiHealthState === "error" ? "读取失败" : "读取中";
+    const healthTag = mobileSnap ? "手机跨平台"
+      : huaweiBound ? (huaweiLatest ? "华为已同步" : "待拉取")
+        : healthAvailable ? "手机快照" : huaweiReady ? "未接入"
+          : huaweiHealthState === "error" ? "读取失败" : "读取中";
     channel("device-health", "devices", {tab:tabHealth, icon:"heart-pulse", title:"运动健康",
       value:healthTitleValue, detail:healthTitleDetail, state:healthState, tag:healthTag});
     channel("device-camera", "devices", {tab:"config-screen:perception-detail-reality-access", icon:"camera", title:"摄像头",
@@ -1100,237 +1371,131 @@ window.CompanionPerceptionOverviewPage = (() => {
       value:mihomeSummary,
       detail:configuredDevices.length
         ? configuredDevices.slice(0, 3).map(item => `${item.name || item.aliases?.[0] || "设备"} ${item.online === true ? "在线" : item.online === false ? "离线" : "状态未知"}`).join(" · ")
-          + (mihomeStatus?.snapshot_at ? ` · 同步 ${mihomeStatus.snapshot_at}` : "")
+          + (mihomeStatus?.snapshot_at ? ` · 同步 ${formatLocalTimestamp(mihomeStatus.snapshot_at)}` : "")
         : "只读设备状态已开启，前往米家设备设置映射别名后即可查看实况"
-          + (mihomeStatus?.snapshot_at ? ` · 同步 ${mihomeStatus.snapshot_at}` : ""),
+          + (mihomeStatus?.snapshot_at ? ` · 同步 ${formatLocalTimestamp(mihomeStatus.snapshot_at)}` : ""),
       state:configuredDevices.length === 0 ? "standby" : offlineCount ? "pending" : "ready",
       tag:configuredDevices.length === 0 ? "已开启·未映射设备" : offlineCount ? `${offlineCount} 台离线` : "设备正常"});
     if (injectionLabels.length) channel("ext-injection", "external", {tab:"config-injection:perception-detail-injection", icon:"layers-3", title:"其他注入",
       value:`${injectionLabels.length} 项进入本轮上下文`, detail:injectionLabels.join(" · "), state:"ready", tag:"本轮材料"});
 
     const activeCount = percepts.filter(item => item.state === "ready").length;
-    /* === 顶部态势板 ===
-       四张卡按能力簇分板，每块只用一个主视觉说话：环境卡给天气读数、模型卡给磁贴、
-       设备与外部卡突出定位与余额，状态行显示实际读数、时间及缺失原因。
-       卡头与通道直接选择仪表盘下方的真实配置页，不在卡内重复展开状态列表。 */
     const boardRows = id => percepts.filter(item => item.board === id);
     const boardSpecs = [
-      {id:"environment", tone:"environment", icon:"cloud-sun", title:"时空 · 环境", tab:tabPlace},
-      {id:"models", tone:"models", icon:"cpu", title:"模型能力", tab:tabModel, modelTab:"fn"},
-      {id:"devices", tone:"devices", icon:"radar", title:"现实感知功能", tab:tabDevice},
-      {id:"external", tone:"external", icon:"layers-2", title:"外部与记录", tab:"config-news:perception-detail-external"},
+      {id:"environment", title:"时空 · 环境", tab:tabPlace},
+      {id:"models", title:"模型能力", tab:tabModel, modelTab:"fn"},
+      {id:"devices", title:"现实感知功能", tab:tabDevice},
+      {id:"external", title:"外部与记录", tab:"config-news:perception-detail-external"},
     ];
+    const boardGroupLabels = Object.fromEntries(boardSpecs.map((spec, index) => [spec.id, `0${index + 1} ${spec.title}`]));
     const destinationAttrs = (destination, modelTab="") => `data-board-goto="${esc(destination)}" aria-controls="${esc(destination.split(":")[0])}" aria-expanded="false"${modelTab ? ` data-board-model-tab="${esc(modelTab)}"` : ""}`;
-    const singleAttrs = (destination, title, itemId="", modelTab="") => `${destinationAttrs(destination, modelTab)} data-board-single="true" data-perception-item="${esc(itemId)}" data-item-title="${esc(title)}"`;
-    const customAttrs = (destination, title, itemId, modelTab="") => `id="perception-channel-${esc(itemId)}" ${singleAttrs(destination, title, itemId, modelTab)} title="${esc(title)}" aria-label="${esc(`${title}。打开这一项的设置`)}"`;
+    const singleAttrs = (destination, title, itemId="", modelTab="", groupLabel="") => `${destinationAttrs(destination, modelTab)} data-board-single="true" data-perception-item="${esc(itemId)}" data-item-title="${esc(title)}"${groupLabel ? ` data-board-group="${esc(groupLabel)}"` : ""}`;
     /* 标题与 aria 只拼接真正存在的读数：删掉一句说明后不该留下尾随的「 · 」。 */
     const channelAttrs = item => {
       const readout = [item.tag, item.value, item.detail].filter(Boolean).join(" · ");
       const spoken = [item.tag, item.value, item.detail].filter(Boolean).join("。");
-      return `id="perception-channel-${item.id}" ${singleAttrs(item.tab, item.title, item.id, item.modelTab)} title="${esc(readout)}" aria-label="${esc(`${item.title}：${spoken}。打开这一项的设置`)}"`;
+      return `id="perception-channel-${item.id}" ${singleAttrs(item.tab, item.title, item.id, item.modelTab, boardGroupLabels[item.board] || "")} title="${esc(readout)}" aria-label="${esc(`${item.title}：${spoken}。打开这一项的设置`)}"`;
     };
     const channelById = id => percepts.find(item => item.id === id);
-    const timeMarkup = (value, fallback="") => {
-      const date = typeof value === "number" ? new Date(value * 1000) : new Date(value || "");
-      return Number.isNaN(date.getTime()) ? fallback ? `<small class="perception-reading-age">${esc(fallback)}</small>` : ""
-        : `<time class="perception-reading-age" datetime="${esc(date.toISOString())}" title="${esc(date.toLocaleString("zh-CN", {timeZone:clockZone()}))}">${esc(ageLabel(value))}</time>`;
-    };
-    const badgeMarkup = (state, label) => `<span class="perception-reading-badge is-${state}"><i class="perception-dot" aria-hidden="true"></i>${esc(label)}</span>`;
-    const readingRow = (item, label, value, observedAt, fallback="") => `<button type="button" class="perception-reading-row is-${item.state}" ${channelAttrs(item)}>
-      <span class="perception-reading-icon">${icon(item.icon)}</span><strong>${esc(label)}</strong>
-      <span class="perception-reading-value">${esc(value)}</span>${timeMarkup(observedAt, fallback)}<i class="perception-dot" aria-hidden="true"></i>
-    </button>`;
-    const deviceCard = (() => {
-      const location = channelById("device-location"), screen = channelById("device-screen"), phone = channelById("device-phone");
-      const health = channelById("device-health"), camera = channelById("device-camera"), mihome = channelById("device-mihome");
-      const cameraAuthorized = cameraResult.state === "available" || cameraResult.state === "ready";
-      const cameraTag = windowRequired ? "未选择窗口" : cameraAuthorized ? "已授权" : runtimeState === "error" ? "读取失败" : runtimeState === "loading" ? "读取中" : /consent/.test(cameraResult.reason || "") ? "待授权" : "未就绪";
-      const mihomeLabel = mihome ? mihomeSummary : mihomeState === "disabled" ? "未启用" : mihomeState === "loading" ? "读取中" : "暂不可读";
-      return `<div class="perception-reading-card">
-        <button type="button" class="perception-feature is-location is-${location.state}" ${channelAttrs(location)}>
-          <span class="perception-feature-icon">${icon("map-pin")}</span>
-          <span class="perception-feature-copy"><small>当前定位</small><strong>${esc(mobileValue)}</strong><span>${mobile.location?.available ? "最近授权快照" : "点击配置定位与手机授权"}</span></span>
-          <span class="perception-feature-meta">${badgeMarkup(location.state, mobile.location?.available ? "最近一次定位" : location.tag)}${timeMarkup(mobile.location?.available ? mobile.location.captured_at : null)}</span>
-        </button>
-        ${readingRow(screen, "识屏", screenResult.state === "available" ? `上次识别 · ${screenResult.surface || "屏幕画面"}` : screenValue, screenResult.state === "available" ? screenResult.created_at || screenResult.captured_at : null)}
-        ${readingRow(phone, "手机状态", phoneValue, phoneAvailable ? device.last_report_at || activity.last_report_at || realityResult.captured_at : null)}
-        ${readingRow(health, "健康摘要", healthValue, healthAvailable ? health.captured_at : null)}
-        <div class="perception-board-footer"><span>设备授权</span><div class="perception-authorization-chips">
-          <button type="button" class="perception-authorization-chip is-${cameraAuthorized ? "ready" : camera.state}" ${channelAttrs(camera)}><i class="perception-dot" aria-hidden="true"></i>摄像头 · ${esc(cameraTag)}</button>
-          <button type="button" class="perception-authorization-chip is-${mihome?.state || (mihomeState === "disabled" ? "off" : "pending")}" ${mihome ? channelAttrs(mihome) : destinationAttrs(tabDevice)} title="${esc(mihome?.detail || mihomeLabel)}"><i class="perception-dot" aria-hidden="true"></i>米家 · ${esc(mihomeLabel)}</button>
-        </div></div>
-      </div>`;
-    })();
-    const externalCard = (() => {
-      const balance = channelById("ext-balance"), external = channelById("ext-external"), recall = channelById("device-recalls"), injection = channelById("ext-injection");
-      const balanceReadLabel = balanceObservation ? balanceObservationIsDraft ? "草稿测试结果" : "最近一次查询"
-        : balanceTesting || balanceStatusLoading ? "查询中" : balanceTestError || balanceError || balanceStatusError ? "读取失败"
-          : balanceStatus?.state === "not_configured" || balanceConfig ? "未配置" : balanceConfigLoading ? "读取中" : balanceSourceInvalid ? "配置无效" : "等待读取";
-      const balanceReadDetail = balanceTestError || balanceError || balanceStatusError || (balanceObservation ? balanceObservation.provider_label || "NewAPI"
-        : balanceSourceInvalid ? "请检查数据源配置" : balanceSourceConfigured ? "读取服务余额中" : "配置数据源后读取服务余额");
-      const newsSummary = !ready ? externalValue : networkSucceeded
-        ? `${Number.isInteger(news.itemCount) && news.itemCount >= 0 ? `最近检查 ${news.itemCount} 条` : "最近检查通过"} · ${news.label || "资讯来源"}`
-        : news.networkStatus === "failed" ? "上次检查失败 · 请检查来源" : externalValue;
-      return `<div class="perception-reading-card">
-        <button type="button" class="perception-feature is-balance is-${balance.state}" ${channelAttrs(balance)}>
-          <span class="perception-feature-icon">${icon("circle-dollar-sign")}</span>
-          <span class="perception-feature-copy"><small>余额感知</small><strong>${balanceObservation ? `<span class="perception-balance-unit">${esc(balanceObservation.currency_label || "额度")}</span> ${esc(formatBalanceAmount(balanceObservation.amount))}` : "尚无余额读数"}</strong><span>${esc(balanceReadDetail)}</span></span>
-          <span class="perception-feature-meta">${badgeMarkup(balance.state, balanceReadLabel)}${timeMarkup(balanceObservation?.observed_at)}</span>
-        </button>
-        ${readingRow(external, "外部资讯", newsSummary, news.lastAttemptAt || news.lastCheckedAt)}
-        ${readingRow(recall, "撤回记录", recallState === "ready" && recallStatus?.enabled !== false ? `当前窗口 ${recalls.length} 条可读记录` : recallValue, recalls[0]?.withdrawn_at, recalls[0]?.local_time)}
-        <div class="perception-board-footer">${injection ? `<button type="button" class="perception-injection-summary" ${channelAttrs(injection)}>${icon("layers-3")}<span>其他注入 · 本轮 ${injectionLabels.length} 项 · ${esc(injectionLabels.join("、"))}</span></button>` : '<span>本轮暂无其他注入</span>'}</div>
-      </div>`;
-    })();
-    const weatherIconName = condition => {
-      const text = String(condition || "");
-      if (/雨|雪|雷|雾|霾/.test(text)) return "cloud-rain";
-      if (/阴/.test(text)) return "cloud";
-      return "cloud-sun";
-    };
-    /* 环境卡：地点、时间、更新时刻、预警状态、温度读数全靠排版层级说话，不写标签行。 */
-    const weatherCard = (() => {
-      const item = percepts.find(entry => entry.id === "env-weather");
-      const available = weather.state === "available";
-      const place = weather.location || locationName || (!ready ? `角色地点${configurationState}` : "尚未设置角色地点");
-      const alertState = alertList.length ? "实时预警" : runtimeState === "error" ? "读取失败"
-        : runtimeState === "loading" ? "待读取" : weather.state === "disabled" || weather.state === "unconfigured" ? "未启用"
-          : !available || configurationFailed ? "暂不可读" : environment.alertsReady ? "当前无预警" : "未配置";
-      const metaBits = [weather.humidity_pct == null ? "" : `湿度 ${weather.humidity_pct}%`,
-        weather.wind_kph == null ? "" : `风 ${weather.wind_kph} km/h`].filter(Boolean);
-      return `<div class="perception-wx">
-        <div class="perception-wx-top">
-          <button type="button" class="perception-wx-place" ${destinationAttrs(tabPlace)} aria-label="所在地：${esc(place)}。打开所在地与天气配置">${icon("map-pin")}<b>${esc(place)}</b></button>
-          <button type="button" class="perception-wx-time" ${destinationAttrs(tabCalendar)} aria-label="打开日期与历法上下文配置" data-context-clock-time>--:--</button>
-        </div>
-        <div class="perception-wx-sub">
-          <button type="button" class="perception-wx-date" ${destinationAttrs(tabCalendar)} aria-label="日期与历法：${esc(calendarView?.detail || "服务端日历暂不可用")}。打开日期与历法上下文配置"><i data-context-clock-date>${runtimeState === "loading" ? "日期与历法待读取" : ""}</i><i data-context-clock-lunar></i><em data-context-clock-tag hidden></em></button>
-          <button type="button" class="perception-wx-chip is-${alertState === "实时预警" ? "alert" : alertState === "当前无预警" ? "ready" : "off"}" ${destinationAttrs(tabPlace)} title="${esc(alertList.map(item => item.title || item.event_name || "官方预警").join(" · "))}">${icon("triangle-alert")}<span>天气预警 · ${alertState}</span></button>
-        </div>
-        <button type="button" class="perception-wx-main" ${channelAttrs(item)}>
-          <span class="perception-wx-icon">${icon(available ? weatherIconName(weather.condition) : "cloud")}</span>
-          <span class="perception-wx-temp">${esc(available && weather.temperature_c != null ? String(weather.temperature_c) : "—")}<i>°C</i></span>
-          <span class="perception-wx-meta">
-            <strong>${esc(available ? weather.condition || "实况已读取" : item.value)}</strong>
-            <small>${esc(metaBits.length ? metaBits.join(" · ") : item.detail)}</small>
+    const boardBadgeMarkup = (state, label, severity = "") => `<span class="perception-reading-badge is-${esc(state)}${state === "alert" && severity === "severe" ? " is-severe" : ""}"><i class="perception-dot" aria-hidden="true"></i>${esc(label)}</span>`;
+    const envSlotFor = id => ({
+      "env-calendar":"clock", "env-time":"clock",
+      "env-location":"location", "env-weather":"weather",
+      "env-alert":"alert", "env-dates":"dates",
+    })[id] || "";
+    const settingsRow = item => {
+      const clock = item.id === "env-calendar" || item.id === "env-time";
+      const badgeState = item.tone === "alert" ? "alert" : item.state;
+      const badgeHtml = boardBadgeMarkup(badgeState, item.tag, item.alertSeverity);
+      const envSlot = item.board === "environment" ? envSlotFor(item.id) : "";
+      const filterAttr = activeSummaryState
+        ? ` data-filter-match="${item.state === activeSummaryState ? "true" : "false"}"`
+        : "";
+      const toneAttr = item.tone === "alert"
+        ? ` data-perception-tone="alert" data-alert-severity="${esc(item.alertSeverity || "warn")}"`
+        : "";
+      const envAttr = envSlot ? ` data-env-card="${envSlot}"` : "";
+      const liOpen = envSlot
+        ? `<li class="perception-env-slot is-env-${envSlot}${item.tone === "alert" ? " is-alert-active" : ""}${item.alertSeverity === "severe" ? " is-alert-severe" : ""}">`
+        : "<li>";
+      const countdownHtml = item.countdown ? `<span class="perception-countdown-pill">${esc(item.countdown)}</span>` : "";
+      const renderChips = chips => `<span class="perception-chip-row">${chips.map(chip => `<span class="perception-micro-chip">${esc(chip)}</span>`).join("")}</span>`;
+      const isLiveWeather = item.id === "env-weather" && Boolean(item.weatherMetrics);
+      const valueHtml = clock
+        ? `<span class="perception-setting-value"><span class="perception-clock-line"><b data-context-clock-time>--:--:--</b> <small class="perception-period-pill" data-context-clock-period${item.period ? "" : " hidden"}>${esc(item.period || "")}</small> <small class="perception-zone-pill" data-context-clock-zone>${esc(item.value)}</small>${item.timezoneMode === "follow_user" ? ' <small class="perception-sync-zone-pill">同频陪伴</small>' : ""}</span><small class="perception-setting-date"><span data-context-clock-date>日期与历法待读取</span> <span data-context-clock-lunar></span> <span class="perception-clock-tag" data-context-clock-tag hidden></span></small><span class="perception-day-track" aria-hidden="true"><span class="perception-day-fill" data-context-clock-progress style="width:0%"></span><i class="perception-day-dot" data-context-clock-dot style="left:0%"></i></span></span>`
+        : isLiveWeather
+          ? `<span class="perception-setting-value is-weather">${item.weatherMetrics.temp == null ? "" : `<span class="perception-weather-temp">${esc(item.weatherMetrics.temp)}°C</span>`}<span class="perception-weather-cond">${esc(item.weatherMetrics.condition)}</span></span>`
+          : `<span class="perception-setting-value">${esc(item.value)}</span>`;
+      const clockExtraMeta = clock && calendarView
+        ? item.detail.split(" · ").filter(part => part && !/^农历/.test(part) && !/^农历、节气与黄历各有独立开关/.test(part)).join(" · ")
+        : item.detail;
+      const metaHtml = isLiveWeather && item.weatherMetrics.chips.length
+        ? renderChips(item.weatherMetrics.chips)
+        : item.id === "env-location" && item.locationZone
+          ? `<span class="perception-chip-row"><span class="perception-micro-chip is-zone">${esc(item.locationZone)}</span></span>`
+          : item.board === "models" && Array.isArray(item.chips) && item.chips.length
+            ? renderChips(item.chips)
+            : clockExtraMeta ? `<span class="perception-card-meta">${esc(clockExtraMeta)}</span>` : "";
+      return `${liOpen}<button type="button" class="perception-setting-row is-${esc(item.state)}" ${channelAttrs(item)}${toneAttr}${filterAttr}${envAttr}>
+        <span class="perception-card-top">
+          <span class="perception-card-id">
+            <span class="perception-setting-icon" aria-hidden="true">${icon(item.icon)}</span>
+            <strong>${esc(item.title)}</strong>
           </span>
-        </button>
-        ${calendarView?.detail ? `<button type="button" class="perception-wx-calendar" ${destinationAttrs(tabCalendar)}>${esc(calendarView.detail)}</button>` : ""}
-        <button type="button" class="perception-wx-events" ${destinationAttrs("config-environment:perception-detail-important-days")}>${icon("calendar-heart")}<span>${windowRequired ? "请选择私聊窗口查看近期生日与纪念日" : events.length ? events.map(event => `${esc(event.label)} · ${event.days === 0 ? "今天" : event.days === 1 ? "明天" : `${event.days} 天后`}`).join("；") : "暂无近期生日与纪念日"}</span></button>
-      </div>`;
-    })();
-    const boardBadgeMarkup = (state, label) => `<span class="perception-reading-badge is-${esc(state)}"><i class="perception-dot" aria-hidden="true"></i>${esc(label)}</span>`;
-    const heroMarkup = ({state="off", iconName="circle", title, value="", valueHtml="", detail="", detailHtml="", tag="", attrs="", tone="generic"}) =>
-      `<button type="button" class="perception-hero is-${esc(tone)} is-${esc(state)}" ${attrs}>
-        <span class="perception-hero-icon">${icon(iconName)}</span>
-        <span class="perception-hero-copy"><small>${esc(title)}</small><strong>${valueHtml || esc(value)}</strong>${detail || detailHtml ? `<span>${detailHtml || esc(detail)}</span>` : ""}</span>
-        ${boardBadgeMarkup(state, tag)}
-        <span class="perception-hero-chevron">${icon("chevron-right")}</span>
-      </button>`;
-    const miniMarkup = ({state="off", iconName="circle", title, value="", valueHtml="", detail="", detailHtml="", tag="", attrs=""}) =>
-      `<button type="button" class="perception-mini is-${esc(state)}" ${attrs}>
-        <span class="perception-mini-icon">${icon(iconName)}</span>
-        <span class="perception-mini-copy"><small>${esc(title)}</small><strong>${valueHtml || esc(value)}</strong>${detail || detailHtml ? `<span>${detailHtml || esc(detail)}</span>` : ""}</span>
-        ${boardBadgeMarkup(state, tag)}
-        <span class="perception-mini-chevron" aria-hidden="true">${icon("chevron-right")}</span>
-      </button>`;
-    const itemHero = (item, overrides={}) => heroMarkup({
-      state:item.state, iconName:item.icon, title:item.title, value:item.value,
-      detail:item.detail, tag:item.tag, attrs:channelAttrs(item), ...overrides,
-    });
-    const itemMini = (item, overrides={}) => miniMarkup({
-      state:item.state, iconName:item.icon, title:item.title, value:item.value,
-      detail:item.detail, tag:item.tag, attrs:channelAttrs(item), ...overrides,
-    });
-    const environmentBodyMarkup = () => {
-      const alert = channelById("env-alert");
-      const alertFailed = runtimeState === "error" || (!ready && configurationFailed);
-      const alertMini = alert ? itemMini(alert) : miniMarkup({
-        state: alertFailed ? "pending" : environment.alertsReady ? "ready" : "off",
-        iconName:"triangle-alert", title:"天气预警",
-        value: alertFailed ? "预警读取失败" : environment.alertsReady ? "当前无预警" : "预警状态未配置",
-        detail: weather.state === "available" ? `${weather.provider || "天气来源"} · 已检查` : "天气不可用时不会沿用旧预警",
-        tag: alertFailed ? "读取失败" : environment.alertsReady ? "无预警" : "未配置",
-        attrs:customAttrs(tabPlace, "天气预警", "env-alert"),
-      });
-      const datesItem = channelById("env-dates");
-      const datesMini = datesItem ? itemMini(datesItem) : "";
-      const available = weather.state === "available";
-      const temp = available && weather.temperature_c != null ? `${weather.temperature_c}°C` : "—";
-      const weatherBits = [weather.condition || "天气待读取",
-        weather.humidity_pct == null ? "" : `湿度 ${weather.humidity_pct}%`,
-        weather.wind_kph == null ? "" : `风 ${weather.wind_kph} km/h`].filter(Boolean).join(" · ");
-      const weatherItem = channelById("env-weather");
-      const timeHero = heroMarkup({
-        state:"ready", iconName:"clock", title:"日期与历法", tone:"time", tag:calendarView ? "服务端日历" : "本地",
-        valueHtml:`<b data-context-clock-time>--:--:--</b><small class="perception-clock-zone" data-context-clock-zone>${esc(clockZone())}</small>`,
-        detailHtml:`<span data-context-clock-date>日期与历法待读取</span> <i data-context-clock-lunar></i> <em class="perception-clock-tag" data-context-clock-tag hidden></em>${calendarView?.detail ? `<span class="perception-hero-extra">${esc(calendarView.detail)}</span>` : ""}`,
-        attrs:customAttrs(tabCalendar, "日期与历法", calendarView ? "env-calendar" : "env-time"),
-      });
-      const weatherHero = weatherItem ? itemHero(weatherItem, {
-        iconName: available ? weatherIconName(weather.condition) : "cloud",
-        title:"天气实况", value: available ? weatherItem.value : temp, detail: available ? `${weatherBits}${weatherItem.detail ? ` · ${weatherItem.detail}` : ""}` : weatherItem.detail || weatherBits,
-        tone:"weather", tag: weatherItem.tag,
-      }) : "";
-      const location = channelById("env-location");
-      return `<div class="perception-hero-grid is-two">${timeHero}${weatherHero}</div>
-        <div class="perception-mini-grid is-three">${location ? itemMini(location) : ""}${alertMini}${datesMini}</div>`;
-    };
-    const modelBodyMarkup = () => {
-      const rows = boardRows("models");
-      const conversation = rows.find(item => item.id === "model-conversation");
-      const rest = rows.filter(item => item !== conversation);
-      const modelHero = conversation ? itemHero(conversation, {
-        title:"对话模型", tone:"model", value:conversation.value,
-        detail:conversation.detail, tag:conversation.tag,
-      }) : `<div class="perception-board-empty">模型路由暂不可读</div>`;
-      return `<div class="perception-hero-grid is-one">${modelHero}</div>
-        <div class="perception-mini-grid is-three">${rest.map(item => itemMini(item)).join("")}</div>`;
-    };
-    const realityBodyMarkup = () => {
-      const location = channelById("device-location");
-      const health = channelById("device-health");
-      const minis = ["device-screen", "device-phone", "device-camera", "device-mihome"]
-        .map(id => channelById(id)).filter(Boolean).map(item => itemMini(item)).join("");
-      return `<div class="perception-hero-grid is-two">
-        ${location ? itemHero(location, {title:"当前定位", tone:"location"}) : ""}
-        ${health ? heroMarkup({state:healthState, iconName:"heart-pulse", title:"运动健康", value:healthTitleValue,
-          detail:healthTitleDetail, tag:healthTag, attrs:channelAttrs(health), tone:"health"}) : ""}
-      </div><div class="perception-mini-grid is-two">${minis}</div>`;
-    };
-    const externalBodyMarkup = () => {
-      const balance = channelById("ext-balance");
-      const external = channelById("ext-external");
-      let balanceValue = balance?.value || "", balanceDetail = balance?.detail || "", balanceTag = balance?.tag || "";
-      if (balance && balanceObservation) {
-        balanceValue = `${formatBalanceAmount(balanceObservation.amount)} ${balanceObservation.currency_label || "额度"}`;
-        balanceDetail = `${balanceObservation.provider_label || "NewAPI"} · ${balanceObservationIsDraft ? "草稿测试" : "最近查询"}${balanceObservation.observed_at ? ` · ${ageLabel(balanceObservation.observed_at)}` : ""}`;
-        balanceTag = balanceObservationIsDraft ? "草稿测试" : "最近查询";
-      } else if (balance) {
-        const error = balanceTestError || balanceError || balanceStatusError;
-        if (error) { balanceDetail = error; balanceTag = "读取失败"; }
-      }
-      const minis = ["device-recalls", "ext-injection"]
-        .map(id => channelById(id)).filter(Boolean).map(item => itemMini(item)).join("");
-      return `<div class="perception-hero-grid is-two">
-        ${balance ? heroMarkup({state:balance.state, iconName:"wallet-cards", title:"余额感知", value:balanceValue,
-          detail:balanceDetail, tag:balanceTag, attrs:channelAttrs(balance), tone:"balance"}) : ""}
-        ${external ? itemHero(external, {title:"外部资讯", tone:"news"}) : ""}
-      </div><div class="perception-mini-grid is-two">${minis}</div>`;
-    };
-    const boardBodyMarkup = spec => {
-      if (spec.id === "environment") return environmentBodyMarkup();
-      if (spec.id === "models") return modelBodyMarkup();
-      if (spec.id === "devices") return realityBodyMarkup();
-      return externalBodyMarkup();
+          <span class="perception-card-status">
+            ${countdownHtml}${badgeHtml}
+            <span class="perception-setting-chevron" aria-hidden="true">${icon("chevron-right")}</span>
+          </span>
+        </span>
+        <span class="perception-card-body${clock ? " is-clock" : ""}">${valueHtml}${metaHtml}</span>
+      </button></li>`;
     };
 
-    const previewField = (label, value) => `<div class="perception-preview-field"><span>${esc(label)}</span><strong>${esc(value || "—")}</strong></div>`;
-    const previewFields = entries => `<div class="perception-preview-fields">${entries.map(([label, value]) => previewField(label, value)).join("")}</div>`;
-    const previewCard = ({title, tag="", state="off", body="", note=""}) => `<section class="perception-item-preview">
-      <header class="perception-preview-head"><div><small>当前内容</small><h3>${esc(title)}</h3></div>${boardBadgeMarkup(state, tag)}</header>
+    const previewField = (label, value, {title=""} = {}) => `<div class="perception-preview-field"><span>${esc(label)}</span><strong${title ? ` title="${esc(title)}"` : ""}>${esc(value || "—")}</strong></div>`;
+    const previewFields = entries => `<div class="perception-preview-fields${entries.length === 3 ? " is-cols-3" : ""}">${entries.map(([label, value, opts]) => previewField(label, value, opts)).join("")}</div>`;
+    const previewListShell = ({key, heading, count, rowsHtml, threshold=3}) => {
+      const expandable = count > threshold;
+      const expanded = expandable && expandedPreviewLists.has(key);
+      const toggleBtn = expandable
+        ? `<button type="button" class="perception-preview-expand" data-preview-list-toggle="${esc(key)}" aria-expanded="${expanded ? "true" : "false"}">${expanded ? "收起为滚动窗" : `展开全部 (${count} 条)`}</button>`
+        : "";
+      return `<div class="perception-preview-feed" data-preview-feed="${esc(key)}">
+        <div class="perception-preview-feed-head">
+          <span class="perception-preview-feed-title">${esc(heading)}<em>${count} 条</em></span>
+          ${toggleBtn}
+        </div>
+        <ul class="perception-preview-material-list is-scroll${expanded ? " is-expanded" : ""}">${rowsHtml}</ul>
+      </div>`;
+    };
+    const expandableBodyMarkup = ({key, summary="", fullText="", hasRemoteFull=false, url="", metaHtml="", previewLimit=220}) => {
+      const rawSummary = String(summary || "").trim();
+      const rawFull = String(fullText || "").trim();
+      const hasRicherFull = Boolean(rawFull && (rawFull.length > rawSummary.length || rawFull.includes("\n")));
+      const fullBody = hasRicherFull ? rawFull : rawSummary;
+      const canExpand = Boolean(fullBody && (hasRicherFull || hasRemoteFull || rawSummary.length > previewLimit));
+      const expanded = canExpand && expandedPreviewItems.has(key);
+      const collapsedText = rawSummary.length > previewLimit ? `${rawSummary.slice(0, previewLimit).trimEnd()}…` : rawSummary;
+      const loadingFullHint = expanded && hasRemoteFull && !hasRicherFull && refreshing.materialPool ? "（正在加载全文…）" : "";
+      const bodyHtml = !fullBody ? ""
+        : expanded ? `<div class="perception-item-fulltext">${esc(fullBody)}${loadingFullHint ? `<small>${loadingFullHint}</small>` : ""}</div>`
+          : `<span class="perception-item-summary">${esc(collapsedText)}</span>`;
+      const actions = [];
+      if (canExpand) {
+        actions.push(`<button type="button" class="perception-item-toggle" data-preview-item-toggle="${esc(key)}" aria-expanded="${expanded ? "true" : "false"}">${expanded ? "收起 ▴" : "展开全文 ▾"}</button>`);
+      }
+      if (url) {
+        const extLabel = !canExpand && /(\.\.\.|…)$/.test(rawSummary) ? "阅读原文 ↗" : "原文 ↗";
+        actions.push(`<a class="perception-item-action" href="${esc(url)}" target="_blank" rel="noopener noreferrer">${extLabel}</a>`);
+      }
+      const footHtml = (metaHtml || actions.length)
+        ? `<div class="perception-item-foot">${metaHtml ? `<small>${metaHtml}</small>` : "<span></span>"}${actions.length ? `<div class="perception-item-actions">${actions.join("")}</div>` : ""}</div>`
+        : "";
+      return `${bodyHtml}${footHtml}`;
+    };
+    const previewCard = ({title, tag="", state="off", severity="", body="", note="", noteHtml=""}) => `<section class="perception-item-preview is-${esc(state)}${state === "alert" && severity === "severe" ? " is-severe" : ""}">
+      <header class="perception-preview-head"><div><small>当前内容</small><h3>${esc(title)}</h3></div>${boardBadgeMarkup(state, tag, severity)}</header>
       <div class="perception-preview-body">${body}</div>
-      <p class="perception-preview-note">${esc(note || "这里展示当前已读取或已保存的内容；是否进入下一轮对话由实际上下文决定。")}</p>
+      <p class="perception-preview-note">${noteHtml || esc(note || "这里展示当前已读取或已保存的内容；是否进入下一轮对话由实际上下文决定。")}</p>
     </section>`;
     const healthSectionIcon = title => /睡眠|HRV/i.test(title) ? "moon"
       : /静息心率|心率/.test(title) ? "heart-pulse"
@@ -1364,8 +1529,11 @@ window.CompanionPerceptionOverviewPage = (() => {
     };
     const buildItemPreviews = () => {
       itemPreviewMarkup = new Map();
+      itemPreviewBadge = new Map();
       for (const item of percepts) {
-        itemPreviewMarkup.set(item.id, previewCard({title:item.title, state:item.state, tag:item.tag,
+        const badgeState = item.tone === "alert" ? "alert" : item.state;
+        itemPreviewBadge.set(item.id, boardBadgeMarkup(badgeState, item.tag, item.alertSeverity));
+        itemPreviewMarkup.set(item.id, previewCard({title:item.title, state:badgeState, severity:item.alertSeverity || "", tag:item.tag,
           body:previewFields([["当前读数", item.value], ["来源与时效", item.detail]])}));
       }
       itemPreviewMarkup.set("env-time", previewCard({title:"当前时间", state:"ready", tag:"本地",
@@ -1374,25 +1542,44 @@ window.CompanionPerceptionOverviewPage = (() => {
       itemPreviewMarkup.set("env-location", previewCard({title:"所在地", state:environment.locationName ? "ready" : ready ? "off" : "pending",
         tag:environment.locationName ? "已配置" : "待设置",
         body:previewFields([["地点", environment.locationName || "尚未设置"], ["用途", "用于天气、日程与生活规划；不显示经纬度"]])}));
+      const alertListHtml = alertList.length
+        ? previewListShell({
+            key:"env-alert", heading:"生效中的官方预警", count:alertList.length, threshold:3,
+            rowsHtml:alertList.map((alert, idx) => {
+              const metaHtml = `${esc(alert.severity || "级别待核对")}${alert.ends_at ? ` · 至 <time title="${esc(alert.ends_at)}">${esc(formatLocalTimestamp(alert.ends_at))}</time>` : ""}`;
+              const desc = typeof alert.description === "string" ? alert.description.trim() : "";
+              return `<li><strong>${esc(alert.title || alert.event_name || "天气预警")}</strong>${desc
+                ? expandableBodyMarkup({key:`alert:${alert.id || idx}`, summary:desc, fullText:desc, metaHtml, previewLimit:140})
+                : `<span>${metaHtml}</span>`}</li>`;
+            }).join(""),
+          })
+        : "";
       itemPreviewMarkup.set("env-weather", previewCard({title:"天气实况", state:weather.state === "available" ? "ready" : "off",
         tag:weather.state === "available" ? "实况" : "未就绪",
         body:previewFields([["地点", weather.location || locationName || "—"],
           ["天气", weather.state === "available" ? `${weather.condition || "已读取"}${weather.temperature_c == null ? "" : ` · ${weather.temperature_c}°C`}` : weatherValue],
           ["湿度与风", [weather.humidity_pct == null ? "" : `湿度 ${weather.humidity_pct}%`, weather.wind_kph == null ? "" : `风速 ${weather.wind_kph} km/h`].filter(Boolean).join(" · ") || "—"],
           ["来源与时效", weatherDetail]])
-          + (alertList.length ? `<ul class="perception-preview-material-list">${alertList.map(alert => `<li><strong>${esc(alert.title || alert.event_name || "天气预警")}</strong><span>${esc(alert.severity || "级别待核对")}${alert.ends_at ? ` · 至 ${esc(new Date(alert.ends_at).toLocaleString("zh-CN"))}` : ""}</span></li>`).join("")}</ul>` : `<p class="perception-preview-empty">当前没有官方天气预警。</p>`)}));
-      itemPreviewMarkup.set("env-alert", previewCard({title:"天气预警", state:alertList.length ? "pending" : "ready",
-        tag:alertList.length ? `${alertList.length} 条` : "无预警",
-        body:alertList.length ? `<ul class="perception-preview-material-list">${alertList.map(alert => `<li><strong>${esc(alert.title || alert.event_name || "天气预警")}</strong><span>${esc(alert.severity || "级别待核对")}${alert.ends_at ? ` · 至 ${esc(new Date(alert.ends_at).toLocaleString("zh-CN"))}` : ""}</span></li>`).join("")}</ul>` : `<p class="perception-preview-empty">当前无预警。</p>`}));
+          + (alertListHtml || `<p class="perception-preview-empty">当前没有官方天气预警。</p>`)}));
+      itemPreviewMarkup.set("env-alert", previewCard({title:"天气预警", state:alertList.length ? "alert" : alertFailed ? "pending" : environment.alertsReady ? "ready" : "off",
+        severity:alertSeverityKey,
+        tag:alertList.length ? `${alertList.length} 条预警` : alertFailed ? "读取失败" : environment.alertsReady ? "无预警" : "未配置",
+        body:alertListHtml || `<p class="perception-preview-empty">当前无预警。</p>`}));
       const datesItem = channelById("env-dates");
       const datesPreviewList = configuredDateItems.length
-        ? `<ul class="perception-preview-material-list is-scroll">${configuredDateItems.map(item => {
-            const countdown = Number.isInteger(item.days_until) ? daysText(item.days_until) : "待换算";
-            const meta = [item.source || "重要日期", item.date_text || item.date || "", countdown].filter(Boolean).join(" · ");
-            return `<li><strong>${esc(item.label)}</strong><span>${esc(meta)}</span></li>`;
-          }).join("")}</ul>`
+        ? previewListShell({
+            key:"env-dates", heading:"已配置重要日期", count:configuredDateItems.length, threshold:4,
+            rowsHtml:configuredDateItems.map(item => {
+              const countdown = Number.isInteger(item.days_until) ? daysText(item.days_until) : "待换算";
+              const meta = [item.source || "重要日期", item.date_text || item.date || "", countdown].filter(Boolean).join(" · ");
+              return `<li><strong>${esc(item.label)}</strong><span>${esc(meta)}</span></li>`;
+            }).join(""),
+          })
         : events.length
-          ? `<ul class="perception-preview-material-list">${events.map(event => `<li><strong>${esc(event.label)}</strong><span>${daysText(event.days)}</span></li>`).join("")}</ul>`
+          ? previewListShell({
+              key:"env-dates-events", heading:"近期提醒日期", count:events.length, threshold:4,
+              rowsHtml:events.map(event => `<li><strong>${esc(event.label)}</strong><span>${daysText(event.days)}</span></li>`).join(""),
+            })
           : `<p class="perception-preview-empty">尚未配置生日或纪念日；可在角色档案、私聊资料或下方重要日期设置中添加。</p>`;
       const extraInWindow = configuredDateItems.length && events.length
         ? events.filter(event => !configuredDateItems.some(item => item.label === event.label && item.days_until === event.days))
@@ -1415,11 +1602,24 @@ window.CompanionPerceptionOverviewPage = (() => {
       if (calendarView) itemPreviewMarkup.set("env-calendar", previewCard({title:"日期与历法", state:"ready", tag:"服务端日历",
         body:previewFields([["今天", calendarView.labels], ["农历/节气/黄历", calendarView.detail],
           ["时区", clockZone()]])}));
-      const modelIds = ["model-conversation", "model-tts", "model-image", "model-vision"];
+      const modelIds = ["model-conversation", "model-image", "model-vision"];
       for (const id of modelIds) {
         const item = channelById(id);
         if (item) itemPreviewMarkup.set(id, previewCard({title:item.title, state:item.state, tag:item.tag,
           body:previewFields([["当前路由", item.value], ["Provider 与状态", item.detail]])}));
+      }
+      const ttsItem = channelById("model-tts");
+      if (ttsItem) {
+        const altBindings = voiceResolved.otherBound.map(item => {
+          const p = voiceResolved.providers.find(entry => entry.id === item.bind);
+          return `${item.n || voiceLangDisplay(item.k)}：${p?.model || p?.label || item.bind}`;
+        });
+        itemPreviewMarkup.set("model-tts", previewCard({title:"语音模型", state:ttsItem.state, tag:ttsItem.tag,
+          body:previewFields([
+            ["当前朗读语种", voiceResolved.primaryLabel || "默认语种"],
+            ["当前绑定模型", voiceValue],
+            ["状态与备选语种", [modelAvailabilityLabel(voiceStatus?.catalog_state), altBindings.length ? `另配 ${altBindings.join(" / ")}` : ""].filter(Boolean).join(" · ")],
+          ])}));
       }
       const location = channelById("device-location");
       if (location) itemPreviewMarkup.set("device-location", previewCard({title:"当前定位", state:location.state, tag:location.tag,
@@ -1436,7 +1636,7 @@ window.CompanionPerceptionOverviewPage = (() => {
         body:previewFields([["当前状态", phoneValue], ["最近上报", phoneAvailable ? ageLabel(device.last_report_at || activity.last_report_at || realityResult.captured_at) : "暂无已授权快照"], ["使用边界", "刷新页面不会触发手机采集"]])}));
       const health = channelById("device-health");
       if (health) itemPreviewMarkup.set("device-health", previewCard({title:"运动健康", state:healthState, tag:healthTag,
-        body:(huaweiLatest?.summary ? healthSummaryMarkup(huaweiLatest.summary) : previewFields([["当前摘要", healthTitleValue], ["来源与时效", healthTitleDetail]])),
+        body:(!mobileSnap && huaweiLatest?.summary ? healthSummaryMarkup(huaweiLatest.summary) : previewFields([["当前摘要", healthTitleValue], ["来源与时效", healthTitleDetail]])),
         note:"健康摘要只作为交流背景，不做医疗判断，也不逐项播报指标。"}));
       const camera = channelById("device-camera");
       if (camera) itemPreviewMarkup.set("device-camera", previewCard({title:"摄像头", state:camera.state, tag:camera.tag,
@@ -1446,26 +1646,75 @@ window.CompanionPerceptionOverviewPage = (() => {
           ["时间", cameraResult.state === "available" ? ageLabel(cameraResult.captured_at) : "暂无已保存结果"]])}));
       const mihome = channelById("device-mihome");
       if (mihome) itemPreviewMarkup.set("device-mihome", previewCard({title:"米家设备", state:mihome.state, tag:mihome.tag,
-        body:configuredDevices.length ? `<ul class="perception-preview-material-list">${configuredDevices.map(item => `<li><strong>${esc(item.name || item.aliases?.[0] || "未命名设备")}</strong><span>${esc((item.aliases || []).join("、") || "未设置别名")} · ${item.online === true ? "在线" : item.online === false ? "离线" : "状态未知"}</span></li>`).join("")}</ul>` : `<p class="perception-preview-empty">只读设备状态已开启，暂无已映射设备。</p>`}));
+        body:configuredDevices.length
+          ? previewListShell({
+              key:"device-mihome", heading:"已映射设备", count:configuredDevices.length, threshold:4,
+              rowsHtml:configuredDevices.map(item => `<li><strong>${esc(item.name || item.aliases?.[0] || "未命名设备")}</strong><span>${esc((item.aliases || []).join("、") || "未设置别名")} · ${item.online === true ? "在线" : item.online === false ? "离线" : "状态未知"}</span></li>`).join(""),
+            })
+          : `<p class="perception-preview-empty">只读设备状态已开启，暂无已映射设备。</p>`}));
       const external = channelById("ext-external");
       if (external) {
-        const poolItems = Array.isArray(materialPool?.items) ? materialPool.items.filter(item => item && typeof item.title === "string") : [];
+        const poolItems = poolItemList;
         const poolHtml = materialPoolState === "loading" ? `<p class="perception-preview-empty">正在读取资讯池…</p>`
           : materialPoolState === "error" ? `<p class="perception-preview-empty">资讯池读取失败：${esc(materialPoolError)}</p>`
-            : poolItems.length ? `<ul class="perception-preview-material-list is-scroll">${poolItems.map(item => `<li><strong>${esc(item.title)}</strong>${item.detail ? `<span>${esc(String(item.detail).slice(0, 280))}</span>` : ""}<small>${esc(item.note || item.source || "资讯")}${item.captured_at ? ` · ${esc(ageLabel(item.captured_at))}` : ""}</small></li>`).join("")}</ul>`
-              : `<p class="perception-preview-empty">资讯池暂无可展示条目。</p>`;
+            : poolItems.length
+              ? previewListShell({
+                  key:"ext-external", heading:"当前资讯条目", count:poolItems.length, threshold:3,
+                  rowsHtml:poolItems.map((item, idx) => {
+                    const safeUrl = typeof item.url === "string" && /^https?:\/\//i.test(item.url.trim()) ? item.url.trim() : "";
+                    const titleHtml = safeUrl
+                      ? `<a class="perception-preview-link" href="${esc(safeUrl)}" target="_blank" rel="noopener noreferrer">${esc(item.title)}</a>`
+                      : esc(item.title);
+                    const metaTime = item.captured_at ? ` · <time title="${esc(item.captured_at)}">${esc(ageLabel(item.captured_at))}</time>` : "";
+                    const metaHtml = `${esc(item.note || item.source || "外部资讯")}${metaTime}`;
+                    const itemKey = `ext:${item.id || item.url || idx}`;
+                    return `<li><strong>${titleHtml}</strong>${expandableBodyMarkup({
+                      key:itemKey, summary:item.detail || "", fullText:item.full_text || item.body || "",
+                      hasRemoteFull:item.has_full_text === true && !(item.full_text || item.body),
+                      url:safeUrl, metaHtml, previewLimit:220,
+                    })}</li>`;
+                  }).join(""),
+                })
+              : `<p class="perception-preview-empty">${traceItemCount > 0 ? "资讯池暂无可展示的外部资讯条目（已自动过滤主动联系念头记录）。" : "资讯池暂无可展示条目。"}</p>`;
         const explorationRow = !searchSource && explorationEnabled
           ? [["网络探索", news.explorationSearchReady === false ? "已启用（搜索源未装配）"
             : `并行启用${news.explorationSearchLabel ? ` · ${news.explorationSearchLabel}` : ""}${news.explorationNoteCount ? ` · 已记 ${news.explorationNoteCount} 条笔记` : ""}`]]
           : [];
+        const checkedRaw = news.lastCheckedAt || materialPool?.checked_at || "";
+        const checkedDisplay = checkedRaw ? formatLocalTimestamp(checkedRaw) : "—";
+        const checkedCountText = Number.isInteger(news.itemCount) ? `${news.itemCount} 条` : poolCount > 0 ? `资讯池 ${poolCount} 条` : "";
+        const externalNoteBase = "这里展示当前资讯池中的外部资讯与探索内容；只有实际被选中的条目才会进入对话，不会整批注入。";
+        const externalNoteHtml = traceItemCount > 0
+          ? `${esc(externalNoteBase)}<span class="perception-preview-filtered">已自动归类隐藏 ${traceItemCount} 条近期主动念头/触发记录。<button type="button" class="perception-inline-toggle" data-preview-traces-toggle aria-expanded="${tracesDrawerOpen ? "true" : "false"}" aria-controls="perceptionFilteredTraces">${tracesDrawerOpen ? "收起内部记录 ▴" : `查看这 ${traceItemCount} 条内部记录 ▾`}</button><button type="button" class="perception-inline-jump" data-go="manage" data-manage="contact" data-contact-view="materials">前往「主动与联系」管理规则 ›</button></span>`
+          : esc(externalNoteBase);
+        const visibleTraces = tracesShowAll ? traceItemList : traceItemList.slice(0, 30);
+        const tracesDrawerHtml = tracesDrawerOpen && traceItemList.length
+          ? `<section id="perceptionFilteredTraces" class="perception-traces-drawer" aria-label="已归类隐藏的主动念头与触发记录">
+              <header class="perception-traces-head">
+                <strong>近期主动念头 / 触发记录（共 ${traceItemCount} 条）</strong>
+                ${traceItemCount > 30 ? `<button type="button" class="perception-preview-expand" data-preview-traces-all aria-expanded="${tracesShowAll ? "true" : "false"}">${tracesShowAll ? "仅显示前 30 条" : `显示全部 (${traceItemCount} 条)`}</button>` : ""}
+              </header>
+              <ul class="perception-traces-list">${visibleTraces.map((item, idx) => {
+                const when = item.captured_at ? `<time title="${esc(item.captured_at)}">${esc(formatLocalTimestamp(item.captured_at))}</time>` : "";
+                const targetBits = [item.trace_target, item.trace_role].filter(Boolean).map(esc).join(" · ");
+                const metaHtml = [esc(item.source || "主动记录"), targetBits, when].filter(Boolean).join(" · ");
+                const detail = String(item.detail || "").trim();
+                const body = detail
+                  ? expandableBodyMarkup({key:`trace:${item.id || idx}`, summary:detail, fullText:detail, hasRemoteFull:item.has_more_detail === true, metaHtml, previewLimit:160})
+                  : `<div class="perception-item-foot"><small>${metaHtml}</small></div>`;
+                return `<li><div class="perception-trace-head"><span class="perception-trace-badge">${esc(item.category || "主动记录")}</span>${item.purpose ? `<span class="perception-trace-purpose">${esc(item.purpose)}</span>` : ""}</div><strong>${esc(item.title || "主动联系记录")}</strong>${body}</li>`;
+              }).join("")}</ul>
+            </section>`
+          : "";
         itemPreviewMarkup.set("ext-external", previewCard({title:"外部资讯", state:external.state, tag:external.tag,
           body:previewFields([
             ["来源", externalWindowPending ? "请选择私聊窗口查看" : news.label || "尚未配置"],
             ...(externalWindowPending ? [] : explorationRow),
             ["自选兴趣", externalWindowPending ? "按私聊窗口读取" : news.explorationInterests || "未指定"],
             ["检查节奏", externalWindowPending ? "请选择私聊窗口查看" : [Number.isInteger(news.explorationIntervalHours) ? `最短 ${news.explorationIntervalHours} 小时` : "", Number.isInteger(news.explorationResultCount) ? `每次最多 ${news.explorationResultCount} 条` : ""].filter(Boolean).join(" · ") || "—"],
-            ["最近检查", [news.lastCheckedAt || materialPool?.checked_at || "—", Number.isInteger(news.itemCount) ? `${news.itemCount} 条` : poolCount > 0 ? `资讯池 ${poolCount} 条` : ""].filter(Boolean).join(" · ")]])
-            + poolHtml, note:"这里展示当前资讯池中的自选内容；只有实际被选中的条目才会进入对话，不会整批注入。"}));
+            sourcePaused ? ["修复方式", sourceFix]
+              : ["最近检查", [checkedDisplay, checkedCountText].filter(Boolean).join(" · "), checkedRaw ? {title:checkedRaw} : {}]])
+            + poolHtml + tracesDrawerHtml, noteHtml:externalNoteHtml}));
       }
       const balance = channelById("ext-balance");
       if (balance) itemPreviewMarkup.set("ext-balance", previewCard({title:"余额感知", state:balance.state, tag:balance.tag,
@@ -1474,7 +1723,17 @@ window.CompanionPerceptionOverviewPage = (() => {
           ["用途", "仅在余额达到阈值时作为主动联系素材，不进入日常对话"]])}));
       const recallsItem = channelById("device-recalls");
       if (recallsItem) itemPreviewMarkup.set("device-recalls", previewCard({title:"撤回记录", state:recallsItem.state, tag:recallsItem.tag,
-        body:recalls.length ? `<ul class="perception-preview-material-list is-scroll">${recalls.map(item => `<li><strong>${esc(item.local_time || ageLabel(item.withdrawn_at))} · ${esc(item.author || "当前会话")}</strong><span>${esc(String(item.text || "（无可展示文本）").slice(0, 1000))}</span></li>`).join("")}</ul>` : `<p class="perception-preview-empty">${esc(recallState === "error" ? `读取失败（${recallError || "原因未知"}）` : recallStatus?.enabled === false ? "撤回转录未启用。" : "当前保留时限内没有可读的撤回记录。")}</p>`}));
+        body:recalls.length
+          ? previewListShell({
+              key:"device-recalls", heading:"近期撤回记录", count:recalls.length, threshold:3,
+              rowsHtml:recalls.map((item, idx) => {
+                const rawText = String(item.text || "（无可展示文本）");
+                return `<li><strong>${esc(item.local_time || ageLabel(item.withdrawn_at))} · ${esc(item.author || "当前会话")}</strong>${expandableBodyMarkup({
+                  key:`recall:${item.id || idx}`, summary:rawText, fullText:rawText, previewLimit:200,
+                })}</li>`;
+              }).join(""),
+            })
+          : `<p class="perception-preview-empty">${esc(recallState === "error" ? `读取失败（${recallError || "原因未知"}）` : recallStatus?.enabled === false ? "撤回转录未启用。" : "当前保留时限内没有可读的撤回记录。")}</p>`}));
       if (injectionLabels.length) itemPreviewMarkup.set("ext-injection", previewCard({title:"其他注入", state:"ready", tag:"本轮材料",
         body:`<ul class="perception-preview-material-list">${injectionLabels.map(label => `<li><strong>${esc(label)}</strong><span>本轮上下文材料</span></li>`).join("")}</ul>`}));
     };
@@ -1485,29 +1744,42 @@ window.CompanionPerceptionOverviewPage = (() => {
        不给提示就等于拿过期读数冒充当前实况。 */
     const readStates = [runtimeState, modelState, voiceState, imageState, semanticState, recallState, huaweiHealthState];
     const syncState = readStates.includes("error") || configurationFailed ? {label:"读取未完成", tone:"warn", icon:"triangle-alert"}
-      : readStates.includes("loading") || !ready ? {label:"正在读取实况", tone:"pending", icon:"loader-circle"}
-        : ready ? {label:"真实状态已同步", tone:"ready", icon:"check"} : {label:"角色上下文待读取", tone:"pending", icon:"clock"};
+      : readStates.includes("loading") || !ready ? {label:"正在读取实况", tone:"pending", icon:""}
+        : ready ? {label:"真实状态已同步", tone:"ready", icon:""} : {label:"角色上下文待读取", tone:"pending", icon:""};
     const standbyCount = percepts.filter(item => item.state === "standby").length;
     const pendingCount = percepts.filter(item => item.state === "pending").length;
     const offCount = percepts.filter(item => item.state === "off").length;
+    const totalCount = percepts.length;
+    const meterPct = count => totalCount > 0 ? `${((count / totalCount) * 100).toFixed(1)}%` : "0%";
     const summaryMeta = {
+      ready: {title:"实况在线", empty:"当前没有处于实况在线状态的感知通道。"},
       standby: {title:"已开待命", empty:"当前没有处于待命状态的感知通道。"},
       pending: {title:"待处理", empty:"当前没有需要处理的异常或待授权通道。"},
       off: {title:"未启用", empty:"当前没有已关闭或未绑定的感知通道。"},
     };
-    const summaryPill = (stateKey, count, label) => `<button type="button" class="perception-summary-pill is-${stateKey}${activeSummaryState === stateKey ? " is-active" : ""}" data-summary-state="${stateKey}" aria-expanded="${activeSummaryState === stateKey ? "true" : "false"}" aria-controls="perception-summary-popover"><i class="perception-dot" aria-hidden="true"></i>${count} ${label}</button>`;
+    const summaryPill = (stateKey, count, label, {isAll=false} = {}) => {
+      const isActive = isAll ? !activeSummaryState : activeSummaryState === stateKey;
+      const dotHtml = isAll ? "" : `<i class="perception-dot" aria-hidden="true"></i>`;
+      const popoverAttrs = isAll ? "" : ` aria-expanded="${isActive ? "true" : "false"}" aria-controls="perception-summary-popover"`;
+      return `<button type="button" class="perception-summary-pill is-${stateKey}${isActive ? " is-active" : ""}" data-summary-state="${stateKey}" aria-pressed="${isActive ? "true" : "false"}"${popoverAttrs}>${dotHtml}<span>${esc(label)}</span><em class="perception-pill-count">${count}</em></button>`;
+    };
+    const syncIndicatorHtml = syncState.icon
+      ? `${icon(syncState.icon)}<span>${esc(syncState.label)}</span>`
+      : `<i class="perception-sync-dot" aria-hidden="true"></i><span>${esc(syncState.label)}</span>`;
+    const healthMeterMarkup = `<div class="perception-health-meter" role="img" aria-label="${esc(`感知通道状态分布：实况在线 ${activeCount} 项，待命 ${standbyCount} 项，待处理 ${pendingCount} 项，未启用 ${offCount} 项`)}">${activeCount ? `<span class="perception-health-seg is-ready" style="width:${meterPct(activeCount)}"></span>` : ""}${standbyCount ? `<span class="perception-health-seg is-standby" style="width:${meterPct(standbyCount)}"></span>` : ""}${pendingCount ? `<span class="perception-health-seg is-pending" style="width:${meterPct(pendingCount)}"></span>` : ""}${offCount ? `<span class="perception-health-seg is-off" style="width:${meterPct(offCount)}"></span>` : ""}</div>`;
     const summaryPopoverMarkup = (() => {
       if (!activeSummaryState || !summaryMeta[activeSummaryState]) return "";
       const meta = summaryMeta[activeSummaryState];
       const matched = percepts.filter(item => item.state === activeSummaryState);
       const listHtml = matched.length
-        ? `<div class="perception-summary-jump-list">${matched.map(item =>
-            `<button type="button" class="perception-summary-jump is-${esc(item.state)}" ${singleAttrs(item.tab, item.title, item.id, item.modelTab)} data-summary-jump="${esc(item.id)}">`
-            + `<span class="perception-summary-jump-icon">${icon(item.icon)}</span>`
-            + `<span class="perception-summary-jump-copy"><strong>${esc(item.title)}</strong><small>${esc(item.value)}</small></span>`
-            + `${boardBadgeMarkup(item.state, item.tag)}`
-            + `</button>`
-          ).join("")}</div>`
+        ? `<div class="perception-summary-jump-list">${matched.map(item => {
+            const badgeState = item.tone === "alert" ? "alert" : item.state;
+            return `<button type="button" class="perception-summary-jump is-${esc(badgeState)}" ${singleAttrs(item.tab, item.title, item.id, item.modelTab, boardGroupLabels[item.board] || "")} data-summary-jump="${esc(item.id)}">`
+              + `<span class="perception-summary-jump-icon">${icon(item.icon)}</span>`
+              + `<span class="perception-summary-jump-copy"><strong>${esc(item.title)}</strong><small>${esc(item.value)}</small></span>`
+              + `${boardBadgeMarkup(badgeState, item.tag, item.alertSeverity)}`
+              + `</button>`;
+          }).join("")}</div>`
         : `<p class="perception-preview-empty">${esc(meta.empty)}</p>`;
       return `<section id="perception-summary-popover" class="perception-summary-popover is-${esc(activeSummaryState)}" role="region" aria-label="${esc(meta.title)}通道列表">
         <header class="perception-summary-popover-head">
@@ -1518,41 +1790,55 @@ window.CompanionPerceptionOverviewPage = (() => {
       </section>`;
     })();
     const barMarkup = `<header class="perception-board-bar">
-      <div>
-        <span class="perception-kicker">PERCEPTION · 感知态势总览</span>
-        <h1>感知仪表盘</h1>
-        <p class="perception-board-sub">按四块能力卡片汇总当前角色的时空环境、模型路由、设备授权与外部来源；每张小卡片都是独立按钮，点击即可在下方查看实时内容与配置。</p>
+      <div class="perception-telemetry-top">
+        <div class="perception-board-intro">
+          <span class="perception-kicker">PERCEPTION · 感知态势总览</span>
+          <div class="perception-title-line">
+            <h1>感知仪表盘</h1>
+            <span class="perception-board-sync is-${syncState.tone}">${syncIndicatorHtml}</span>
+          </div>
+        </div>
+        <div class="perception-board-count">
+          <b>${percepts.length} 个感知通道 · ${activeCount} 项实况在线</b>
+          <button type="button" id="perception-status-refresh" class="button small perception-refresh-btn" data-context-refresh data-refreshing="${isRefreshingAny() ? "true" : "false"}" title="重新读取全部感知状态" aria-label="重新读取全部感知状态">${icon("refresh-cw")}<span>重新读取</span></button>
+        </div>
       </div>
-      <div class="perception-board-count">
-        <span class="perception-board-sync is-${syncState.tone}">${icon(syncState.icon)}${esc(syncState.label)}</span>
-        <b>${percepts.length} 个感知通道 · ${activeCount} 项实况在线</b>
-        <span class="perception-board-summary-pills" role="group" aria-label="按感知状态查看">${summaryPill("standby", standbyCount, "待命")}${summaryPill("pending", pendingCount, "待处理")}${summaryPill("off", offCount, "未启用")}</span>
+      ${healthMeterMarkup}
+      <div class="perception-telemetry-bottom">
+        <span class="perception-board-summary-pills" role="group" aria-label="按感知状态筛选">${summaryPill("all", totalCount, "全部", {isAll:true})}${summaryPill("ready", activeCount, "实况在线")}${summaryPill("standby", standbyCount, "待命")}${summaryPill("pending", pendingCount, "待处理")}${summaryPill("off", offCount, "未启用")}</span>
         <span class="perception-v9-sr">${esc(runtimeState === "error" ? (snapshot?.error || "读取超时") : "")}</span>
-        <button type="button" id="perception-status-refresh" class="button small perception-refresh-btn" data-context-refresh>${icon("refresh-cw")}<span>重新读取</span></button>
       </div>
     </header>${summaryPopoverMarkup}`;
-    const boardMarkup = `<section class="perception-board" aria-label="感知态势板">${boardSpecs.map((spec, index) => {
+    const boardMarkup = `<section class="perception-board perception-settings-list"${activeSummaryState ? ` data-filter-state="${esc(activeSummaryState)}"` : ""} aria-label="感知设置">${boardSpecs.map((spec, index) => {
       const rows = boardRows(spec.id);
       const live = rows.filter(item => item.state === "ready").length;
       const standby = rows.filter(item => item.state === "standby").length;
-      const count = spec.id === "environment" ? Math.max(rows.length, 4) : Math.max(rows.length, 1);
-      return `<article class="perception-board-card is-${spec.tone}" data-perception-board="${esc(spec.id)}">
-        <header id="perception-board-toggle-${spec.id}" class="perception-board-head"
-          aria-label="${esc(spec.title)}：${count} 个条目，${live} 项实况在线">
-          <span class="perception-board-icon">${icon(spec.icon)}</span>
-          <span class="perception-board-title">
-            <strong><span class="perception-board-index">0${index + 1}</span>${esc(spec.title)}</strong>
-            <small>${live} 项实况在线${standby ? ` · ${standby} 项待命` : ""} · 共 ${count} 项可配置</small>
-          </span>
+      const count = rows.length;
+      const listOpen = spec.id === "environment"
+        ? `<ul class="perception-bento-list is-atmosphere">`
+        : `<ul class="perception-bento-list" data-bento-count="${count}">`;
+      return `<article class="perception-settings-group" data-perception-board="${esc(spec.id)}" aria-labelledby="perception-board-toggle-${spec.id}">
+        <header class="perception-settings-heading" aria-label="${esc(spec.title)}：${count} 个条目，${live} 项实况在线">
+          <div class="perception-heading-title">
+            <span class="perception-board-index" aria-hidden="true">0${index + 1}</span>
+            <h2 id="perception-board-toggle-${spec.id}">${esc(spec.title)}</h2>
+            <small class="perception-heading-meta">${live} 项在线${standby ? ` · ${standby} 项待命` : ""} · 共 ${count} 项</small>
+          </div>
           <button type="button" class="perception-board-open" ${destinationAttrs(spec.tab, spec.modelTab)} aria-label="打开${esc(spec.title)}分区配置">
             <span>分区设置</span>${icon("chevron-right")}
           </button>
         </header>
-        <div class="perception-board-body">${boardBodyMarkup(spec)}</div>
+        ${listOpen}${rows.map(settingsRow).join("")}</ul>
       </article>`;
     }).join("")}</section>
-    <p class="perception-board-hint">点击任意感知条目卡片，可在下方单独查看该项的当前内容与设置；点击卡片右上角「分区设置」可切换整组配置。</p>`;
-    root.innerHTML = `${barMarkup}${!selectedWindowRole()?'<p class="memory-notice">未选择私聊窗口；当前显示角色配置，窗口感知与撤回记录需选择当前角色的私聊窗口后查看。</p>':""}${boardMarkup}`;
+    <p class="perception-board-hint">点击任意感知卡片可在下方单独查看该项的当前内容与设置；点击分区右侧「分区设置」可展开整组配置。</p>`;
+    const nextRootHtml = `${barMarkup}${!selectedWindowRole()?'<p class="memory-notice">未选择私聊窗口；当前显示角色配置，窗口感知与撤回记录需选择当前角色的私聊窗口后查看。</p>':""}${boardMarkup}`;
+    const canSkipRootWrite = nextRootHtml === lastRenderedRootHtml && root.dataset?.perceptionRendered === "1";
+    if (!canSkipRootWrite) {
+      root.innerHTML = nextRootHtml;
+      lastRenderedRootHtml = nextRootHtml;
+      if (root.dataset) root.dataset.perceptionRendered = "1";
+    }
     syncSelection();
     if (activePreviewItemId) preview(activePreviewItemId);
     if (balanceSource) renderBalanceSource();
@@ -1563,7 +1849,7 @@ window.CompanionPerceptionOverviewPage = (() => {
     if (mihomePanel) mihomePanel.hidden = !mihomeEnabled;
     const mihomeWorkspace = page?.querySelector("#mihomeStatusWorkspace");
     if (mihomeWorkspace) mihomeWorkspace.innerHTML = mihomeEnabled
-      ? `<p class="perception-mihome-note">${mihomeStatus.snapshot_at ? `设备目录最近同步 ${esc(mihomeStatus.snapshot_at)}。` : "当前展示米家扩展缓存的设备目录状态。"} 状态未知时不会调用设备接口补采。</p>${configuredDevices.length
+      ? `<p class="perception-mihome-note">${mihomeStatus.snapshot_at ? `设备目录最近同步 <time title="${esc(mihomeStatus.snapshot_at)}">${esc(formatLocalTimestamp(mihomeStatus.snapshot_at))}</time>。` : "当前展示米家扩展缓存的设备目录状态。"} 状态未知时不会调用设备接口补采。</p>${configuredDevices.length
         ? `<ul>${configuredDevices.map(item => `<li class="perception-mihome-device"><span><strong>${esc(item.name || item.aliases?.[0] || "未命名设备")}</strong><small>${esc((item.aliases || []).join("、") || "未设置别名")}</small></span><b class="state-${item.online === true ? "online" : item.online === false ? "offline" : "unknown"}">${item.online === true ? "在线" : item.online === false ? "离线" : "未核实"}</b></li>`).join("")}</ul>`
         : `<p class="memory-notice" role="status">只读状态已启用，暂时没有已映射设备。</p>`}` : "";
     const recallWorkspace = page?.querySelector("#perceptionRecallWorkspace");
@@ -1581,13 +1867,18 @@ window.CompanionPerceptionOverviewPage = (() => {
         const detail = typeof item === "string" ? "本轮上下文材料" : item.detail || item.source || "本轮上下文材料";
         return `<li><strong>${esc(label)}</strong><span>${esc(detail)}</span></li>`;
       }).join("")}</ul>` : "";
-    if (focusedId) root.querySelector(`#${focusedId}`)?.focus?.({preventScroll:true});
-    window.lucide?.createIcons({attrs:{"aria-hidden":"true"}});
+    if (focusedId && !canSkipRootWrite) root.querySelector(`#${focusedId}`)?.focus?.({preventScroll:true});
+    if (window.lucide?.createIcons) {
+      if (!canSkipRootWrite) window.lucide.createIcons({root, attrs:{"aria-hidden":"true"}});
+      if (balanceWorkspace && balanceExpanded) window.lucide.createIcons({root:balanceWorkspace, attrs:{"aria-hidden":"true"}});
+      if (previewPanel && activePreviewItemId) window.lucide.createIcons({root:previewPanel, attrs:{"aria-hidden":"true"}});
+    }
     lastDay = ""; updateClock();
   }
   async function refreshMaterialPool(ticket = generation) {
     if (!validRoot(ticket)) return;
-    materialPoolState = "loading"; materialPoolError = ""; render();
+    materialPoolError = "";
+    beginRefresh("materialPool", materialPoolState, () => { materialPoolState = "loading"; });
     try {
       const base = product.role?.()?.perception_native_api;
       if (typeof base !== "string" || !base) throw new Error("material_pool_route_missing");
@@ -1602,12 +1893,14 @@ window.CompanionPerceptionOverviewPage = (() => {
       materialPool = null; materialPoolState = "error";
       materialPoolError = error?.message && error.message !== error.code ? String(error.message).slice(0,180) : "资讯池暂不可读";
       forgetOverview("materialPool", "materialPoolState");
+    } finally {
+      if (validRoot(ticket)) { refreshing.materialPool = false; scheduleRender(); }
     }
-    render();
   }
   async function refreshHuaweiHealth(ticket = generation) {
     if (!validRoot(ticket)) return;
-    huaweiHealthState = "loading"; huaweiHealthError = ""; render();
+    huaweiHealthError = "";
+    beginRefresh("huaweiHealth", huaweiHealthState, () => { huaweiHealthState = "loading"; });
     try {
       const value = product.unwrap(await product.request("GET", "huawei-health/status", null, {timeoutMs:15000}));
       if (!validRoot(ticket)) return;
@@ -1619,12 +1912,15 @@ window.CompanionPerceptionOverviewPage = (() => {
       huaweiHealth = null; huaweiHealthState = "error";
       huaweiHealthError = error?.message && error.message !== error.code ? String(error.message).slice(0, 180) : "运动健康状态暂不可读";
       forgetOverview("huaweiHealth", "huaweiHealthState");
+    } finally {
+      if (validRoot(ticket)) { refreshing.huaweiHealth = false; scheduleRender(); }
     }
-    render();
   }
   async function refreshModel(ticket = generation) {
     if (!validRoot(ticket)) return;
-    modelState = "loading"; render();
+    beginRefresh("model", modelState, () => { modelState = "loading"; });
+    let needVoiceFallback = true;
+    let needImageFallback = true;
     try {
       const endpoint = product.role()?.model_api;
       if (typeof endpoint !== "string" || !endpoint) throw new Error("missing model route");
@@ -1633,16 +1929,34 @@ window.CompanionPerceptionOverviewPage = (() => {
       if (!validRoot(ticket)) return;
       if (!Array.isArray(value.tasks) || !Array.isArray(value.providers)) throw new Error("invalid model route");
       modelStatus = value; modelState = "ready"; rememberOverview("modelStatus", value, "modelState", "ready");
+      const embeddedVoice = value.voice_projection;
+      if (embeddedVoice && Array.isArray(embeddedVoice.languages) && Array.isArray(embeddedVoice.providers)) {
+        voiceStatus = embeddedVoice; voiceState = "ready"; refreshing.voice = false;
+        rememberOverview("voiceStatus", embeddedVoice, "voiceState", "ready");
+        needVoiceFallback = false;
+      }
+      const embeddedImage = value.image_projection;
+      if (embeddedImage && Array.isArray(embeddedImage.actions)) {
+        imageStatus = embeddedImage; imageState = "ready"; refreshing.image = false;
+        rememberOverview("imageStatus", embeddedImage, "imageState", "ready");
+        needImageFallback = false;
+      }
     } catch (_) {
       if (!validRoot(ticket)) return;
       modelStatus = null; modelState = "error";
       forgetOverview("modelStatus", "modelState");
+    } finally {
+      if (validRoot(ticket)) {
+        refreshing.model = false;
+        scheduleRender();
+        if (needVoiceFallback) void refreshVoice(ticket);
+        if (needImageFallback) void refreshImage(ticket);
+      }
     }
-    render();
   }
   async function refreshVoice(ticket = generation) {
     if (!validRoot(ticket)) return;
-    voiceState = "loading"; render();
+    beginRefresh("voice", voiceState, () => { voiceState = "loading"; });
     try {
       const endpoint = product.role()?.model_api;
       if (typeof endpoint !== "string" || !endpoint) throw new Error("missing voice route");
@@ -1654,12 +1968,13 @@ window.CompanionPerceptionOverviewPage = (() => {
       if (!validRoot(ticket)) return;
       voiceStatus = null; voiceState = "error";
       forgetOverview("voiceStatus", "voiceState");
+    } finally {
+      if (validRoot(ticket)) { refreshing.voice = false; scheduleRender(); }
     }
-    render();
   }
   async function refreshImage(ticket = generation) {
     if (!validRoot(ticket)) return;
-    imageState = "loading"; render();
+    beginRefresh("image", imageState, () => { imageState = "loading"; });
     try {
       const endpoint = product.role()?.model_api;
       if (typeof endpoint !== "string" || !endpoint) throw new Error("missing image route");
@@ -1671,12 +1986,13 @@ window.CompanionPerceptionOverviewPage = (() => {
       if (!validRoot(ticket)) return;
       imageStatus = null; imageState = "error";
       forgetOverview("imageStatus", "imageState");
+    } finally {
+      if (validRoot(ticket)) { refreshing.image = false; scheduleRender(); }
     }
-    render();
   }
   async function refreshSemanticStatus(ticket = generation) {
     if (!validRoot(ticket)) return;
-    semanticState = "loading"; render();
+    beginRefresh("semantic", semanticState, () => { semanticState = "loading"; });
     try {
       const bridge = product.bridgeNow?.() || await product.bridgeFor();
       const selected=product.roleSelection?.();
@@ -1689,14 +2005,15 @@ window.CompanionPerceptionOverviewPage = (() => {
       if (!validRoot(ticket)) return;
       semanticStatus = null; semanticState = "error";
       forgetOverview("semanticStatus", "semanticState");
+    } finally {
+      if (validRoot(ticket)) { refreshing.semantic = false; scheduleRender(); }
     }
-    render();
   }
   async function refreshRecalls(ticket = generation) {
     if (!validRoot(ticket)) return;
     const role=selectedWindowRole();
-    if(!role){recallStatus=null;recallState="window_required";recallError="";forgetOverview("recallStatus","recallState");render();return;}
-    recallState = "loading"; render();
+    if(!role){recallStatus=null;recallState="window_required";recallError="";refreshing.recall=false;forgetOverview("recallStatus","recallState");scheduleRender();return;}
+    beginRefresh("recall", recallState, () => { recallState = "loading"; });
     try {
       const replyApi = role.reply_api;
       if (typeof replyApi !== "string" || !replyApi) throw new Error("recall_scope_denied");
@@ -1724,53 +2041,65 @@ window.CompanionPerceptionOverviewPage = (() => {
         recallError = code;
         forgetOverview("recallStatus", "recallState");
       }
+    } finally {
+      if (validRoot(ticket)) { refreshing.recall = false; scheduleRender(); }
     }
-    render();
+  }
+  function applyMihomeValue(value) {
+    const reality = value?.extensions?.reality;
+    const settings = reality?.settings;
+    const mihome = reality?.management?.mihome;
+    if (!settings || !mihome || mihome.available === false || !Array.isArray(mihome.devices)
+        || typeof mihome.tool_settings?.enable_readonly_tool !== "boolean") {
+      throw new Error("invalid native MiHome status");
+    }
+    if (settings.enabled === false || settings.mihome?.enabled === false
+        || !mihome.tool_settings.enable_readonly_tool) {
+      mihomeStatus = null; mihomeState = "disabled"; forgetOverview("mihomeStatus", "mihomeState");
+      return;
+    }
+    mihomeStatus = {
+      enabled:true,
+      snapshot_at:typeof mihome.snapshot_at === "string" ? mihome.snapshot_at : "",
+      devices:mihome.devices.filter(item => item?.configured === true || item?.aliases?.length)
+        .map(item => ({
+          configured:true,
+          name:typeof item.name === "string" ? item.name.slice(0, 160) : "",
+          aliases:Array.isArray(item.aliases)
+            ? item.aliases.filter(alias => typeof alias === "string").slice(0, 20).map(alias => alias.slice(0, 120)) : [],
+          online:item.online === true ? true : item.online === false ? false : null,
+        })),
+    };
+    mihomeState = "ready";
+    rememberOverview("mihomeStatus", mihomeStatus, "mihomeState", "ready");
   }
   async function refreshMihome(ticket = generation) {
     if (!validRoot(ticket)) return;
-    mihomeState = "loading"; render();
+    refreshing.mihome = true;
+    if (mihomeState !== "ready" && mihomeState !== "disabled" && mihomeState !== "loading") {
+      mihomeState = "loading";
+      scheduleRender();
+    }
     try {
-      const bridge = product.bridgeNow?.() || await product.bridgeFor();
-      const value = product.unwrap(await bridge.apiGet("extensions", {}));
+      const extPanel = window.CompanionNativeExtensionPanel;
+      const raw = extPanel && typeof extPanel.fetchExtensions === "function"
+        ? await extPanel.fetchExtensions()
+        : await (product.bridgeNow?.() || await product.bridgeFor()).apiGet("extensions", {});
+      const value = product.unwrap(raw);
       if (!validRoot(ticket)) return;
-      const reality = value?.extensions?.reality;
-      const settings = reality?.settings;
-      const mihome = reality?.management?.mihome;
-      if (!settings || !mihome || mihome.available === false || !Array.isArray(mihome.devices)
-          || typeof mihome.tool_settings?.enable_readonly_tool !== "boolean")
-        throw new Error("invalid native MiHome status");
-      if (settings.enabled === false || settings.mihome?.enabled === false
-          || !mihome.tool_settings.enable_readonly_tool) {
-        mihomeStatus = null; mihomeState = "disabled"; forgetOverview("mihomeStatus", "mihomeState");
-        render();
-        return;
-      }
-      mihomeStatus = {
-        enabled:true,
-        snapshot_at:typeof mihome.snapshot_at === "string" ? mihome.snapshot_at : "",
-        devices:mihome.devices.filter(item => item?.configured === true || item?.aliases?.length)
-          .map(item => ({
-            configured:true,
-            name:typeof item.name === "string" ? item.name.slice(0, 160) : "",
-            aliases:Array.isArray(item.aliases)
-              ? item.aliases.filter(alias => typeof alias === "string").slice(0, 20).map(alias => alias.slice(0, 120)) : [],
-            online:item.online === true ? true : item.online === false ? false : null,
-          })),
-      };
-      mihomeState = "ready";
-      rememberOverview("mihomeStatus", mihomeStatus, "mihomeState", "ready");
+      applyMihomeValue(value);
     } catch (_) {
       if (!validRoot(ticket)) return;
       mihomeStatus = null; mihomeState = "unavailable";
       forgetOverview("mihomeStatus", "mihomeState");
+    } finally {
+      if (validRoot(ticket)) { refreshing.mihome = false; scheduleRender(); }
     }
-    render();
   }
   async function refreshRuntime(ticket = generation) {
     if (!validRoot(ticket)) return;
     const windowRole=selectedWindowRole(), role=windowRole || product.role();
-    runtimeState = "loading"; render();
+    beginRefresh("runtime", runtimeState, () => { runtimeState = "loading"; });
     try {
       const endpoint = role?.perception_native_api;
       if (typeof endpoint !== "string" || !endpoint) throw new Error("missing perception runtime route");
@@ -1785,8 +2114,9 @@ window.CompanionPerceptionOverviewPage = (() => {
       if (!validRoot(ticket)) return;
       runtimeSnapshot = null; runtimeState = "error";
       forgetOverview("runtimeSnapshot", "runtimeState");
+    } finally {
+      if (validRoot(ticket)) { refreshing.runtime = false; scheduleRender(); }
     }
-    render();
   }
   async function requestCurrentBalance(ticket) {
     const endpoint = product.role()?.model_api;
@@ -1807,7 +2137,9 @@ window.CompanionPerceptionOverviewPage = (() => {
   async function refreshCurrentBalance(ticket = generation) {
     if (!validRoot(ticket)) return;
     if (balanceStatusLoading) {balanceStatusRefreshQueued = true; return;}
-    balanceStatusLoading = true; balanceStatusError = ""; render();
+    const hadBalance = Boolean(balanceStatus);
+    balanceStatusLoading = true; balanceStatusError = "";
+    if (!hadBalance) scheduleRender();
     try {
       const status = await requestCurrentBalance(ticket);
       if (!validRoot(ticket) || !status) return;
@@ -1821,7 +2153,7 @@ window.CompanionPerceptionOverviewPage = (() => {
       if (validRoot(ticket)) {
         balanceStatusLoading = false;
         rememberBalanceCache();
-        render();
+        scheduleRender();
         if (balanceStatusRefreshQueued) {
           balanceStatusRefreshQueued = false;
           void refreshCurrentBalance(ticket);
@@ -1831,7 +2163,9 @@ window.CompanionPerceptionOverviewPage = (() => {
   }
   async function readBalanceConfig(ticket = generation) {
     if (!validRoot(ticket) || balanceConfigLoading || balanceSaving || balanceTesting) return;
-    balanceConfigLoading = true; balanceError = ""; balanceMessage = ""; render();
+    const hadConfig = Boolean(balanceConfig);
+    balanceConfigLoading = true; balanceError = ""; balanceMessage = "";
+    if (!hadConfig) scheduleRender();
     try {
       const bridge = product.bridgeNow?.() || (product.bridgeFor ? await product.bridgeFor() : window.AstrBotPluginPage);
       if (!bridge?.apiGet) throw new Error("页面连接尚未就绪，请稍后重试。");
@@ -1850,7 +2184,7 @@ window.CompanionPerceptionOverviewPage = (() => {
       clearBalanceResult();
       balanceError = error.message || "余额数据源配置暂不可读。";
     } finally {
-      if (validRoot(ticket)) {balanceConfigLoading = false; render();}
+      if (validRoot(ticket)) {balanceConfigLoading = false; scheduleRender();}
     }
   }
   async function saveBalanceConfig(event) {
@@ -1880,6 +2214,8 @@ window.CompanionPerceptionOverviewPage = (() => {
       balanceMessage = clear ? "已移除本页数据源；环境变量数据源仍可继续使用。" : "已保存并立即生效。";
       balanceDraft = emptyBalanceDraft(balanceConfig);
       clearBalanceResult(); balanceTestError = "";
+      product.invalidateGetCache?.();
+      invalidateCache();
       void refreshCurrentBalance(ticket);
     } catch (error) {
       if (!validRoot(ticket)) return;
@@ -1983,6 +2319,47 @@ window.CompanionPerceptionOverviewPage = (() => {
       || !balanceDraftTestable(balanceDraft);
     if (hadDraftObservation) render({balanceSource:false});
   }
+  function previewClick(event) {
+    if (event.target?.closest?.("[data-preview-traces-toggle]")) {
+      tracesDrawerOpen = !tracesDrawerOpen;
+      if (!tracesDrawerOpen) tracesShowAll = false;
+      else if (materialPool?.compact === true && !refreshing.materialPool) void refreshMaterialPool(generation);
+      render({balanceSource:false});
+      previewPanel?.querySelector?.("[data-preview-traces-toggle]")?.focus?.({preventScroll:true});
+      return;
+    }
+    if (event.target?.closest?.("[data-preview-traces-all]")) {
+      tracesShowAll = !tracesShowAll;
+      if (tracesShowAll && materialPool?.compact === true && !refreshing.materialPool) void refreshMaterialPool(generation);
+      render({balanceSource:false});
+      previewPanel?.querySelector?.("[data-preview-traces-all]")?.focus?.({preventScroll:true});
+      return;
+    }
+    const itemKey = event.target?.closest?.("[data-preview-item-toggle]")?.dataset?.previewItemToggle || "";
+    if (itemKey) {
+      if (expandedPreviewItems.has(itemKey)) expandedPreviewItems.delete(itemKey);
+      else {
+        expandedPreviewItems.add(itemKey);
+        if ((itemKey.startsWith("ext:") || itemKey.startsWith("trace:"))
+            && materialPool?.compact === true && !refreshing.materialPool) {
+          void refreshMaterialPool(generation);
+        }
+      }
+      render({balanceSource:false});
+      const safeKey = itemKey.replace(/\\/g, "\\\\").replace(/"/g, '\\"');
+      previewPanel?.querySelector?.(`[data-preview-item-toggle="${safeKey}"]`)?.focus?.({preventScroll:true});
+      return;
+    }
+    const toggle = event.target?.closest?.("[data-preview-list-toggle]");
+    if (!toggle) return;
+    const key = toggle.dataset?.previewListToggle || "";
+    if (!key) return;
+    if (expandedPreviewLists.has(key)) expandedPreviewLists.delete(key);
+    else expandedPreviewLists.add(key);
+    render({balanceSource:false});
+    const updated = previewPanel?.querySelector?.(`[data-preview-list-toggle="${key}"]`);
+    updated?.focus?.({preventScroll:true});
+  }
   function click(event) {
     const restore = event.target.closest("[data-balance-restore-default]");
     const load = event.target.closest("[data-balance-load-preset]");
@@ -2010,7 +2387,7 @@ window.CompanionPerceptionOverviewPage = (() => {
     const summaryButton = event.target.closest("[data-summary-state]");
     if (summaryButton) {
       const nextState = summaryButton.dataset?.summaryState || "";
-      activeSummaryState = activeSummaryState === nextState ? "" : nextState;
+      activeSummaryState = (!nextState || nextState === "all" || activeSummaryState === nextState) ? "" : nextState;
       render({balanceSource:false});
       return;
     }
@@ -2028,23 +2405,29 @@ window.CompanionPerceptionOverviewPage = (() => {
         activeSummaryState = "";
         render({balanceSource:false});
       }
-      window.CompanionPerceptionTabs?.activate?.(gotoButton.dataset.boardGoto, {
+      const activateOptions = {
         focus:true, scroll:true, modelTab:gotoButton.dataset.boardModelTab || "",
         single:gotoButton.dataset.boardSingle === "true",
         itemId:gotoButton.dataset.perceptionItem || "",
         itemTitle:gotoButton.dataset.itemTitle || "",
-      });
+      };
+      if (gotoButton.dataset.boardGroup) activateOptions.itemGroup = gotoButton.dataset.boardGroup;
+      window.CompanionPerceptionTabs?.activate?.(gotoButton.dataset.boardGoto, activateOptions);
       return;
     }
     if (event.target.closest("[data-balance-reload]")) {readBalanceConfig(generation); return;}
     if (event.target.closest("[data-balance-refresh]")) {void refreshCurrentBalance(generation); return;}
     if (!event.target.closest("[data-context-refresh]")) return;
-    window.CompanionNativePerceptionPage?.refresh?.();
+    product.invalidateGetCache?.();
+    window.CompanionNativeExtensionPanel?.invalidateExtensionsCache?.();
+    invalidateCache();
     const ticket = generation;
-    refreshModel(ticket); refreshRuntime(ticket); refreshVoice(ticket); refreshImage(ticket);
-    refreshSemanticStatus(ticket); refreshRecalls(ticket); refreshMihome(ticket); refreshHuaweiHealth(ticket); refreshMaterialPool(ticket);
-    void refreshCurrentBalance(ticket);
-    if (!balanceConfig || balanceDraftIsCurrent()) void readBalanceConfig(ticket);
+    if (dashboardSummaryRoute(selectedWindowRole() || product.role())) {
+      void refreshDashboardSummary(ticket, {force: true});
+      return;
+    }
+    window.CompanionNativePerceptionPage?.refresh?.();
+    refreshAllLegacy(ticket);
   }
   function change(event) {
     const preset = event.target.closest("[data-balance-preset]");
@@ -2058,10 +2441,359 @@ window.CompanionPerceptionOverviewPage = (() => {
     }
   }
 
+  function dashboardSummaryRoute(role) {
+    try {
+      const explicit = role?.perception_dashboard_summary_api;
+      if (typeof explicit === "string" && explicit) {
+        const route = product.relative(explicit);
+        return unsupportedSummaryRoutes.has(route) ? "" : route;
+      }
+      const base = role?.perception_native_api;
+      if (typeof product.hosted === "function" && product.hosted() && typeof base === "string" && base) {
+        const route = product.relative(base).replace(/\/$/, "") + "/dashboard-summary";
+        return unsupportedSummaryRoutes.has(route) ? "" : route;
+      }
+    } catch (_) {}
+    return "";
+  }
+  function buildNativeSnapshotFallback(raw) {
+    if (!raw || typeof raw !== "object" || !raw.environment || !raw.model) return null;
+    const envSettings = raw.environment.settings || {};
+    const modelSettings = raw.model.settings || {};
+    const windowSelected = !!selectedWindowRole();
+    const contactStatus = windowSelected ? raw.contact || {} : {};
+    const contact = contactStatus.settings || {};
+    const newsRaw = raw.news || {};
+    let locationName = "";
+    try { locationName = JSON.parse(envSettings.planning_weather_location || "{}").name || ""; } catch (_) {}
+    return {
+      ready: true,
+      windowRequired: !windowSelected,
+      environment: {
+        weatherReady: !!raw.environment.sources?.weather_ready,
+        alertsReady: !!raw.environment.sources?.alerts_ready,
+        locationName,
+        weatherEnabled: envSettings.planning_weather_enabled === true,
+        timezone: envSettings.planning_timezone || "",
+      },
+      model: {
+        calendarEnabled: modelSettings.calendar_enabled === true,
+        timezone: modelSettings.calendar_timezone || "",
+        healthEnabled: modelSettings.health_enabled === true,
+        lunarEnabled: modelSettings.lunar_enabled === true,
+        solarTermsEnabled: modelSettings.automatic_solar_terms_enabled === true,
+        almanacEnabled: modelSettings.almanac_enabled === true,
+        platformEnabled: modelSettings.platform_enabled === true,
+        routeEnabled: modelSettings.model_route_enabled === true,
+        modalitiesEnabled: modelSettings.configured_modalities_enabled === true,
+        screenContextEnabled: modelSettings.screen_context_enabled !== false,
+      },
+      contact: windowSelected ? {
+        dateCheckinEnabled: contact.date_checkin_enabled === true,
+        dates: typeof contactStatus.dates === "string" ? contactStatus.dates
+          : typeof contact.important_dates === "string" ? contact.important_dates : "[]",
+        lookaheadDays: Number.isInteger(contactStatus.lookaheadDays) ? contactStatus.lookaheadDays
+          : Number.isInteger(contact.important_date_lookahead_days) ? contact.important_date_lookahead_days : 0,
+        lookahead_days: Number.isInteger(contactStatus.lookahead_days) ? contactStatus.lookahead_days
+          : Number.isInteger(contactStatus.lookaheadDays) ? contactStatus.lookaheadDays
+          : Number.isInteger(contact.important_date_lookahead_days) ? contact.important_date_lookahead_days : 0,
+        configured_count: Number.isInteger(contactStatus.configured_count) ? contactStatus.configured_count : null,
+        configured_items: Array.isArray(contactStatus.configured_items) ? contactStatus.configured_items : null,
+        next_upcoming: contactStatus.next_upcoming && typeof contactStatus.next_upcoming === "object"
+          ? contactStatus.next_upcoming : null,
+        timezone: contact.quiet_timezone || "",
+        balanceAwarenessEnabled: contact.balance_awareness_enabled === true,
+        automaticAllowed: contactStatus.effective?.automatic_allowed === true,
+      } : {},
+      news: windowSelected ? {
+        ready: !!newsRaw.source?.ready,
+        assembled: !!(newsRaw.source?.assembled ?? newsRaw.source?.ready),
+        label: newsRaw.source?.label || "",
+        sourceKind: newsRaw.source?.kind || contact.news_source_kind || "",
+        networkStatus: newsRaw.diagnostic?.network_status || "not_checked",
+        itemCount: Number(newsRaw.diagnostic?.item_count) || 0,
+        feedItems: Array.isArray(newsRaw.diagnostic?.items) ? newsRaw.diagnostic.items.slice(0, 32) : [],
+        explorationEnabled: contact.web_exploration_enabled === true,
+        explorationInterests: contact.web_exploration_interests || "",
+        explorationIntervalHours: contact.web_exploration_min_interval_hours ?? null,
+        explorationResultCount: contact.web_exploration_result_count ?? null,
+        explorationSearchReady: typeof newsRaw.exploration?.search_ready === "boolean" ? newsRaw.exploration.search_ready : null,
+        explorationSearchLabel: newsRaw.exploration?.search_label || "",
+        explorationNoteCount: Number(newsRaw.exploration?.note_count) || 0,
+        externalSelfLinkEnabled: contact.external_event_self_link_enabled === true,
+        lastAttemptAt: newsRaw.diagnostic?.last_attempt_at || "",
+        lastCheckedAt: newsRaw.diagnostic?.last_checked_at || "",
+        lastSuccessAt: newsRaw.diagnostic?.last_success_at || newsRaw.diagnostic?.last_checked_at || "",
+        failureCode: newsRaw.diagnostic?.failure?.code || "",
+        failureMessage: newsRaw.diagnostic?.failure?.message || "",
+      } : {},
+    };
+  }
+  function applyDashboardSummary(value, ticket) {
+    if (!validRoot(ticket)) return;
+    const role = selectedWindowRole() || product.role();
+    const errs = value.errors && typeof value.errors === "object" ? value.errors : {};
+
+    if (value.native_perception && typeof value.native_perception === "object") {
+      let nativePath = "";
+      try {
+        if (typeof role?.perception_native_api === "string" && role.perception_native_api) {
+          nativePath = product.relative(role.perception_native_api);
+        }
+      } catch (_) {}
+      const hydrated = window.CompanionNativePerceptionPage?.hydrate?.(value.native_perception, nativePath);
+      const nextSnap = hydrated?.ready === true ? hydrated : buildNativeSnapshotFallback(value.native_perception);
+      if (nextSnap?.ready === true) {
+        snapshot = roleSnapshot(nextSnap);
+        rememberOverview("snapshot", snapshot);
+      }
+    }
+
+    const rt = value.runtime;
+    if (rt && typeof rt === "object" && rt.weather
+        && (!selectedWindowRole() || (rt.screen && rt.reality && rt.calendar))) {
+      runtimeSnapshot = rt; runtimeState = "ready";
+      rememberOverview("runtimeSnapshot", rt, "runtimeState", "ready");
+    } else if (errs.runtime) {
+      runtimeSnapshot = null; runtimeState = "error";
+      forgetOverview("runtimeSnapshot", "runtimeState");
+    }
+
+    const mv = value.model;
+    if (mv && Array.isArray(mv.tasks) && Array.isArray(mv.providers)) {
+      modelStatus = mv; modelState = "ready";
+      rememberOverview("modelStatus", mv, "modelState", "ready");
+      const embeddedVoice = mv.voice_projection;
+      if (embeddedVoice && Array.isArray(embeddedVoice.languages) && Array.isArray(embeddedVoice.providers)) {
+        voiceStatus = embeddedVoice; voiceState = "ready";
+        rememberOverview("voiceStatus", embeddedVoice, "voiceState", "ready");
+      } else {
+        voiceStatus = null; voiceState = "error"; forgetOverview("voiceStatus", "voiceState");
+      }
+      const embeddedImage = mv.image_projection;
+      if (embeddedImage && Array.isArray(embeddedImage.actions)) {
+        imageStatus = embeddedImage; imageState = "ready";
+        rememberOverview("imageStatus", embeddedImage, "imageState", "ready");
+      } else {
+        imageStatus = null; imageState = "error"; forgetOverview("imageStatus", "imageState");
+      }
+    } else if (errs.model) {
+      modelStatus = null; modelState = "error"; forgetOverview("modelStatus", "modelState");
+      voiceStatus = null; voiceState = "error"; forgetOverview("voiceStatus", "voiceState");
+      imageStatus = null; imageState = "error"; forgetOverview("imageStatus", "imageState");
+    }
+
+    if (value.semantic && typeof value.semantic === "object") {
+      semanticStatus = value.semantic; semanticState = "ready";
+      rememberOverview("semanticStatus", value.semantic, "semanticState", "ready");
+    } else if (errs.semantic) {
+      semanticStatus = null; semanticState = "error";
+      forgetOverview("semanticStatus", "semanticState");
+    } else {
+      semanticStatus = null; semanticState = "ready";
+      rememberOverview("semanticStatus", null, "semanticState", "ready");
+    }
+
+    if (value.extensions && typeof value.extensions === "object") {
+      try {
+        applyMihomeValue(value.extensions);
+      } catch (_) {
+        mihomeStatus = null; mihomeState = "unavailable";
+        forgetOverview("mihomeStatus", "mihomeState");
+      }
+    } else {
+      mihomeStatus = null; mihomeState = "unavailable";
+      forgetOverview("mihomeStatus", "mihomeState");
+    }
+
+    if (value.huawei_health && typeof value.huawei_health === "object") {
+      huaweiHealth = value.huawei_health; huaweiHealthState = "ready"; huaweiHealthError = "";
+      rememberOverview("huaweiHealth", value.huawei_health, "huaweiHealthState", "ready");
+    } else if (errs.huawei_health) {
+      huaweiHealth = null; huaweiHealthState = "error";
+      huaweiHealthError = "运动健康状态暂不可读";
+      forgetOverview("huaweiHealth", "huaweiHealthState");
+    }
+
+    if (value.materials && typeof value.materials === "object") {
+      materialPool = value.materials; materialPoolState = "ready"; materialPoolError = "";
+      rememberOverview("materialPool", value.materials, "materialPoolState", "ready");
+    } else if (errs.materials) {
+      materialPool = null; materialPoolState = "error";
+      materialPoolError = "资讯池暂不可读";
+      forgetOverview("materialPool", "materialPoolState");
+    }
+
+    const bc = value.balance_config;
+    if (bc?.service_balance && bc?.edit_tokens?.balance) {
+      balanceConfig = bc.service_balance;
+      balanceConfig.edit_token = bc.edit_tokens.balance;
+      if ((balanceResultConfigToken && balanceResultConfigToken !== balanceConfig.edit_token)
+          || (balanceResultConfigKey && balanceResultConfigKey !== balanceConfigKey(balanceConfig))) clearBalanceResult();
+      if (!balanceDraft) balanceDraft = emptyBalanceDraft(balanceConfig);
+      balanceError = "";
+    } else if (errs.balance_config) {
+      balanceConfig = null; balanceDraft = null;
+      clearBalanceResult();
+      balanceError = "余额数据源配置暂不可读。";
+    }
+
+    const bs = value.balance_status;
+    if (bs && typeof bs === "object") {
+      const safeBs = safeBalanceStatus(bs);
+      if (safeBs) {
+        balanceStatus = safeBs;
+        balanceStatusError = balanceStatusMessage(safeBs);
+      }
+    } else if (errs.balance_status) {
+      balanceStatus = unavailableBalanceStatus();
+      balanceStatusError = "余额读取失败，请检查数据源配置。";
+    }
+    rememberBalanceCache();
+
+    if (!selectedWindowRole()) {
+      recallStatus = null; recallState = "window_required"; recallError = "";
+      forgetOverview("recallStatus", "recallState");
+    } else if (value.recalls && Array.isArray(value.recalls.entries)) {
+      recallStatus = value.recalls; recallState = "ready"; recallError = "";
+      rememberOverview("recallStatus", value.recalls, "recallState", "ready");
+    } else if (errs.recalls) {
+      const code = String(errs.recalls || "recall_request_failed");
+      if (code === "recall_transcribe_disabled") {
+        recallStatus = {enabled: false, entries: []}; recallState = "ready"; recallError = "";
+        rememberOverview("recallStatus", recallStatus, "recallState", "ready");
+      } else {
+        recallStatus = null; recallState = "error"; recallError = code;
+        forgetOverview("recallStatus", "recallState");
+      }
+    }
+
+    const entry = overviewCacheEntry();
+    entry.fetchedAt = Date.now();
+    entry.hasSummary = true;
+    entry.mutationEpoch = product.getMutationEpoch?.() || 0;
+  }
+  function refreshAllLegacy(ticket = generation) {
+    if (!validRoot(ticket)) return;
+    if (!snapshot?.ready && typeof window.CompanionNativePerceptionPage?.refresh === "function") {
+      window.CompanionNativePerceptionPage.refresh();
+    }
+    refreshModel(ticket); refreshRuntime(ticket);
+    refreshSemanticStatus(ticket); refreshRecalls(ticket); refreshMihome(ticket);
+    refreshHuaweiHealth(ticket); refreshMaterialPool(ticket); readBalanceConfig(ticket);
+    void refreshCurrentBalance(ticket);
+  }
+  async function refreshDashboardSummary(ticket = generation, {force = false} = {}) {
+    if (!validRoot(ticket)) return false;
+    const windowRole = selectedWindowRole(), role = windowRole || product.role();
+    const route = dashboardSummaryRoute(role);
+    if (!route) {
+      refreshAllLegacy(ticket);
+      return false;
+    }
+    for (const key of Object.keys(refreshing)) refreshing[key] = true;
+    balanceStatusLoading = true;
+    balanceConfigLoading = !balanceConfig;
+    try {
+      const query = {
+        scope: windowRole ? "window" : "role",
+        layer: windowRole ? "window" : "role",
+        ...(force ? {refresh: "1"} : {}),
+      };
+      const raw = await product.request("GET", route, query, {timeoutMs: 15000, bypassCache: force});
+      const value = product.unwrap(raw);
+      if (!validRoot(ticket)) return false;
+      if (!value || typeof value !== "object" || value.schema_version !== 1 || !value.runtime || typeof value.runtime !== "object") {
+        throw Object.assign(new Error("dashboard_summary_unsupported"), {code: "dashboard_summary_unsupported"});
+      }
+      applyDashboardSummary(value, ticket);
+      return true;
+    } catch (error) {
+      if (!validRoot(ticket)) return false;
+      const code = String(error?.code || error?.message || "");
+      const missing = code === "dashboard_summary_unsupported"
+        || code === "plugin_route_missing"
+        || code === "invalid_response"
+        || /404|未找到该路由|route not found/i.test(code);
+      if (missing) {
+        unsupportedSummaryRoutes.add(route);
+      }
+      resetRefreshing();
+      balanceStatusLoading = false;
+      balanceConfigLoading = false;
+      if (!snapshot?.ready && typeof role?.perception_native_api === "string" && role.perception_native_api) {
+        void (async () => {
+          try {
+            const nativePath = product.relative(role.perception_native_api);
+            const rawNative = await product.request("GET", nativePath, windowRole ? {layer: "window"} : undefined, {timeoutMs: 15000});
+            const nativeVal = product.unwrap(rawNative);
+            if (!validRoot(ticket)) return;
+            const hydrated = window.CompanionNativePerceptionPage?.hydrate?.(nativeVal, nativePath);
+            const nextSnap = hydrated?.ready === true ? hydrated : buildNativeSnapshotFallback(nativeVal);
+            if (nextSnap?.ready === true) {
+              snapshot = roleSnapshot(nextSnap);
+              rememberOverview("snapshot", snapshot);
+              scheduleRender();
+            }
+          } catch (_) {}
+        })();
+      }
+      refreshAllLegacy(ticket);
+      return false;
+    } finally {
+      if (validRoot(ticket)) {
+        resetRefreshing();
+        balanceStatusLoading = false;
+        balanceConfigLoading = false;
+        scheduleRender();
+      }
+    }
+  }
+  function isFresh() {
+    if (!scope) return false;
+    const entry = overviewCache.get(`${scope}:${overviewRouteKey}`);
+    if (!entry?.hasSummary || !entry?.fetchedAt) return false;
+    const currentEpoch = product.getMutationEpoch?.() || 0;
+    if ((entry.mutationEpoch ?? 0) !== currentEpoch) return false;
+    return (Date.now() - entry.fetchedAt) < OVERVIEW_FRESH_MS;
+  }
+  function hasRenderedOverview(expectedScope = "", expectedRoute = "") {
+    if (!root || !lastRenderedRootHtml || !(root.dataset?.perceptionRendered === "1" || root.innerHTML)) {
+      return false;
+    }
+    if (expectedScope && scope !== expectedScope) return false;
+    if (expectedRoute && overviewRouteKey !== expectedRoute) return false;
+    return true;
+  }
+  function invalidateCache() {
+    for (const entry of overviewCache.values()) {
+      if (entry && typeof entry === "object") entry.fetchedAt = 0;
+    }
+  }
+  function suspend() {
+    if (!root) return;
+    suspended = true;
+    cancelScheduledRender();
+    if (clockTimer) { clearInterval(clockTimer); clockTimer = null; }
+  }
+  function resume() {
+    if (!root?.isConnected) return false;
+    suspended = false;
+    if (!clockTimer) clockTimer = setInterval(updateClock, 1000);
+    updateClock();
+    if (!isFresh()) {
+      void refreshDashboardSummary(generation);
+    }
+    return true;
+  }
+
   function mount(node) {
     unmount();
     const nextScope = activeScopeKey();
     root = node; scope = nextScope; abort = new AbortController();
+    suspended = false;
+    lastRenderedRootHtml = "";
+    if (root?.dataset) delete root.dataset.perceptionRendered;
     overviewRouteKey = routeKey();
     restoreBalanceCache(nextScope);
     balanceWorkspace = root.parentElement?.querySelector("#perceptionBalanceSourceWorkspace") || null;
@@ -2079,6 +2811,7 @@ window.CompanionPerceptionOverviewPage = (() => {
     huaweiHealth = cached.huaweiHealth || null; huaweiHealthState = cached.huaweiHealthState || "loading";
     materialPool = cached.materialPool || null; materialPoolState = cached.materialPoolState || "loading";
     root.addEventListener("click", click, {signal:abort.signal});
+    bindPreviewPanel(typeof document !== "undefined" ? document.getElementById?.("perceptionSingleItemPreview") : null);
     if (balanceWorkspace) {
       balanceWorkspace.addEventListener("click", click, {signal:abort.signal});
       balanceWorkspace.addEventListener("submit", saveBalanceConfig, {signal:abort.signal});
@@ -2092,16 +2825,23 @@ window.CompanionPerceptionOverviewPage = (() => {
       if (next?.ready === true || !snapshot || (next?.loading === false && next?.error)) snapshot = roleSnapshot(next);
       if (snapshot?.ready === true) rememberOverview("snapshot", snapshot);
       else if (next?.loading === false && next?.error) forgetOverview("snapshot");
-      render();
+      scheduleRender();
     }) || null;
     render();
-    refreshModel(ticket); refreshRuntime(ticket); refreshVoice(ticket); refreshImage(ticket);
-    refreshSemanticStatus(ticket); refreshRecalls(ticket); refreshMihome(ticket); refreshHuaweiHealth(ticket); refreshMaterialPool(ticket); readBalanceConfig(ticket);
-    void refreshCurrentBalance(ticket);
+    const role = selectedWindowRole() || product.role();
+    if (dashboardSummaryRoute(role)) {
+      if (!isFresh()) void refreshDashboardSummary(ticket);
+    } else {
+      refreshAllLegacy(ticket);
+    }
     clockTimer = setInterval(updateClock, 1000);
   }
   function unmount() {
     rememberBalanceCache();
+    cancelScheduledRender();
+    resetRefreshing();
+    suspended = false;
+    lastRenderedRootHtml = "";
     generation++; abort?.abort(); abort = null; unsubscribe?.(); unsubscribe = null;
     if (clockTimer) clearInterval(clockTimer);
     clockTimer = null; root = null; scope = ""; overviewRouteKey = ""; snapshot = null; runtimeSnapshot = null; runtimeState = "loading";
@@ -2109,6 +2849,7 @@ window.CompanionPerceptionOverviewPage = (() => {
     imageStatus = null; imageState = "loading"; semanticStatus = null; semanticState = "loading";
     recallStatus = null; recallState = "loading"; mihomeStatus = null; mihomeState = "loading";
     lastDay = ""; selectedDestination = ""; selectedModelTab = ""; activeSummaryState = "";
+    previewPanel = null; expandedPreviewLists.clear(); expandedPreviewItems.clear(); tracesDrawerOpen = false; tracesShowAll = false; itemPreviewBadge.clear();
     balanceWorkspace = null; balanceMarkup = "";
     balanceConfig = null; balanceDraft = null; balanceExpanded = false; balanceConfigLoading = false;
     balanceStatus = null; balanceStatusLoading = false; balanceStatusRefreshQueued = false; balanceStatusError = "";
@@ -2116,5 +2857,5 @@ window.CompanionPerceptionOverviewPage = (() => {
     balanceTestResult = null; balanceResultScope = ""; balanceResultConfigToken = ""; balanceResultConfigKey = ""; balanceResultIsDraft = false;
     balanceMessage = ""; balanceError = ""; balanceTestError = "";
   }
-  return {mount, unmount, select, preview, refresh:refreshRuntime, upcomingDates};
+  return {mount, unmount, suspend, resume, hasRenderedOverview, isFresh, invalidateCache, select, preview, refresh:refreshRuntime, upcomingDates};
 })();

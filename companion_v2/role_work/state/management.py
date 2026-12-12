@@ -1,21 +1,66 @@
 """Explicit core operations for state, schedules and presentation of one private role."""
 
-from datetime import timedelta, timezone
+from copy import deepcopy
+from datetime import datetime, timedelta, timezone
 import json
 from zoneinfo import ZoneInfo
 
+from companion_v2.agenda.models import AgendaError
+from companion_v2.agenda.weekly_sync import sync_daily_weekly_schedule
+from companion_v2.configuration.models import ConfigurationError
 from companion_v2.execution.models import TaskError, digest, require, stamp
 from companion_v2.execution.service import outcome
 from companion_v2.foundation.refs import OperationRef, ScopeKind, VersionRef
 from companion_v2.storage.models import OperationState
+from companion_v2.storage.read_cache import cached_dual_read, mutate_table
 from companion_v2.storage.repositories import OperationRepository
 from companion_v2.delivery.presence_diagnostics import describe_presentation
 from companion_v2.role_work.life.management import RoleLifeManagement
+from companion_v2.role_work.life.timezone_policy import resolve_role_timezone_policy
 from companion_v2.sources.dependencies import validation_batch
 from .ownership import role_schedule_key
 from .configuration import (DEFAULTS, GROUP, OWNER, PERMISSIONS, role_target_for,
     sync_window_grants, target_for)
 from .settings_scope import role_preference
+from .watchdog import combined_health_stats
+
+
+_WEEKLY_SYNC_TRIGGER_FIELDS = frozenset({
+    "calendar_enabled",
+    "planning_weekly_schedule",
+    "planning_timezone",
+    "planning_annual_calendars",
+    "schedule_simulation_mode",
+})
+_STATE_STATUS_TABLES = frozenset({
+    "role_state_records",
+    "role_state_revisions",
+    "role_state_schedules",
+    "calendar_records",
+    "calendar_revisions",
+    "role_activities",
+    "role_activity_revisions",
+    mutate_table("sources"),
+    "source_dependencies",
+    "capability_descriptors",
+    "capability_installations",
+    "capability_role_selections",
+    "capability_authorizations",
+    "capability_settings",
+    "identity_policy_metadata",
+    "identity_bindings",
+    "identity_grants",
+    "role_bindings",
+    "object_policy_metadata",
+    "subject_access_tiers",
+    "access_objects",
+    "object_access_shares",
+    "conversation_inputs",
+    "conversation_batches",
+    "conversation_native_observations",
+    "runtime_metadata",
+})
+_STATE_STATUS_CACHE_BUCKET_SECONDS = 15
 
 
 class StateManagement:
@@ -66,10 +111,32 @@ class StateManagement:
             ensure_role_state_grants(self.app.runtime, self.context, now)
         except Exception:
             pass
-        with self.app.runtime.read_snapshot():
-            now = self.app.now()
-            with validation_batch(self.app.runtime, now):
-                return self._status_in_snapshot(operator, now, after_id=after_id, limit=limit)
+        now = self.app.now()
+        cache_key = (
+            "role_state.status",
+            self.context.key,
+            operator.subject.subject_id,
+            after_id,
+            limit,
+            self.app.state,
+            int(now.timestamp() // _STATE_STATUS_CACHE_BUCKET_SECONDS),
+        )
+
+        def _load_status():
+            with self.app.runtime.read_snapshot():
+                snap_now = self.app.now()
+                with validation_batch(self.app.runtime, snap_now):
+                    return self._status_in_snapshot(operator, snap_now, after_id=after_id, limit=limit)
+
+        return deepcopy(
+            cached_dual_read(
+                self.app.runtime,
+                cache_key,
+                _STATE_STATUS_TABLES,
+                _load_status,
+                singleflight=True,
+            )
+        )
 
     def _status_in_snapshot(self, operator, now, *, after_id, limit):
         access = self.life.authorize(operator)
@@ -96,18 +163,44 @@ class StateManagement:
             state = {"state": "unavailable", "revision": original["revision"] if original else 0, "code": error.code}
         state["view_token"] = self.token(operator, access, "current", state["revision"])
         state["maintain_token"] = self.maintain_token(operator, state["revision"])
-        calendar = self.app.calendar.inventory(self.context, after_id=after_id, limit=limit,
-                                               operator=operator)
+        calendar = self.app.calendar.inventory(
+            self.context,
+            after_id=after_id,
+            limit=limit,
+            operator=operator,
+            active_since=now - timedelta(days=1),
+            include_cancelled=False,
+            order_by="proposed_first",
+        )
         for item in calendar["items"]:
             item["view_token"] = self.token(operator, access, item["id"], item["revision"])
         schedule = self.app.runtime.read_one("SELECT next_at, enabled, result_json FROM role_state_schedules WHERE context_key = ?",
                                              (role_schedule_key(self.context),))
+        review_due_at = self.app.state_maintenance.review_status(self.context)["due_at"] if schedule else None
         sleep = self.life.sleep_status(operator, access=access)
+        body_sleep = sleep.get("body_sleep") if isinstance(sleep, dict) else None
+        review_deferred_by_sleep = False
+        if (isinstance(review_due_at, str) and review_due_at
+                and isinstance(body_sleep, dict) and body_sleep.get("state") == "sleeping"):
+            try:
+                due_dt = datetime.fromisoformat(review_due_at)
+                if due_dt.tzinfo is None and now.tzinfo is not None:
+                    due_dt = due_dt.replace(tzinfo=now.tzinfo)
+                review_deferred_by_sleep = due_dt <= now
+            except ValueError:
+                review_deferred_by_sleep = review_due_at <= stamp(now)
+        tz_policy = resolve_role_timezone_policy(
+            self.app.runtime,
+            self.context,
+            planning_timezone=settings["planning_timezone"],
+        )
         settings["mood_cross_window"] = True
-        local_day = now.astimezone(ZoneInfo(settings["planning_timezone"]))
+        local_day = now.astimezone(ZoneInfo(tz_policy.effective_role_timezone))
         day_start = local_day.replace(hour=0, minute=0, second=0, microsecond=0)
         day_end = day_start + timedelta(days=1)
+        watchdog_stats = combined_health_stats(self.app, self.context, now=now)
         return {"settings": settings,
+            "timezone_policy": tz_policy.document(),
             "body_scope": {"installation_id": self.context.scope.installation_id,
                 "bot_id": self.context.scope.bot_id, "role_id": self.context.role_binding.role.subject_id,
                 "settings": [name for name in DEFAULTS if name in ("hunger_enabled", "health_enabled") or name.startswith("cycle_")]},
@@ -121,10 +214,14 @@ class StateManagement:
                 operator=operator, diagnostics=True),
             **sleep,
             "maintenance": {"next_at": schedule["next_at"], "enabled": bool(schedule["enabled"]),
-                "result": json.loads(schedule["result_json"]) if schedule["result_json"] else None} if schedule else None,
+                "review_due_at": review_due_at,
+                "review_deferred_by_sleep": review_deferred_by_sleep,
+                "result": json.loads(schedule["result_json"]) if schedule["result_json"] else None,
+                "watchdog_stats": watchdog_stats} if schedule else None,
+            "watchdog_stats": watchdog_stats,
             "presentation": self.app.presence.results_for(self.context) if self.app.presence else {"state": "preview"},
             "presentation_diagnostics": describe_presentation(self.app, self.context, settings=settings, effective=effective),
-            "host_state": self.app.state}
+            "host_state": self.app.state, "driver_health": self.app.driver_health(now=now)}
 
     def _configure(self, operator, data):
         changes = data["changes"]
@@ -217,6 +314,12 @@ class StateManagement:
                 except TaskError:
                     continue  # A retired window cannot invalidate the current configuration.
         self.app.calendar_planning.invalidate(self.context)
+        if "planning_timezone" in role_changes or "planning_timezone" in window_changes:
+            try:
+                from companion_v2.role_work.life.runtime import reconcile_role_timezone_change
+                reconcile_role_timezone_change(self.app, self.context, now=observed_at)
+            except Exception:
+                pass
         if self.app.presence is not None:
             # A dashboard write may target a role that is not currently selected
             # in this native window. Keep it available for conflict diagnostics,
@@ -320,5 +423,14 @@ class StateManagement:
                     require(OperationRepository(self.app.runtime).transition(calendar_request.operation.operation_id,
                         expected_state=OperationState.ACCEPTED, next_state=OperationState.COMPLETED,
                         observed_at=self.app.now()))
+        if (action in ("configure", "configure_role", "configure_window")
+                and isinstance(result, dict) and not result.get("replayed")
+                and getattr(self.app, "state", None) == "running"
+                and (set(data.get("changes") or ()) & _WEEKLY_SYNC_TRIGGER_FIELDS)):
+            try:
+                sync_daily_weekly_schedule(self.app, self.context, at=self.app.now())
+            except (TaskError, AgendaError, ConfigurationError, ValueError) as error:
+                if getattr(error, "code", None) in ("supervisor_fenced", "supervisor_generation_conflict"):
+                    raise
         self.app.notify()
         return result

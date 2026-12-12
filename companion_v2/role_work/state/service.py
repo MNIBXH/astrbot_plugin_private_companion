@@ -17,6 +17,12 @@ from . import mood
 from .cycle_state import CycleState
 from .ownership import RoleStateRecords
 from .evidence import StateEvidence
+from .model_wire import (
+    LOCATION_ENUMS,
+    OUTING_KINDS,
+    ROOM_CATEGORIES,
+    validate_location_enums,
+)
 from companion_v2.role_work.life.body_clock import RoleBodyClock
 from .access import RoleStateAccess
 
@@ -34,7 +40,7 @@ STATUS_LEVEL_FOR_FIELD = {
     "busy": "busy_level",
 }
 REQUIRED_FIELDS = frozenset(FIELDS) - {"online_mode"}
-OPTIONAL_FIELDS = frozenset({"online_mode", *STATUS_LEVELS})
+OPTIONAL_FIELDS = frozenset({"online_mode", *STATUS_LEVELS, *LOCATION_ENUMS})
 PERSONA_STATE_FIELDS = frozenset(FIELDS) | OPTIONAL_FIELDS
 ONLINE_MODES = frozenset({"online", "away", "busy", "invisible"})
 STATE_CHAIN_OWNERS = frozenset({"role.state", "role.state.cycle"})
@@ -164,6 +170,7 @@ def validate_state(data, at):
         raw_value = data.get(field_name)
         if not isinstance(raw_value, str) or not raw_value.strip():
             data.pop(level_key, None)
+    validate_location_enums(data)
     if type(data["conditions"]) is not list or len(data["conditions"]) > 16:
         raise TaskError("role_state_contract", "state conditions must be bounded")
     for condition in data["conditions"]:
@@ -194,6 +201,96 @@ def mood_previous(record):
     if previous is None:
         return None
     return previous
+
+
+def _parse_iso_datetime(value):
+    if isinstance(value, datetime):
+        return value if value.tzinfo is not None else None
+    if not isinstance(value, str) or not value.strip():
+        return None
+    try:
+        parsed = datetime.fromisoformat(value)
+    except ValueError:
+        return None
+    return parsed if parsed.tzinfo is not None else None
+
+
+def _format_sleep_minutes(minutes):
+    total = max(0, int(minutes))
+    hours, rem = divmod(total, 60)
+    if hours and rem:
+        return f"{hours}小时{rem}分钟"
+    if hours:
+        return f"{hours}小时"
+    return f"{rem}分钟"
+
+
+def frame_active_sleep_state(result, sleep, *, at):
+    """Annotate active sleep progress and suppress stale pre-bedtime prose.
+
+    During overnight sleep, background ``role.state.maintain`` is paused so the
+    stored ``role_state`` record can remain frozen from before bedtime
+    (``updated_at < sleep_execution.started_at``). If the role is woken or
+    mentioned near morning, compute exact ``slept_minutes`` and
+    ``minutes_until_wake`` deterministically at ``at`` and strip outdated
+    pre-bedtime sleep/busy/presence text so the model never echoes last night's
+    "about to go to sleep" prose.
+    """
+    if not isinstance(result, dict) or not isinstance(sleep, dict) or sleep.get("state") != "sleeping":
+        return result, sleep
+
+    anchor = _parse_iso_datetime(at)
+    started = _parse_iso_datetime(sleep.get("started_at"))
+    planned_wake = _parse_iso_datetime(sleep.get("planned_wake_at"))
+    updated = _parse_iso_datetime(result.get("updated_at"))
+
+    framed_sleep = dict(sleep)
+    slept_minutes = None
+    minutes_until_wake = None
+    if anchor is not None and started is not None:
+        slept_minutes = max(0, int((anchor - started).total_seconds() // 60))
+        framed_sleep["slept_minutes"] = slept_minutes
+    if anchor is not None and planned_wake is not None:
+        minutes_until_wake = max(0, int((planned_wake - anchor).total_seconds() // 60))
+        framed_sleep["minutes_until_wake"] = minutes_until_wake
+
+    stale_pre_bedtime = started is not None and updated is not None and updated < started
+    framed_result = result
+    if stale_pre_bedtime:
+        framed_sleep["pre_bedtime_state_stale"] = True
+        values = dict(result.get("values") or {})
+        values["sleep"] = None
+        values["sleep_level"] = "rest"
+        if values.get("presence"):
+            values["presence"] = "睡眠中"
+        if values.get("busy") is not None:
+            values["busy"] = None
+            values.pop("busy_level", None)
+        framed_result = {**result, "values": values}
+
+    if slept_minutes is not None:
+        slept_label = _format_sleep_minutes(slept_minutes)
+        if minutes_until_wake is not None:
+            until_label = _format_sleep_minutes(minutes_until_wake)
+            if minutes_until_wake <= 45 and slept_minutes >= 180:
+                note = (
+                    f"已持续入睡 {slept_label}，距计划醒来仅剩 {until_label}，"
+                    "属于快到起床时间或半睡半醒被消息吵醒的状态，绝非刚准备睡觉。"
+                )
+            elif slept_minutes >= 60:
+                note = (
+                    f"已持续入睡 {slept_label}（距计划醒来约 {until_label}），"
+                    "当前是已睡了一段后被消息打断的迷糊状态，并非还没去睡。"
+                )
+            else:
+                note = f"刚入睡 {slept_label}（距计划醒来约 {until_label}），被消息打断时会有些迷糊。"
+        elif slept_minutes >= 60:
+            note = f"已持续入睡 {slept_label}，当前是睡眠中被消息打断的迷糊状态，并非还没去睡。"
+        else:
+            note = f"刚入睡 {slept_label}，被消息打断时会有些迷糊。"
+        framed_sleep["sleep_progress_note"] = note
+
+    return framed_result, framed_sleep
 
 
 class RoleStateService:
@@ -383,7 +480,15 @@ class RoleStateService:
             else:
                 result = self._project(record, values, at, context=context, cycle_at=cycle_at, control_validated=True)
             sleep = self.body_clock.read(context)
-            return {**result, **({"sleep_execution": sleep} if sleep else {})}
+            if injection and sleep:
+                result, sleep = frame_active_sleep_state(result, sleep, at=cycle_at or at)
+            from .continuity import read_active_life_lease
+            lease = read_active_life_lease(self.runtime, context, now=at)
+            return {
+                **result,
+                **({"sleep_execution": sleep} if sleep else {}),
+                **({"life_lease": lease, "active_episode": lease} if lease else {}),
+            }
 
     def read_revision(self, context, revision, *, captured_at, observed_at, storage=None, sleep_reference=None,
                       include_sleep=False, injection=False):
@@ -407,6 +512,8 @@ class RoleStateService:
             sleep = self.body_clock.read(context, reference=sleep_reference, historical=True) if include_sleep else None
             if sleep and (sleep["started_at"] > stamp(captured_at) or sleep["ended_at"] and sleep["ended_at"] > stamp(captured_at)):
                 raise TaskError("state_snapshot_invalid", "sleep receipt was not available at capture")
+            if injection and sleep:
+                result, sleep = frame_active_sleep_state(result, sleep, at=captured_at)
             return {**result, **({"sleep_execution": sleep} if sleep else {})}
 
     def maintenance_cycle(self, context, settings, at):
@@ -428,7 +535,15 @@ class RoleStateService:
             link(self.runtime, reference, dependencies, at)
         return json.loads(encode(reference))
 
-    def _project(self, record, values, at, *, context, cycle_at=None, authority_at=None, control_validated=False):
+    def _project(self, record, values, at, *, context, cycle_at=None, authority_at=None, control_validated=False,
+                 scope_kind=None):
+        from companion_v2.foundation.refs import ScopeKind
+        from companion_v2.sources.privacy import PrivacyBoundaryEnforcer
+
+        effective_scope_kind = (
+            scope_kind if scope_kind is not None
+            else getattr(getattr(context, "scope", None), "kind", None)
+        )
         result = {**record, "values": dict(record["values"])}
         result.pop("body_shared", None)
         result.pop("cycle_shared", None)
@@ -459,7 +574,7 @@ class RoleStateService:
             clock = None
             result["values"]["cycle"] = None
             result.pop("cycle_feeling", None)
-        if clock and values["cycle_enabled"]:
+        if clock and values["cycle_enabled"] and effective_scope_kind is not ScopeKind.GROUP:
             result["cycle_timeline"] = cycle.project(clock, cycle_at or at, discomfort_enabled=values["cycle_discomfort_enabled"])
             if clock["applicability"] != "applicable":
                 result["values"]["cycle"] = None
@@ -473,6 +588,9 @@ class RoleStateService:
                 level_key = STATUS_LEVEL_FOR_FIELD.get(name)
                 if level_key:
                     result["values"].pop(level_key, None)
+                if name == "location":
+                    for loc_key in LOCATION_ENUMS:
+                        result["values"].pop(loc_key, None)
                 live_conditions = [c for c in live_conditions if c["kind"] != name]
         if clock and (clock["applicability"] != "applicable" or not values["cycle_discomfort_enabled"]
                       or not clock.get("discomfort_enabled", False)):
@@ -481,6 +599,8 @@ class RoleStateService:
             result.pop("cycle_feeling", None)
         result["values"]["conditions"] = live_conditions
         result.pop("sources")
+        if effective_scope_kind is ScopeKind.GROUP:
+            result = PrivacyBoundaryEnforcer.strip_private_role_state(result, scope_kind=ScopeKind.GROUP)
         return result
 
     def activity_context(self, context, *, references=None, partial=False):

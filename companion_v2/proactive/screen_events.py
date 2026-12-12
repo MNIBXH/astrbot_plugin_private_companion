@@ -6,6 +6,8 @@ import json
 from zoneinfo import ZoneInfo
 
 from companion_v2.capabilities.privacy import is_core
+from companion_v2.conversation.private_closing import normalize, question_or_request, role_closed
+from companion_v2.decision.turn_intent_bundle import coerce_turn_intent_bundle
 from companion_v2.execution.models import TaskContext, TaskError, digest, encode, require, stamp
 from companion_v2.foundation.refs import ScopeKind, SourceRef, VersionRef
 from companion_v2.screen.models import ScreenFeedbackKind
@@ -23,16 +25,19 @@ from .models import EvidenceSnapshot, Opportunity, Thought, ThoughtKind
 SOURCE_OWNER = "proactive.screen"
 MAX_AGE = timedelta(hours=24)
 PAGE_SIZE = 32
-# T20: the two autonomous peek episodes V1 scheduled from its own loop. A goodnight
-# check follows one delivered goodnight line; a follow-up peek follows a delivered
-# proactive message that stayed unanswered.
-GOODNIGHT_WORDS = ("晚安", "好梦", "早点睡", "睡吧", "休息吧", "明天见")
-# V1 only attempted to schedule this check while it was handling an outbound reply,
-# so it bounded the episode at 30 minutes. This scheduler ticks on its own, and the
-# configured delay (up to 180 minutes) has to fit inside the bound.
+# T20: goodnight peek follows one delivered closing/goodnight line (detected via
+# structured private_closing / Laya private_closing_intent instead of a duplicate
+# keyword list); follow-up peek follows an unanswered delivered proactive message.
 GOODNIGHT_MAX_AGE = timedelta(hours=6)
 GOODNIGHT_PREFIX = "screen-peek-goodnight:"
 FOLLOWUP_PREFIX = "screen-peek-followup:"
+# Older delivered messages have neither Laya intent metadata nor a retained
+# <pc_closing/> marker. Permit only short, unambiguous closing-only text for the
+# delayed Screen peek. Questions and new material remain outside this fallback.
+PLAIN_GOODNIGHT_CLOSINGS = frozenset({
+    "晚安", "晚安好梦", "晚安做个好梦", "晚安明天见", "好梦", "早点睡", "睡吧", "休息吧", "明天见",
+    "goodnight", "sweetdreams",
+})
 
 
 class ScreenContactEvents:
@@ -45,9 +50,15 @@ class ScreenContactEvents:
     def close(self):
         self.guard.close()
 
-    def _latest_contact(self, context):
-        return self.runtime.read_one("""SELECT MAX(created_at) AS latest FROM proactive_contacts
-            WHERE origin_key = ? AND json_extract(record_json, '$.purpose') = 'screen'""", (context.key,))
+    def _latest_contact(self, context, *, since=None):
+        if since is not None:
+            return self.runtime.read_one("""SELECT created_at AS latest FROM proactive_contacts
+                WHERE origin_key = ? AND json_extract(record_json, '$.purpose') = 'screen'
+                  AND created_at >= ?
+                ORDER BY created_at DESC LIMIT 1""", (context.key, stamp(since)))
+        return self.runtime.read_one("""SELECT created_at AS latest FROM proactive_contacts
+            WHERE origin_key = ? AND json_extract(record_json, '$.purpose') = 'screen'
+            ORDER BY created_at DESC LIMIT 1""", (context.key,))
 
     def _daily_count(self, context, preferences, at):
         zone = ZoneInfo(preferences.values["quiet_timezone"])
@@ -59,8 +70,10 @@ class ScreenContactEvents:
               AND created_at >= ? AND created_at < ?""", (context.key, stamp(start), stamp(end)))[0]
 
     def _cooling_down(self, context, preferences, at):
-        latest = self._latest_contact(context)
         minutes = preferences.values["screen_glance_cooldown_minutes"]
+        if minutes <= 0:
+            return False
+        latest = self._latest_contact(context, since=at - timedelta(minutes=minutes))
         return bool(latest and latest["latest"] and at < datetime.fromisoformat(latest["latest"])
                     + timedelta(minutes=minutes))
 
@@ -154,7 +167,23 @@ class ScreenContactEvents:
             WHERE f.route_key = ? AND i.withdrawn = 0""", (context.scope.key,))
         return row is not None and row["latest"] is not None and datetime.fromisoformat(row["latest"]) > moment
 
-    def _goodnight_peek(self, context, preferences, at):
+    @staticmethod
+    def _is_goodnight_delivery(row, *, turn_intent_bundle=None) -> bool:
+        bundle = coerce_turn_intent_bundle(turn_intent_bundle)
+        if bundle is not None and bundle.is_laya_bundle and bundle.has_head("private_closing_intent"):
+            return bundle.private_closing_intent in {"closing", "playful_goodnight"}
+        raw_text = ""
+        if row is not None:
+            try:
+                raw_text = row["text"]
+            except (KeyError, IndexError, TypeError):
+                raw_text = ""
+        text = str(raw_text or "")
+        if not text or question_or_request(text):
+            return False
+        return role_closed(text) or normalize(text) in PLAIN_GOODNIGHT_CLOSINGS
+
+    def _goodnight_peek(self, context, preferences, at, *, turn_intent_bundle=None):
         if not preferences.values["screen_glance_goodnight_enabled"]:
             return None
         delay = timedelta(minutes=preferences.values["screen_glance_goodnight_delay_minutes"])
@@ -178,7 +207,7 @@ class ScreenContactEvents:
             delivered = datetime.fromisoformat(row["delivered_at"])
             if delivered > at or at - delivered > GOODNIGHT_MAX_AGE:
                 continue
-            if not any(word in (row["text"] or "") for word in GOODNIGHT_WORDS):
+            if not self._is_goodnight_delivery(row, turn_intent_bundle=turn_intent_bundle):
                 continue
             if at < delivered + delay:
                 return None
@@ -200,9 +229,10 @@ class ScreenContactEvents:
         cooldown = timedelta(minutes=preferences.values["screen_glance_followup_cooldown_minutes"])
         row = self.runtime.read_one("""SELECT c.contact_id, d.delivered_at,
                 json_extract(c.record_json, '$.purpose') AS purpose
-            FROM proactive_contacts c JOIN background_deliveries d
-                ON d.task_id = c.task_id AND d.state = 'delivered'
-            WHERE c.origin_key = ? AND d.delivered_at IS NOT NULL
+            FROM background_deliveries d JOIN proactive_contacts c
+                ON c.task_id = d.task_id
+            WHERE d.origin_key = ? AND d.owner = 'proactive.contact'
+              AND d.state = 'delivered' AND d.delivered_at IS NOT NULL
             ORDER BY d.delivered_at DESC LIMIT 1""", (context.key,))
         if row is None or row["purpose"] == "screen":
             return None

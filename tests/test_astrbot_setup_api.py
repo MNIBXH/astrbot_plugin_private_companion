@@ -9,6 +9,10 @@ from tempfile import TemporaryDirectory
 from types import SimpleNamespace as NS
 import unittest
 from unittest.mock import ANY, AsyncMock, Mock, patch
+from urllib.parse import urlencode
+
+from astrbot.api.web import PluginRequest, bind_request_context
+from starlette.requests import Request
 
 from tests.test_astrbot_staging_host import WebContext, host_config
 from tests.native_adapter_support import FakeEvent, FakeProvider, FakeReverseApi, completion
@@ -86,6 +90,77 @@ class AstrBotSetupFlowTests(unittest.IsolatedAsyncioTestCase):
         status = await self.call("status")
         self.assertEqual(status["status"], "ok", status)
         self.assertNotIn("mode", status["data"])
+
+    async def test_profile_steps_complete_only_after_saving_content_or_skipping(self):
+        await self.enter_model_step()
+        self.assertEqual((await self.call("model", {"provider_id": "native-model"}))["status"], "ok")
+        self.assertEqual((await self.call("complete", {"step": "model", "skipped": False}))["status"], "ok")
+
+        self.api.progress.complete("knowledge", skipped=False)
+        state = (await self.call("status"))["data"]
+        self.assertEqual(state["step"], "knowledge")
+        self.assertNotIn("knowledge", state["completed"])
+
+        sections = (
+            ("knowledge", "role_profile", "setup_profile_empty", {"name": "小伴"}),
+            ("relationships", "relationship_profile", "setup_relationship_empty", {"default_nickname": "阿晴"}),
+        )
+        for step, target, code, changes in sections:
+            with self.subTest(step=step):
+                request = {"step": step, "skipped": False}
+                empty = await self.call("complete", request)
+                self.assertEqual(empty["data"]["code"], code, empty)
+                self.assertEqual(empty["data"]["target"], target)
+                skipped = await self.call("complete", {**request, "skipped": True})
+                self.assertIn(step, skipped["data"]["skipped"])
+
+                profiles = (await self.call("profile"))["data"]
+                saved = await self.call("save_profile", {
+                    "target": target, "operation_key": "save-" + step, "changes": changes,
+                    "edit_token": profiles[target]["edit_token"],
+                })
+                self.assertEqual(saved["status"], "ok", saved)
+                completed = await self.call("complete", request)
+                self.assertIn(step, completed["data"]["completed"], completed)
+                self.assertNotIn(step, completed["data"]["skipped"])
+
+        # A saved first-run delivery still counts when optional profile content is later cleared.
+        ready_state = {**self.api.progress.read(), "ready": True}
+        with (patch.object(self.api.progress, "read", return_value=ready_state),
+              patch.object(self.api, "_profile_and_preset_summary", return_value=(
+                  {"role_profile_saved": False, "relationship_profile_saved": True}, {},
+              ))):
+            state = (await self.call("status"))["data"]
+        self.assertEqual(state["step"], "complete")
+        self.assertTrue(state["ready"])
+        self.assertNotIn("knowledge", state["completed"])
+        self.assertIn("relationships", state["completed"])
+
+    async def test_invalid_progress_diagnosis_and_confirmed_backup_reset(self):
+        path = self.api.progress.path
+        path.parent.mkdir(parents=True)
+        original = '{"completed": ["已保存的步骤"],'.encode("utf-8")
+        path.write_bytes(original)
+        config_before = deepcopy(self.config)
+
+        status = await self.call("status")
+        self.assertEqual(status["data"]["code"], "setup_progress_invalid_json")
+        self.assertIn("setup/progress.json", status["reason"])
+        self.assertIn("line 1, column", status["reason"])
+        denied = await self.call("reset_progress", {"confirm": True}, username="api_key:fixture")
+        self.assertEqual(denied["data"]["code"], "dashboard_identity_required")
+        unconfirmed = await self.call("reset_progress", {"confirm": False})
+        self.assertEqual(unconfirmed["data"]["code"], "setup_progress_reset_confirmation_required")
+        self.assertEqual(path.read_bytes(), original)
+
+        result = await self.call("reset_progress", {"confirm": True})
+        self.assertEqual(result["status"], "ok", result)
+        self.assertTrue(result["data"]["reset"])
+        self.assertEqual((path.parent / result["data"]["backup"]).read_bytes(), original)
+        self.assertEqual(self.config, config_before)
+        self.assertFalse(self.api.progress.read()["ready"])
+        self.assertEqual((await self.call("status"))["data"]["completed"], [])
+        self.assertFalse((await self.call("reset_progress", {"confirm": True}))["data"]["reset"])
 
     def prepare_contact_model(self, text="想起你说过的航行计划。"):
         async def behavior(_payload, _tools):
@@ -640,6 +715,78 @@ class AstrBotSetupFlowTests(unittest.IsolatedAsyncioTestCase):
         await self.enter_model_step()
         self.assertEqual(self.message_calls(), [])
         self.assertEqual(self.native.provider.client.state.calls, [])
+
+    async def test_wizard_settings_save_before_workers_start_and_survive_reload(self):
+        async def config_request(*, body=None, query=()):
+            path = "/astrbot_plugin_private_companion/setup/config"
+            is_write = body is not None
+            if is_write:
+                path += "/configure"
+            request = Request({
+                "type": "http", "method": "POST" if is_write else "GET", "path": path,
+                "headers": [(b"content-type", b"application/json")],
+                "query_string": urlencode(query).encode("utf-8"),
+            }, receive=AsyncMock(return_value={
+                "type": "http.request", "more_body": False,
+                "body": json.dumps(body, ensure_ascii=False).encode("utf-8"),
+            }))
+            handler = self.api.config_configure if is_write else self.api.config_status
+            with bind_request_context(PluginRequest(request, username="administrator")):
+                return await handler()
+
+        await self.enter_model_step()
+        self.assertEqual((await self.call("model", {"provider_id": "native-model"}))["status"], "ok")
+        cases = {
+            "proactive.contact": ("enabled", True),
+            "life": ("sleep_enabled", True),
+            "group_participation": ("enable_group_interjection", True),
+        }
+        query = {"sections": ",".join(cases)}
+        before = await config_request(query=query)
+        self.assertEqual(before["status"], "ok", before)
+        for rejected_query in (
+            {**query, "target_id": "different-window"},
+            [("sections", "proactive.contact"), ("sections", "life")],
+        ):
+            denied = await config_request(query=rejected_query)
+            self.assertEqual(denied["data"]["code"], "configuration_request_invalid")
+        for section, (field, value) in cases.items():
+            with self.subTest(section=section):
+                token = before["data"]["sections"][section]["edit_token"]
+                result = await config_request(body={
+                    "section": section, "operation_key": "setup-" + section,
+                    "edit_token": token, "changes": {field: value},
+                })
+                self.assertEqual(result["status"], "ok", result)
+        profiles = (await self.call("profile"))["data"]
+        profile = await self.call("save_profile", {"target": "role_profile",
+            "operation_key": "setup-role-profile", "edit_token": profiles["role_profile"]["edit_token"],
+            "changes": {"occupation": "学生"}})
+        self.assertEqual(profile["status"], "ok", profile)
+        self.assertEqual(self.controller.session.application.state, "new")
+        self.assertEqual(self.message_calls(), [])
+        self.assertEqual(self.native.provider.client.state.calls, [])
+        self.assertTrue((await self.controller.load_existing()).is_success)
+        reread = await config_request(query=query)
+        self.assertEqual(reread["status"], "ok", reread)
+        for section, (field, value) in cases.items():
+            self.assertEqual(reread["data"]["sections"][section]["settings"][field], value)
+
+    async def test_fresh_active_test_can_run_without_prior_conversation(self):
+        await self.enter_model_step()
+        self.assertEqual((await self.call("model", {"provider_id": "native-model"}))["status"], "ok")
+        for step in ("model", "knowledge", "relationships"):
+            self.assertEqual((await self.call("complete", {"step": step, "skipped": step != "model"}))["status"], "ok")
+        await self.skip_optional_setup_sections()
+        self.prepare_contact_model("今天有件小事想和你说。")
+        self.native.platform.client._api._wsr_api.result = {"message_id": -456}
+
+        started = await self.call("proactive_test", {"enable_proactive": True})
+        self.assertEqual(started["data"]["state"], "started", started)
+        receipt = await self.wait_for_test()
+        self.assertEqual(receipt["state"], "delivered", receipt)
+        self.assertEqual(receipt["route"]["id"], "synthetic_event")
+        self.assertEqual(len(self.message_calls()), 1)
 
     async def test_setup_saves_config_data_without_copying_host_locks(self):
         class HostConfig(dict):

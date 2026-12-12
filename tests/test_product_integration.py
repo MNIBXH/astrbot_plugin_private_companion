@@ -106,7 +106,7 @@ class RegistryTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(value["status_connected"])
         self.assertEqual(value["pages"], [])
 
-    async def test_seven_bundled_providers_report_owned_metadata_without_starting_services(self):
+    async def test_six_bundled_providers_report_owned_metadata_without_starting_services(self):
         with TemporaryDirectory(prefix="companion-integration-bundled-") as temporary:
             context = NS(get_all_stars=Mock(return_value=()))
             leases, issues = create_bundled_extensions(Path(temporary), context=context,
@@ -114,41 +114,47 @@ class RegistryTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(issues, ())
             registry = NativeExtensionRegistry(context, bundled_extensions=leases,
                 managed_extensions=MANAGED_EXTENSIONS)
-            self.addAsyncCleanup(registry.aclose)
-            self.assertEqual(len(leases), 7)
-            self.assertTrue(all(lease.star is None for lease in leases))
-            declarations = registry.declarations()
-            self.assertEqual({item.descriptor.package.extension_id for item in declarations},
-                {"content", "image", "companion.screen.native", "reality", "together", "game", "live"})
-            for item in declarations:
-                package = item.descriptor.package
-                base, separator, build = package.package_version.partition("+")
-                self.assertEqual(base, PRODUCT_VERSION, package.extension_id)
-                if separator:
-                    # Image transports are rebuilt within one release; their package
-                    # version carries a content hash, while the release base must match.
-                    self.assertEqual(package.extension_id, "image", package.package_version)
-                    self.assertRegex(build, r"^image\.[0-9a-f]{64}$")
-            value = IntegrationRegistry(context).snapshot(native_extensions=registry)
-            bundled = value["extensions"]
-            self.assertEqual({item["capability_id"] for item in bundled},
-                {"content", "image", "screen", "reality", "together", "game", "live"})
-            for item in bundled:
-                self.assertEqual(item["kind"], "native_extension")
-                self.assertEqual(item["owner"], "companion_v2")
-                base, separator, build = item["version"].partition("+")
-                self.assertEqual(base, PRODUCT_VERSION, item["capability_id"])
-                if separator:
-                    self.assertEqual(item["capability_id"], "image", item["version"])
-                    self.assertRegex(build, r"^image\.[0-9a-f]{64}$")
-                self.assertTrue(item["status_connected"])
-                self.assertFalse(item["assembled"])
-                self.assertFalse(item["runtime_ready"])
-                self.assertEqual(item["runtime"]["state"], "inactive")
-                self.assertEqual(item["pages"], [])
-            self.assertTrue(all(lease.state == "inactive" and lease._start_task is None
-                                for lease in leases))
-            await registry.aclose()
+            try:
+                self.assertEqual(len(leases), 6)
+                self.assertTrue(all(lease.star is None for lease in leases))
+                declarations = registry.declarations()
+                self.assertEqual({item.descriptor.package.extension_id for item in declarations},
+                    {"content", "image", "companion.screen.native", "reality", "together", "live"})
+                for item in declarations:
+                    package = item.descriptor.package
+                    base, separator, build = package.package_version.partition("+")
+                    self.assertEqual(base, PRODUCT_VERSION, package.extension_id)
+                    if separator:
+                        # Bundled modules carry deterministic SemVer build metadata so in-release
+                        # updates register a fresh immutable descriptor without descriptor conflicts.
+                        if package.extension_id == "image":
+                            self.assertRegex(build, r"^image\.[0-9a-f]{64}$")
+                        else:
+                            expected_tag = "screen" if package.extension_id == "companion.screen.native" else package.extension_id
+                            self.assertRegex(build, rf"^{expected_tag}\.[0-9a-f]{{12}}$")
+                value = IntegrationRegistry(context).snapshot(native_extensions=registry)
+                bundled = value["extensions"]
+                self.assertEqual({item["capability_id"] for item in bundled},
+                    {"content", "image", "screen", "reality", "together", "live"})
+                for item in bundled:
+                    self.assertEqual(item["kind"], "native_extension")
+                    self.assertEqual(item["owner"], "companion_v2")
+                    base, separator, build = item["version"].partition("+")
+                    self.assertEqual(base, PRODUCT_VERSION, item["capability_id"])
+                    if separator:
+                        if item["capability_id"] == "image":
+                            self.assertRegex(build, r"^image\.[0-9a-f]{64}$")
+                        else:
+                            self.assertRegex(build, rf"^{item['capability_id']}\.[0-9a-f]{{12}}$")
+                    self.assertTrue(item["status_connected"])
+                    self.assertFalse(item["assembled"])
+                    self.assertFalse(item["runtime_ready"])
+                    self.assertEqual(item["runtime"]["state"], "inactive")
+                    self.assertEqual(item["pages"], [])
+                self.assertTrue(all(lease.state == "inactive" and lease._start_task is None
+                                    for lease in leases))
+            finally:
+                await registry.aclose()
 
 
 class ExternalProviderCatalogTests(unittest.TestCase):
@@ -174,8 +180,9 @@ class ExternalProviderCatalogTests(unittest.TestCase):
                             for value in entry["furniture"].values()))
 
     def test_video_vision_stays_out_of_the_bundled_catalog(self):
-        self.assertEqual(len(BUNDLED_EXTENSIONS), 7)
+        self.assertEqual(len(BUNDLED_EXTENSIONS), 6)
         self.assertNotIn("video_vision", {item["capability_id"] for item in BUNDLED_EXTENSIONS})
+        self.assertNotIn("game", {item["capability_id"] for item in BUNDLED_EXTENSIONS})
 
     def test_snapshot_lists_installed_provider_without_inventing_status(self):
         star = NS(root_dir_name=self.SPEC, name="视频理解", version="1.2.3", activated=True,
@@ -193,6 +200,47 @@ class ExternalProviderCatalogTests(unittest.TestCase):
         self.assertIsNone(item["enabled"])
         self.assertIsNone(item["runtime_ready"])
         self.assertEqual(value["summary"]["provider_count"], len(EXTERNAL_PROVIDERS))
+
+
+class ExternalGameProviderCatalogTests(unittest.TestCase):
+    """Game companion is strictly an external provider plugin (never bundled)."""
+
+    SPEC = "astrbot_plugin_game_companion"
+
+    def entry(self):
+        return next(item for item in EXTERNAL_PROVIDERS if item["plugin_id"] == self.SPEC)
+
+    def test_game_companion_registered_as_external_provider_only(self):
+        entry = self.entry()
+        self.assertEqual(set(entry),
+            {"plugin_id", "capability_id", "label", "description", "furniture"})
+        self.assertEqual(entry["capability_id"], "game_companion")
+        self.assertEqual(entry["label"], "星光游戏伴侣")
+        self.assertIn("astrbot_plugin_game_companion", entry["description"])
+        self.assertNotIn("game", {item["extension_id"] for item in BUNDLED_EXTENSIONS})
+
+    def test_snapshot_reads_external_game_companion_status_contract(self):
+        api = NS(
+            api_version="companion.external-game.v1",
+            companion_v2_status=lambda: {
+                "schema": STATUS_SCHEMA,
+                "plugin_id": self.SPEC,
+                "enabled": True,
+                "runtime_ready": True,
+                "secret": "drop-me",
+            },
+        )
+        star = NS(root_dir_name=self.SPEC, name="星光游戏伴侣", version="0.16.3",
+                  activated=True, star_cls=NS(extension_api=api), pages=["游戏管理台"])
+        value = IntegrationRegistry(NS(get_all_stars=lambda: [star])).snapshot()
+        item = next(p for p in value["providers"] if p["plugin_id"] == self.SPEC)
+        self.assertEqual(item["owner"], "external")
+        self.assertEqual(item["integration_state"], "connected")
+        self.assertTrue(item["status_connected"])
+        self.assertTrue(item["enabled"])
+        self.assertTrue(item["runtime_ready"])
+        self.assertIn("游戏管理台", item["pages"])
+        self.assertNotIn("drop-me", json.dumps(value))
 
 
 class MultiIntegrationTests(MultiFixture, unittest.IsolatedAsyncioTestCase):

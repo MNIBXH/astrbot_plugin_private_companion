@@ -13,7 +13,8 @@ const flush = () => new Promise(resolve => setImmediate(resolve));
 const settle = async () => { for (let i = 0; i < 12; i += 1) await flush(); };
 
 function harness({status, responses = {}, targets = [], refreshedTargets = targets, accounts = [], personas = [],
-  bridgeResponses = {}, configEditorsAvailable = true, confirmResult = true, directoryError = null}) {
+  bridgeResponses = {}, configEditorsAvailable = true, confirmResult = true, directoryError = null,
+  stepInstance = null}) {
   const calls = [];
   const bridgeCalls = [];
   const editorCalls = [];
@@ -84,7 +85,8 @@ function harness({status, responses = {}, targets = [], refreshedTargets = targe
   }};
   const configEditors = configEditorsAvailable ? {create(kinds, rootProvider, views, endpoint) {
     editorCalls.push({kinds: [...kinds], host: rootProvider(), views, endpoint});
-    return {restore() {}, paint() {}, read() {}, stop() { editorStops.push([...kinds]); }};
+    return {restore() {}, paint() {}, read() {}, stop() { editorStops.push([...kinds]); },
+      state: {instances: stepInstance ? [stepInstance] : []}};
   }} : null;
   const sandbox = {window: {CompanionProduct: product, CompanionConfigEditors: configEditors,
     navigate: (...args) => navigation.push(args),
@@ -99,6 +101,7 @@ function harness({status, responses = {}, targets = [], refreshedTargets = targe
     isDirty: () => false, isBusy: () => modelBusy};
   vm.runInNewContext(fs.readFileSync(path.join(path.dirname(sourcePath), 'migration-config-review.js'), 'utf8'), sandbox);
   vm.runInNewContext(fs.readFileSync(path.join(path.dirname(sourcePath), 'migration-config-table.js'), 'utf8'), sandbox);
+  vm.runInNewContext(fs.readFileSync(path.join(path.dirname(sourcePath), 'legacy-migration-wizard.js'), 'utf8'), sandbox);
   vm.runInNewContext(source, sandbox);
   return {
     calls,
@@ -611,6 +614,18 @@ test('first-run stages follow the old guide layout with grouped steps, time hint
   assert.match(page.html, /选择插件通用模型/);
 });
 
+test('the ready guide flags confirmed empty profiles and leaves unread profiles alone', async () => {
+  const page = harness({status: {...readyStatus(), profile_summary: {
+    role_profile_saved: false, relationship_profile_saved: null,
+  }}});
+  page.mount();
+  await settle();
+
+  assert.match(page.html, /首次设置已完成/);
+  assert.match(page.html, /角色档案为空/);
+  assert.doesNotMatch(page.html, /关系档案为空/);
+});
+
 test('confirming the core window advances to model without preparing early', async () => {
   const page = harness({status: {step: 'binding', mode: {accounts: 'single', personas: 'single'},
     mode_requires_reload: false, binding: {pending: true, account_id: '100', participant_id: '200'},
@@ -624,6 +639,27 @@ test('confirming the core window advances to model without preparing early', asy
 
   assert.ok(page.calls.some(item => item.method === 'POST' && item.route === 'setup/binding/confirm'));
   assert.ok(!page.calls.some(item => item.route === 'setup/prepare'));
+});
+
+test('invalid setup progress exposes a confirmed backup and reset action', async () => {
+  const invalid = Object.assign(new Error('setup_progress_invalid_json'), {code: 'setup_progress_invalid_json'});
+  const restored = {step: 'binding', binding_confirmed: false, ready: false};
+  const page = harness({status: restored, responses: {
+    'GET setup/status': [invalid, restored],
+    'POST setup/progress/reset': {reset: true, backup: 'progress.invalid-fixture.json'},
+  }});
+  page.mount();
+  await settle();
+  assert.match(page.html, /setup\/progress\.json 的 JSON 格式有误/);
+  assert.match(page.html, /备份并重置引导进度/);
+
+  page.click('reset-progress');
+  await settle();
+  assert.match(page.prompts.at(-1).message, /备份到插件的 setup 目录/);
+  assert.equal(page.calls.find(item => item.route === 'setup/progress/reset').body.confirm, true);
+  assert.match(page.html, /原文件已备份到 setup\/progress\.invalid-fixture\.json/);
+  assert.doesNotMatch(page.html, /备份并重置引导进度/);
+  page.unmount();
 });
 
 test('fixed profile binding conflicts remain visible after plugin reload', async () => {
@@ -1252,7 +1288,28 @@ test('the guide carries the proactive, schedule and group steps with their edito
     assert.match(page.html, /data-setup-action="complete-step"/, step);
     assert.match(page.html, /data-setup-action="skip-step"/, step);
     assert.deepEqual(page.editorCalls.at(-1).kinds, kinds, step);
+    assert.equal(page.editorCalls.at(-1).endpoint, '/astrbot_plugin_private_companion/setup/config', step);
   }
+});
+
+test('completing a settings step keeps the editor and saves its draft first', async () => {
+  let dirty = true;
+  const instance = {dirty: () => dirty, state: {status: {}}, async saveBeforeLeave() {
+    dirty = false;
+    return true;
+  }};
+  const page = harness({status: {step: 'proactive', prepared: true, ready: false}, stepInstance: instance,
+    responses: {'POST setup/complete': () => { assert.equal(dirty, false); return {}; }}});
+  page.mount();
+  await settle();
+  page.click('refresh');
+  await settle();
+  assert.equal(page.editorCalls.length, 1);
+  assert.equal(dirty, true);
+  page.click('complete-step');
+  await settle();
+  assert.equal(page.calls.filter(call => call.route === 'setup/complete').length, 1);
+  assert.equal(dirty, false);
 });
 
 test('quick setup edits common V2 settings in place without leaving the start page', async () => {
