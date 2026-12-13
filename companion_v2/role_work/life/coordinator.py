@@ -1,7 +1,9 @@
 """Host lifecycle for independently bound private role routines."""
 
 import asyncio
+from contextlib import contextmanager
 from datetime import time, timedelta
+import threading
 from zoneinfo import ZoneInfo
 
 from companion_v2.execution.models import TaskError
@@ -11,6 +13,7 @@ from .runtime import RoleLifeRuntime
 from .configuration import values
 from .scheduling import next_bedtime, project_sleep_occurrence, sleep_rhythm
 from .physiology import recommended_sleep_minutes
+from .timezone_policy import effective_sleep_settings
 
 
 class RoleLifeCoordinator:
@@ -19,6 +22,7 @@ class RoleLifeCoordinator:
         self.routines = {}
         self._generation = None
         self._closed = False
+        self._tick_local = threading.local()
 
     def for_context(self, context):
         if context.scope.kind is not ScopeKind.PRIVATE:
@@ -93,27 +97,59 @@ class RoleLifeCoordinator:
         return await self.app.journal_triggers.daily(schedule.context, schedule.event, local_date=day,
             timezone=schedule.timezone, role_instruction=schedule.role_instruction)
 
+    @contextmanager
+    def election_tick(self):
+        """Scope per-owner sleep-executor election & refresh deduplication to one tick."""
+        previous = getattr(self._tick_local, "state", None)
+        if previous is not None:
+            yield previous
+            return
+        state = {"refreshed": set(), "executors": {}}
+        self._tick_local.state = state
+        try:
+            yield state
+        finally:
+            self._tick_local.state = None
+
+    def refresh_once_in_tick(self, routine):
+        """Call ``routine.refresh()`` at most once per active election tick."""
+        state = getattr(self._tick_local, "state", None)
+        if state is None:
+            routine.refresh()
+            return
+        key = routine.context.key if routine.context is not None else id(routine)
+        if key not in state["refreshed"]:
+            state["refreshed"].add(key)
+            routine.refresh()
+
     def advance(self):
-        if not self._closed:
-            for routine in tuple(self.routines.values()):
+        if self._closed:
+            return
+        with self.election_tick():
+            for routine in tuple(dict.fromkeys(self.routines.values())):
                 routine.advance()
 
     def _in_read_snapshot(self):
         configuration = getattr(self.app, "configuration", None)
         for store in (getattr(self.app, "runtime", None), getattr(configuration, "store", None)):
-            diagnostic = getattr(getattr(store, "_read_snapshot_diagnostics", None), "current", None)
+            current = getattr(store, "current_read_snapshot", None)
+            diagnostic = current() if callable(current) else None
             if diagnostic is not None and not diagnostic.get("writer_owned"):
                 return True
         return False
 
     def _select_sleep_executor(self, routine, *, refresh, now=None):
+        state = getattr(self._tick_local, "state", None)
+        cache_key = (routine.owner, bool(refresh))
+        if state is not None and now is None and cache_key in state["executors"]:
+            return state["executors"][cache_key]
         eligible = []
-        for candidate in tuple(self.routines.values()):
+        for candidate in tuple(dict.fromkeys(self.routines.values())):
             if candidate.owner != routine.owner or candidate._closed or candidate._retired or candidate.instruction is None:
                 continue
             try:
                 if refresh:
-                    candidate.refresh()
+                    self.refresh_once_in_tick(candidate)
                     if candidate.settings and candidate.settings["enabled"] and candidate.settings["sleep_enabled"]:
                         candidate.authorize()
                         eligible.append((candidate, candidate._next_sleep))
@@ -124,7 +160,10 @@ class RoleLifeCoordinator:
                         eligible.append((candidate, next_sleep))
             except (TaskError, ValueError, KeyError):
                 continue
-        return min(eligible, key=lambda item: item[0].context.key) if eligible else (None, None)
+        selected = min(eligible, key=lambda item: item[0].context.key) if eligible else (None, None)
+        if state is not None and now is None:
+            state["executors"][cache_key] = selected
+        return selected
 
     def owns_sleep_schedule(self, routine):
         return self.sleep_executor(routine) is routine
@@ -134,7 +173,8 @@ class RoleLifeCoordinator:
         return executor
 
     def sleep_schedule_status(self, routine, config, *, body_sleep=None, now=None):
-        settings = values(config)
+        settings, policy = effective_sleep_settings(
+            self.app.runtime, routine.context, values(config), life_snapshot=config)
         now = now or self.app.now()
         executor, next_at = (
             self._select_sleep_executor(routine, refresh=False, now=now)
@@ -171,7 +211,10 @@ class RoleLifeCoordinator:
         return {"shared": True, "owner": {"installation_id": routine.context.scope.installation_id,
                     "bot_id": routine.context.scope.bot_id, "role_id": routine.context.role_binding.role.subject_id},
             "enabled": settings["sleep_enabled"], "time": settings["sleep_time"],
-            "timezone": settings["sleep_timezone"], "duration_minutes": settings["sleep_minutes"],
+            "timezone": settings["sleep_timezone"], "timezone_mode": policy.effective_mode,
+            "effective_role_timezone": policy.effective_role_timezone,
+            "user_timezone": policy.user_timezone, "is_cross_timezone": policy.is_cross_timezone,
+            "duration_minutes": settings["sleep_minutes"],
             "variation_minutes": settings["sleep_variation_minutes"],
             "window_minutes": settings["sleep_window_minutes"],
             "recommended_duration_minutes": planned_minutes, "physiology": profile,

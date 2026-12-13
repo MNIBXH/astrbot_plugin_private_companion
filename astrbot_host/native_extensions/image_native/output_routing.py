@@ -4,25 +4,39 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import ipaddress
 import json
 import math
 import re
+import time
 from dataclasses import replace
+from io import BytesIO
 from pathlib import Path
 from urllib.request import getproxies, proxy_bypass
-from urllib.parse import urlsplit, urlunsplit
+from urllib.parse import quote, urljoin, urlsplit, urlunsplit
 
 import aiohttp
 
 from .backends import NativeTransportBackend
+from .comfyui_service import ComfyUIIdleUnloader
+from .image_native_client import ObjectInfoCache
 from .nai_backend import NAIImageBackend
-from .output_configuration import (XAI_PLATFORM, accepted_request_fields, image_model_family,
-                                   is_xai_image_host)
+from .output_configuration import (XAI_PLATFORM, accepted_request_fields, endpoint_timeout_seconds,
+                                   image_model_family, is_xai_image_host,
+                                   normalize_comfyui_idle_unload_seconds, uses_minimax_h3)
 from .owner import checked
 from .types import (MAX_REFERENCE_IMAGES, BackendResult, NativeImageError,
-                    aspect_ratio_dimensions, fingerprint)
+                    aspect_ratio_dimensions, fingerprint, normalize_characters)
 
 OPENAI_COMPATIBLE_PLATFORMS = frozenset({"openai", "openrouter", "agnes", "sensenova", "doubao"})
+DOUBAO_PLATFORM = "doubao"
+DOUBAO_SIZE_LABELS = frozenset({"1K", "2K", "3K", "4K"})
+MODELSCOPE_PLATFORM = "modelscope"
+MODELSCOPE_TASK_TYPE = "image_generation"
+MODELSCOPE_DEFAULT_POLL_INTERVAL_SECONDS = 2.0
+MODELSCOPE_SUCCESS_STATUSES = frozenset({"SUCCEED", "SUCCEEDED", "SUCCESS", "COMPLETED"})
+MODELSCOPE_FAILURE_STATUSES = frozenset({"FAILED", "FAIL", "ERROR", "CANCELED", "CANCELLED"})
+MODELSCOPE_PENDING_STATUSES = frozenset({"PENDING", "RUNNING", "PROCESSING", "QUEUED", "SUBMITTED", "CREATED", ""})
 OPENAI_IMAGE_SUFFIXES = ("/images/generations", "/images/edits")
 MINIMAX_IMAGE_SUFFIX = "/image_generation"
 BAILIAN_IMAGE_SUFFIX = "/api/v1/services/aigc/multimodal-generation/generation"
@@ -129,7 +143,8 @@ REJECTED_REQUEST = "request_invalid"
 ABORTING_CODES = frozenset({"image_authority_revoked", "image_provider_stopped",
                            "image_usage_unavailable", "model_budget_exhausted", "model_budget_policy_changed",
                            "image_model_task_mismatch", "image_model_provider_unavailable",
-                           "image_model_session_closed", "model_request_already_started"})
+                           "image_model_session_closed", "model_request_already_started",
+                           "invalid_image_characters"})
 
 MAX_ERROR_BODY_BYTES = 4096
 MAX_ERROR_DETAIL_CHARS = 160
@@ -142,6 +157,137 @@ _CONTROL_CHARS = {code: " " for code in (*range(0, 32), *range(127, 160))}
 _BEARER = re.compile(r"(?i)\bBearer\s+[^\s,;\"']+")
 _USERINFO = re.compile(r"(?i)\b([a-z][a-z0-9+.-]*://)[^/?#\s@]+@")
 _RETRY_AFTER = re.compile(r"[0-9]{1,6}")
+_IMAGE_RESULT_DEPTH = 4
+_FAILED_IMAGE_STATES = frozenset({
+    "failed", "error", "incomplete", "cancelled", "canceled",
+})
+_NONFINAL_IMAGE_STATES = _FAILED_IMAGE_STATES | {
+    "queued", "pending", "running", "processing", "in_progress", "partial_image", "progress",
+}
+
+
+def _image_payload_states(payload, *, event=""):
+    states = {event.lower().rsplit(".", 1)[-1]}
+    if isinstance(payload, dict):
+        states.add(str(payload.get("status") or "").strip().lower())
+        states.add(str(payload.get("type") or "").lower().rsplit(".", 1)[-1])
+        if payload.get("error"):
+            states.add("error")
+    return states
+
+
+def _may_have_image_result(payload):
+    if _NONFINAL_IMAGE_STATES & _image_payload_states(payload):
+        return False
+    return not isinstance(payload, dict) or payload.get("type") not in (
+        "input_image", "input_text", "function_call", "function_call_output",
+    )
+
+
+def _image_location(value):
+    if isinstance(value, dict):
+        value = value.get("url")
+    if not isinstance(value, str) or not value.strip():
+        return None
+    value = value.strip()
+    if value.lower().startswith("data:image/"):
+        return {"b64_json": value}
+    try:
+        remote = urlsplit(value)
+    except ValueError:
+        return None
+    if remote.scheme in {"http", "https"} and remote.hostname and not (remote.username or remote.password):
+        return {"url": value}
+    return None
+
+
+def _compatible_image_entry(payload, *, depth=0, image_collection=False):
+    """Find the first image in known gateway result containers."""
+    if depth > _IMAGE_RESULT_DEPTH or not _may_have_image_result(payload):
+        return None
+    if isinstance(payload, list):
+        for item in payload:
+            entry = _compatible_image_entry(item, depth=depth + 1, image_collection=image_collection)
+            if entry is not None:
+                return entry
+        return None
+    if not isinstance(payload, dict):
+        return _image_location(payload) if image_collection else None
+    kind = payload.get("type")
+    for key in ("b64_json", "b64", "image_base64", "base64"):
+        value = payload.get(key)
+        if isinstance(value, str) and value.strip():
+            return {"b64_json": value}
+    if kind == "image_generation_call":
+        result = payload.get("result")
+        if isinstance(result, str) and result.strip():
+            return _image_location(result) or {"b64_json": result}
+    for key in (("image_url", "image", "url") if image_collection else ("image_url", "image")):
+        entry = _image_location(payload.get(key))
+        if entry is not None:
+            return entry
+    if image_collection:
+        for key in ("image_base64", "image_urls"):
+            values = payload.get(key)
+            if isinstance(values, list):
+                for value in values:
+                    if isinstance(value, str) and value.strip():
+                        entry = {"b64_json": value} if key == "image_base64" else _image_location(value)
+                        if entry is not None:
+                            return entry
+    for key in ("data", "images", "output", "results"):
+        if key in payload:
+            entry = _compatible_image_entry(
+                payload[key], depth=depth + 1, image_collection=key in {"data", "images"},
+            )
+            if entry is not None:
+                return entry
+    if kind in ("response.completed", "response.done"):
+        return _compatible_image_entry(payload.get("response"), depth=depth + 1)
+    return None
+
+
+def _parse_compatible_image_payload(raw):
+    """Use complete image results in SSE bodies, including those followed by metadata."""
+    try:
+        return json.loads(raw)
+    except (ValueError, UnicodeError) as original_error:
+        try:
+            lines = raw.decode("utf-8-sig").splitlines()
+        except UnicodeError:
+            raise original_error from None
+        data = []
+        event = ""
+        last_payload = image_payload = None
+        has_json_frame = False
+        lines.append("")
+        for line in lines:
+            if line.startswith("event:"):
+                event = line[6:].strip()
+            elif line.startswith("data:"):
+                value = line[5:].lstrip(" ")
+                if value != "[DONE]":
+                    data.append(value)
+            elif not line.strip():
+                if data:
+                    try:
+                        payload = json.loads("\n".join(data))
+                    except ValueError:
+                        payload = None
+                    if isinstance(payload, (dict, list)):
+                        has_json_frame = True
+                        states = _image_payload_states(payload, event=event)
+                        if _FAILED_IMAGE_STATES & states:
+                            image_payload = last_payload = None
+                        elif not _NONFINAL_IMAGE_STATES & states:
+                            last_payload = payload
+                            if _compatible_image_entry(payload) is not None:
+                                image_payload = payload
+                data.clear()
+                event = ""
+        if not has_json_frame:
+            raise
+        return image_payload if image_payload is not None else last_payload
 
 
 def _flatten(value: str) -> str:
@@ -183,13 +329,21 @@ def _redact(value: str, secrets) -> str:
     return _BEARER.sub("Bearer ***", result)
 
 
-def _secrets(config, prompt: str = "", negative_prompt: str = ""):
+def _secrets(config, invocation):
     values = [config.get("api_key")]
     headers = config.get("custom_headers")
     if isinstance(headers, dict):
         values.extend(headers.values())
-    values.extend((prompt, negative_prompt))
-    return tuple(value for value in values if isinstance(value, str) and len(value) >= 4)
+    values.extend((invocation.prompt, invocation.negative_prompt))
+    arguments = invocation.envelope.get("arguments")
+    if isinstance(arguments, dict):
+        values.append(arguments.get("prompt"))
+        characters = arguments.get("characters")
+        if isinstance(characters, list):
+            values.extend(entry["prompt"].strip() for entry in characters
+                          if isinstance(entry, dict) and isinstance(entry.get("prompt"), str))
+    return tuple(sorted({value for value in values if isinstance(value, str) and len(value) >= 4},
+                        key=len, reverse=True))
 
 
 def _error_fields(raw: bytes) -> dict:
@@ -253,6 +407,49 @@ def _diagnostic(config, status: int, reason: str, detail: str, retry_after: str 
             "scope": scope}
 
 
+def _unconfirmed_image_response(config, *, status, content_type, raw, url, reason,
+                                payload=None, entries=None):
+    """Keep redacted structure evidence when a successful HTTP body has no usable image."""
+    keys = []
+    if isinstance(payload, dict):
+        keys = sorted(str(key)[:64] for key in payload)[:8]
+    entry_type = type(entries).__name__ if entries is not None else "missing"
+    entry_count = len(entries) if isinstance(entries, list) else 0
+    model = str(config.get("model") or "").replace("\r", "").replace("\n", "")[:80]
+    content_type = str(content_type or "").replace("\r", "").replace("\n", "")[:96]
+    try:
+        path = urlsplit(url).path[:160]
+    except (TypeError, ValueError):
+        path = ""
+    detail = (
+        f"model={model} path={path} ct={content_type} len={len(raw)} "
+        f"keys={json.dumps(keys, ensure_ascii=False)} entries_type={entry_type} entries_count={entry_count}"
+    )
+    return NativeImageError(
+        "backend_result_unconfirmed",
+        unconfirmed=True,
+        diagnostics=(_diagnostic(config, int(status or 0), reason, detail),),
+    )
+
+
+def _decode_openai_image_b64(value):
+    """Decode plain or data-URL base64 while allowing transport whitespace."""
+    if not isinstance(value, str):
+        raise ValueError("image base64 must be text")
+    encoded = value.strip()
+    if encoded[:5].lower() == "data:":
+        header, separator, encoded = encoded.partition(",")
+        if not separator or ";base64" not in header.lower():
+            raise ValueError("image data URL is malformed")
+    encoded = re.sub(r"\s+", "", encoded)
+    if not encoded:
+        raise ValueError("image base64 is empty")
+    remainder = len(encoded) % 4
+    if remainder in (2, 3) and "=" not in encoded:
+        encoded += "=" * (4 - remainder)
+    return base64.b64decode(encoded, validate=True)
+
+
 def _backend_config(backend) -> dict:
     config = getattr(backend, "config", None)
     return config if isinstance(config, dict) else {}
@@ -283,7 +480,7 @@ class Rejected(NativeImageError):
         super().__init__(code, diagnostics=(diagnostic,), unconfirmed=False)
 
 
-def operation_url(base: str, operation: str, platform: str) -> str:
+def operation_url(base: str, operation: str, platform: str, *, minimax_h3: bool = False) -> str:
     """Return the final request URL without nesting a second operation path.
 
     An admin may paste a root address, a complete operation URL or a URL that
@@ -303,16 +500,96 @@ def operation_url(base: str, operation: str, platform: str) -> str:
         return urlunsplit((parsed.scheme, parsed.netloc, path + BAILIAN_IMAGE_SUFFIX,
                            parsed.query, ""))
     if platform == "minimax":
-        suffix = MINIMAX_IMAGE_SUFFIX
-        known = (MINIMAX_IMAGE_SUFFIX,)
+        suffix = "/images/generations" if minimax_h3 else MINIMAX_IMAGE_SUFFIX
+        known = (MINIMAX_IMAGE_SUFFIX, "/images/generations")
+    elif platform in {DOUBAO_PLATFORM, MODELSCOPE_PLATFORM}:
+        # Volcengine Ark Seedream accepts both text-to-image and reference-image
+        # edits on /images/generations as JSON; ModelScope submits async tasks
+        # to /images/generations as well.
+        suffix = "/images/generations"
+        known = OPENAI_IMAGE_SUFFIXES
     else:
-        suffix = "/images/edits" if operation == "edit" else "/images/generations"
+        suffix = "/images/edits" if operation in {"edit", "mask_edit"} else "/images/generations"
         known = OPENAI_IMAGE_SUFFIXES
     for candidate in known:
         if path.endswith(candidate):
             path = path[:-len(candidate)]
             break
+    if minimax_h3 and not path:
+        path = "/v1"
     return urlunsplit((parsed.scheme, parsed.netloc, path + suffix, parsed.query, ""))
+
+
+def modelscope_task_url(base: str, task_id: str) -> str:
+    """Build ModelScope's async task status URL (``<base>/tasks/<task_id>``)."""
+    parsed = urlsplit(base)
+    path = parsed.path.rstrip("/")
+    for candidate in OPENAI_IMAGE_SUFFIXES:
+        if path.endswith(candidate):
+            path = path[:-len(candidate)]
+            break
+    return urlunsplit((parsed.scheme, parsed.netloc, path + "/tasks/" + quote(str(task_id), safe=""),
+                       parsed.query, ""))
+
+
+def modelscope_image_body(
+    config,
+    prompt: str,
+    negative_prompt: str = "",
+    *,
+    requested_ratio: str | None = None,
+) -> dict:
+    """Minimal ModelScope async image-generation payload."""
+    payload = {"model": config.get("model", ""), "prompt": prompt}
+    if isinstance(negative_prompt, str) and negative_prompt.strip():
+        payload["negative_prompt"] = negative_prompt.strip()
+    if requested_ratio:
+        width, height = aspect_ratio_dimensions(
+            requested_ratio,
+            base_width=int(config.get("width", 1024) or 1024),
+            base_height=int(config.get("height", 1024) or 1024),
+        )
+        payload["size"] = f"{width}x{height}"
+    return payload
+
+
+def modelscope_image_entries(payload: object) -> list:
+    """Extract image URL / base64 entries from a ModelScope task or sync reply."""
+    if not isinstance(payload, dict):
+        return []
+    entries = []
+    for key in ("output_images", "images", "results", "data"):
+        raw = payload.get(key)
+        if not isinstance(raw, list):
+            continue
+        for item in raw:
+            if isinstance(item, str) and item.strip():
+                entries.append({"url": item.strip()})
+            elif isinstance(item, dict):
+                url = item.get("url") or item.get("image")
+                b64 = item.get("b64_json")
+                if isinstance(b64, str) and b64:
+                    entries.append({"b64_json": b64})
+                elif isinstance(url, str) and url.strip():
+                    entries.append({"url": url.strip()})
+        if entries:
+            return entries
+    return entries
+
+
+def _reference_data_url(raw: bytes) -> str:
+    """Encode reference image bytes as a lowercase-MIME RFC 2397 data URL for Ark Seedream."""
+    if raw.startswith(b"\x89PNG\r\n\x1a\n"):
+        mime = "image/png"
+    elif raw.startswith(b"\xff\xd8\xff"):
+        mime = "image/jpeg"
+    elif raw[:4] == b"RIFF" and raw[8:12] == b"WEBP":
+        mime = "image/webp"
+    elif raw.startswith((b"GIF87a", b"GIF89a")):
+        mime = "image/gif"
+    else:
+        mime = "image/png"
+    return f"data:{mime};base64,{base64.b64encode(raw).decode('ascii')}"
 
 
 def bailian_image_body(
@@ -368,6 +645,23 @@ def openai_aspect_size(config: dict, aspect_ratio: str) -> str:
     return f"{width}x{height}"
 
 
+def minimax_h3_image_entries(payload, config, secrets):
+    entries = payload.get("data") if isinstance(payload, dict) else None
+    if isinstance(entries, list):
+        images = [item for item in entries if isinstance(item, dict) and "error" not in item
+                  and (item.get("b64_json") or item.get("url"))]
+        if images:
+            return images
+        # A single-image call with a per-image error was definitively rejected.
+        if len(entries) == 1 and isinstance(entries[0], dict):
+            error = entries[0].get("error")
+            if isinstance(error, dict) and error.get("code"):
+                detail = _error_detail(json.dumps({"error": error}).encode(), secrets)
+                diagnostic = _diagnostic(config, 200, "image_failed", detail, scope=failure_scope(422, detail))
+                raise NativeImageError("native_endpoint_rejected", unconfirmed=False, diagnostics=(diagnostic,))
+    raise NativeImageError("backend_result_unconfirmed")
+
+
 def bailian_image_entries(payload: dict) -> list:
     """Extract image URLs from DashScope's multimodal-generation response."""
     output = payload.get("output") if isinstance(payload, dict) else None
@@ -415,6 +709,11 @@ def effective_platform(config):
         if (host == "dashscope.aliyuncs.com" or host.endswith(".dashscope.aliyuncs.com")) \
                 and "/compatible-mode/" not in (parsed.path or "").lower():
             return "bailian"
+        if (host == "volces.com" or host.endswith(".volces.com")
+                or host == "volcengine.com" or host.endswith(".volcengine.com")):
+            return DOUBAO_PLATFORM
+        if host == "modelscope.cn" or host.endswith(".modelscope.cn"):
+            return MODELSCOPE_PLATFORM
     return platform
 
 
@@ -468,7 +767,7 @@ def resolve_platform(config):
     host = urlsplit(base).hostname or ""
     if host == "x.ai" or host.endswith(".x.ai"):
         return XAI_PLATFORM
-    if "minimax" in host or model in {"image-01", "image-01-live"}:
+    if uses_minimax_h3(config) or "minimax" in host or model in {"image-01", "image-01-live"}:
         return "minimax"
     if "openrouter.ai" in host:
         return "openrouter"
@@ -485,6 +784,13 @@ def resolve_platform(config):
     if host == "generativelanguage.googleapis.com":
         return "gemini"
     return "openai"
+
+
+def _prompt_with_exclusions(prompt, negative_prompt):
+    negative = str(negative_prompt or "").strip()
+    if not negative:
+        return prompt
+    return prompt.rstrip() + "\nAvoid: " + negative
 
 
 _REFERENCE_ROLE_INSTRUCTIONS = {
@@ -519,6 +825,68 @@ def _prompt_with_reference_roles(prompt, references):
     )
 
 
+def _supports_openai_mask_edit(config: dict, platform: str) -> bool:
+    """Return True when an online endpoint supports OpenAI ``/v1/images/edits`` ``mask``."""
+    if platform != "openai":
+        return False
+    max_refs = config.get("max_reference_images", MAX_REFERENCE_IMAGES)
+    if type(max_refs) is not int or max_refs <= 0:
+        return False
+    explicit = config.get("supports_mask_edit")
+    if explicit is False:
+        return False
+    if explicit is True:
+        return True
+    model = str(config.get("model", "") or "").strip()
+    if image_model_family(model) == "gpt-image":
+        return True
+    base_name = model.rsplit("/", 1)[-1].casefold()
+    return base_name.startswith(("dall-e-2", "dalle-2"))
+
+
+def _openai_mask_png_bytes(source_bytes: bytes, mask_bytes: bytes) -> tuple[bytes, bytes]:
+    """Convert V2 source + grayscale mask (255=edit, 0=keep) to OpenAI RGBA PNG (alpha=0 edit, 255 keep)."""
+    try:
+        from PIL import Image, ImageChops, ImageOps
+    except ImportError as exc:
+        raise NativeImageError("native_image_dependency_missing", unconfirmed=False) from exc
+    try:
+        source_img = Image.open(BytesIO(source_bytes))
+        source_img.load()
+        source_rgba = source_img.convert("RGBA")
+    except (OSError, ValueError) as exc:
+        raise NativeImageError("mask_source_invalid", unconfirmed=False) from exc
+    try:
+        mask_img = Image.open(BytesIO(mask_bytes))
+        mask_img.load()
+        if mask_img.mode == "RGB":
+            red, green, blue = mask_img.split()
+            if ImageChops.difference(red, green).getbbox() or ImageChops.difference(red, blue).getbbox():
+                raise ValueError("RGB mask channels must agree")
+            mask_l = red
+        elif mask_img.mode == "L":
+            mask_l = mask_img
+        else:
+            mask_l = mask_img.convert("L")
+    except (OSError, ValueError) as exc:
+        raise NativeImageError("edit_mask_invalid", unconfirmed=False) from exc
+    if source_rgba.size != mask_l.size:
+        raise NativeImageError("mask_dimension_mismatch", unconfirmed=False)
+    low, high = mask_l.getextrema()
+    if low != 0 or high == 0:
+        raise NativeImageError("edit_mask_empty", unconfirmed=False)
+    # V2 mask polarity: white (255) = edit, black (0) = preserve.
+    # OpenAI /images/edits mask PNG: transparent (alpha=0) = edit, opaque (alpha=255) = preserve.
+    alpha = ImageOps.invert(mask_l)
+    mask_rgba = Image.new("RGBA", mask_l.size, (0, 0, 0, 255))
+    mask_rgba.putalpha(alpha)
+    src_buf = BytesIO()
+    source_rgba.save(src_buf, format="PNG")
+    mask_buf = BytesIO()
+    mask_rgba.save(mask_buf, format="PNG")
+    return src_buf.getvalue(), mask_buf.getvalue()
+
+
 class OnlineImageBackend:
     def __init__(self, config, network=None):
         self.config = config
@@ -537,6 +905,11 @@ class OnlineImageBackend:
                     return {"proxy": proxy}
         return {}
 
+    def _api_request_options(self, url):
+        if self.network.get("proxy_api_requests") is True:
+            return self._request_options(url)
+        return {}
+
     @property
     def operations(self):
         config = self.config
@@ -551,11 +924,16 @@ class OnlineImageBackend:
             return ("generate",)
         if platform == "bailian":
             return ("generate",)
+        if platform == MODELSCOPE_PLATFORM:
+            return ("generate",)
         if platform == XAI_PLATFORM:
             return (("generate", "edit") if xai_reference_limit(config) > 0 else ("generate",))
         if platform in OPENAI_COMPATIBLE_PLATFORMS:
-            return (("generate", "edit") if config.get("max_reference_images", MAX_REFERENCE_IMAGES) > 0
-                    else ("generate",))
+            if config.get("max_reference_images", MAX_REFERENCE_IMAGES) > 0:
+                if _supports_openai_mask_edit(config, platform):
+                    return ("generate", "edit", "mask_edit")
+                return ("generate", "edit")
+            return ("generate",)
         return ()
 
     async def execute(self, invocation, references, before_dispatch):
@@ -564,15 +942,36 @@ class OnlineImageBackend:
         if not base or not config.get("model"):
             raise NativeImageError("native_endpoint_unconfigured", unconfirmed=False)
         platform = effective_platform(config)
-        if invocation.operation == "mask_edit" or (platform == "minimax" and invocation.operation != "generate"):
+        if invocation.operation == "mask_edit" and not _supports_openai_mask_edit(config, platform):
             raise NativeImageError("unsupported_image_operation", unconfirmed=False)
-        if platform == "bailian" and invocation.operation != "generate":
+        if platform == "minimax" and invocation.operation != "generate":
             raise NativeImageError("unsupported_image_operation", unconfirmed=False)
-        if platform not in OPENAI_COMPATIBLE_PLATFORMS and platform not in {"minimax", XAI_PLATFORM, "bailian"}:
+        if platform in {"bailian", MODELSCOPE_PLATFORM} and invocation.operation != "generate":
+            raise NativeImageError("unsupported_image_operation", unconfirmed=False)
+        if platform not in OPENAI_COMPATIBLE_PLATFORMS and platform not in {
+            "minimax", XAI_PLATFORM, "bailian", MODELSCOPE_PLATFORM,
+        }:
             raise NativeImageError("unsupported_image_platform", unconfirmed=False)
-        url = operation_url(base, invocation.operation, platform)
+        minimax_h3 = platform == "minimax" and uses_minimax_h3(config)
+        url = operation_url(base, invocation.operation, platform, minimax_h3=minimax_h3)
         requested_ratio = invocation.parameters.get("aspect_ratio")
-        if platform == "bailian":
+        if minimax_h3:
+            body = {"model": config["model"], "n": 1, "response_format": "b64_json",
+                    "prompt": _prompt_with_exclusions(invocation.prompt, invocation.negative_prompt)}
+            ratio = requested_ratio or config.get("ratio")
+            if ratio:
+                # H3 defaults to 4K when only a ratio is provided. Use the
+                # largest supported area within the saved canvas budget.
+                pixels = config["width"] * config["height"]
+                area = "1K"
+                if pixels >= 4096**2:
+                    area = "4K"
+                elif pixels >= 2048**2:
+                    area = "2K"
+                body.update(aspect_ratio=ratio, area=area)
+            else:
+                body["size"] = f"{config['width']}x{config['height']}"
+        elif platform == "bailian":
             if requested_ratio:
                 bailian_w, bailian_h = aspect_ratio_dimensions(
                     requested_ratio,
@@ -589,11 +988,22 @@ class OnlineImageBackend:
                 height=bailian_h,
             )
             kwargs = {"json": body}
+        elif platform == MODELSCOPE_PLATFORM:
+            body = modelscope_image_body(
+                config,
+                invocation.prompt,
+                invocation.negative_prompt,
+                requested_ratio=requested_ratio,
+            )
+            kwargs = {"json": body}
         else:
+            size_label = str(config.get("size_label") or "").strip().upper()
             if platform == "agnes" and config.get("size_label") in {"1K", "2K", "3K", "4K"}:
                 size = config["size_label"]
             elif requested_ratio:
                 size = openai_aspect_size(config, requested_ratio)
+            elif platform == DOUBAO_PLATFORM and size_label in DOUBAO_SIZE_LABELS:
+                size = size_label
             else:
                 size = f"{config['width']}x{config['height']}"
             # The optional request fields follow the model's protocol.  The official
@@ -602,10 +1012,14 @@ class OnlineImageBackend:
             # default there, while a dall-e endpoint keeps an explicit standard/hd.
             accepted = accepted_request_fields(platform, config.get("model", ""),
                                                quality=config.get("quality", ""),
-                                               response_format=config.get("response_format", ""))
-            request_prompt = (_prompt_with_reference_roles(invocation.prompt, references)
-                              if invocation.operation == "edit" else invocation.prompt)
-            body = {"model": config["model"], "prompt": request_prompt, "n": 1}
+                                               response_format=config.get("response_format", ""),
+                                               base_url=config.get("base_url", ""))
+            prompt_with_exclusions = _prompt_with_exclusions(invocation.prompt, invocation.negative_prompt)
+            request_prompt = (_prompt_with_reference_roles(prompt_with_exclusions, references)
+                              if invocation.operation == "edit" else prompt_with_exclusions)
+            body = {"model": config["model"], "prompt": request_prompt}
+            if platform != DOUBAO_PLATFORM:
+                body["n"] = 1
             if platform == XAI_PLATFORM:
                 # Grok Imagine rejects OpenAI's ``size`` field.  Generation takes a
                 # native ``aspect_ratio``/``resolution`` pair; an edit keeps the
@@ -629,13 +1043,25 @@ class OnlineImageBackend:
                 else:
                     divisor = math.gcd(config["width"], config["height"])
                     ratio = config.get("ratio") or f"{config['width'] // divisor}:{config['height'] // divisor}"
-                body = {"model": config["model"], "prompt": invocation.prompt,
+                body = {"model": config["model"], "prompt": prompt_with_exclusions,
                         "n": 1, "aspect_ratio": ratio,
                         "response_format": "base64"}
             elif accepted["quality"]:
                 body["quality"] = accepted["quality"]
             kwargs = None
-        if invocation.operation == "edit":
+        if invocation.operation == "mask_edit":
+            sources = [ref for ref in references if getattr(ref, "role", "") == "edit_source"]
+            masks = [ref for ref in references if getattr(ref, "role", "") == "edit_mask"]
+            if len(sources) != 1 or len(masks) != 1:
+                raise NativeImageError("mask_references_unavailable", unconfirmed=False)
+            source_png, mask_rgba_png = _openai_mask_png_bytes(sources[0].data, masks[0].data)
+            form = aiohttp.FormData()
+            for key, value in body.items():
+                form.add_field(key, str(value))
+            form.add_field("image", source_png, filename="image.png", content_type="image/png")
+            form.add_field("mask", mask_rgba_png, filename="mask.png", content_type="image/png")
+            kwargs = {"data": form}
+        elif invocation.operation == "edit":
             max_reference_images = (xai_reference_limit(config) if platform == XAI_PLATFORM
                                     else config.get("max_reference_images", MAX_REFERENCE_IMAGES))
             if (type(max_reference_images) is not int or max_reference_images < 1
@@ -649,6 +1075,11 @@ class OnlineImageBackend:
             if platform == XAI_PLATFORM:
                 # xAI edits take JSON ``image``/``images`` objects (Files API
                 # ids); they are filled in after the references are uploaded.
+                kwargs = {"json": body}
+            elif platform == DOUBAO_PLATFORM:
+                # Volcengine Ark Seedream 4.0+ accepts reference images inline as
+                # JSON ``image: [data_url, ...]`` on /images/generations.
+                body["image"] = [_reference_data_url(reference.data) for reference in references]
                 kwargs = {"json": body}
             else:
                 form = aiohttp.FormData()
@@ -666,8 +1097,12 @@ class OnlineImageBackend:
         custom_headers = config.get("custom_headers")
         if isinstance(custom_headers, dict):
             headers.update(custom_headers)
-        secrets = _secrets(config, invocation.prompt, invocation.negative_prompt)
-        timeout = aiohttp.ClientTimeout(total=config.get("timeout_seconds", 180))
+        submit_headers = dict(headers)
+        if platform == MODELSCOPE_PLATFORM:
+            submit_headers["X-ModelScope-Async-Mode"] = "true"
+        secrets = _secrets(config, invocation)
+        timeout = aiohttp.ClientTimeout(total=endpoint_timeout_seconds(config))
+        extra_receipt = {}
         async with aiohttp.ClientSession(timeout=timeout, trust_env=False) as session:
             uploaded = ()
             request_started = False
@@ -682,10 +1117,27 @@ class OnlineImageBackend:
                     else:
                         body["images"] = [{"file_id": file_id} for file_id in uploaded]
                 await checked(before_dispatch)
+                from ..image_prompt_capture import write_submission
+                if platform == "bailian":
+                    final_prompts = {key: body["input"].get(key) for key in ("messages", "negative_prompt")
+                                     if key in body.get("input", {})}
+                    parameters = dict(body.get("parameters", {}))
+                else:
+                    final_prompts = {"prompt": body.get("prompt", "")}
+                    parameters = {key: body[key] for key in
+                                  ("size", "quality", "aspect_ratio", "area", "resolution", "n") if key in body}
+                write_submission("online:" + platform, final_prompts, model=config.get("model", ""),
+                                 parameters=parameters, reference_roles=[ref.role for ref in references],
+                                 boundary="http_request_body")
                 request_started = True
-                async with session.post(url, headers=headers, allow_redirects=False, **kwargs) as response:
+                async with session.post(url, headers=submit_headers, allow_redirects=False,
+                                        **self._api_request_options(url), **kwargs) as response:
                     if response.status >= 300:
-                        raise await self._failure(response, secrets)
+                        failure = await self._failure(response, secrets)
+                        if minimax_h3 and isinstance(failure, Rejected):
+                            # Never automatically resubmit an H3 generation.
+                            failure.switchable = False
+                        raise failure
                     raw = await self._read(response)
             except NativeImageError:
                 raise
@@ -703,36 +1155,260 @@ class OnlineImageBackend:
             finally:
                 if uploaded:
                     await self._xai_release(session, uploaded, headers)
+            compatible_gateway = platform in OPENAI_COMPATIBLE_PLATFORMS or platform == XAI_PLATFORM
             try:
-                payload = json.loads(raw)
+                payload = _parse_compatible_image_payload(raw) if compatible_gateway else json.loads(raw)
             except (ValueError, UnicodeError) as exc:
-                raise NativeImageError("backend_result_unconfirmed") from exc
-            entries = bailian_image_entries(payload) if platform == "bailian" else payload.get("data", [])
+                raise _unconfirmed_image_response(
+                    config,
+                    status=response.status,
+                    content_type=getattr(response, "headers", {}).get("Content-Type", ""),
+                    raw=raw,
+                    url=url,
+                    reason="unparsable_body",
+                ) from exc
+            if minimax_h3:
+                entries = minimax_h3_image_entries(payload, config, secrets)
+            elif platform == "bailian":
+                entries = bailian_image_entries(payload)
+            elif platform == MODELSCOPE_PLATFORM:
+                task_id = payload.get("task_id") if isinstance(payload, dict) else None
+                if isinstance(task_id, str) and task_id.strip():
+                    entries, extra_receipt = await self._poll_modelscope_task(
+                        session, base, task_id.strip(), headers, secrets, before_dispatch,
+                    )
+                else:
+                    entries = modelscope_image_entries(payload)
+            else:
+                entries = payload.get("data", []) if isinstance(payload, dict) else []
+                if compatible_gateway:
+                    if not _may_have_image_result(payload):
+                        entries = []
+                    else:
+                        image_entry = _compatible_image_entry(payload)
+                        if image_entry is not None:
+                            entries = [image_entry]
+                        elif isinstance(entries, list):
+                            entries = [entry for entry in entries if _may_have_image_result(entry)]
             if isinstance(entries, dict):
                 entries = [{"b64_json":item} for item in entries.get("image_base64", [])] or [
                     {"url":item} for item in entries.get("image_urls", [])]
             if not isinstance(entries, list) or not entries:
-                raise NativeImageError("backend_result_unconfirmed")
+                raise _unconfirmed_image_response(
+                    config,
+                    status=response.status,
+                    content_type=getattr(response, "headers", {}).get("Content-Type", ""),
+                    raw=raw,
+                    url=url,
+                    reason="image_entries_missing",
+                    payload=payload,
+                    entries=entries,
+                )
             entry = entries[0]
+            if not isinstance(entry, dict):
+                raise _unconfirmed_image_response(
+                    config,
+                    status=response.status,
+                    content_type=getattr(response, "headers", {}).get("Content-Type", ""),
+                    raw=raw,
+                    url=url,
+                    reason="image_entry_invalid",
+                    payload=payload,
+                    entries=entries,
+                )
             if entry.get("b64_json"):
                 try:
-                    image = base64.b64decode(entry["b64_json"], validate=True)
-                except ValueError as exc:
-                    raise NativeImageError("backend_result_unconfirmed") from exc
+                    image = _decode_openai_image_b64(entry["b64_json"])
+                except (TypeError, ValueError) as exc:
+                    raise _unconfirmed_image_response(
+                        config,
+                        status=response.status,
+                        content_type=getattr(response, "headers", {}).get("Content-Type", ""),
+                        raw=raw,
+                        url=url,
+                        reason="invalid_base64",
+                        payload=payload,
+                        entries=entries,
+                    ) from exc
             elif entry.get("url"):
-                remote = urlsplit(entry["url"])
-                if remote.scheme not in {"http", "https"} or not remote.hostname or remote.username or remote.password:
-                    raise NativeImageError("backend_image_url_invalid")
-                await checked(getattr(before_dispatch, "read", before_dispatch))
-                async with session.get(entry["url"], allow_redirects=False,
-                                       **self._request_options(entry["url"])) as response:
-                    if response.status != 200:
-                        raise NativeImageError("backend_result_unconfirmed")
-                    image = await self._read(response)
+                image = await self._download_remote_image(session, entry["url"], before_dispatch)
             else:
-                raise NativeImageError("backend_result_unconfirmed")
+                raise _unconfirmed_image_response(
+                    config,
+                    status=response.status,
+                    content_type=getattr(response, "headers", {}).get("Content-Type", ""),
+                    raw=raw,
+                    url=url,
+                    reason="image_entry_missing_data",
+                    payload=payload,
+                    entries=entries,
+                )
+            if platform == "bailian":
+                saved_prompt = invocation.outfit_prompt_receipt(
+                    invocation.prompt, body["input"].get("negative_prompt", ""))
+            elif platform == MODELSCOPE_PLATFORM:
+                saved_prompt = invocation.outfit_prompt_receipt(
+                    body["prompt"], body.get("negative_prompt", ""))
+            else:
+                saved_prompt = invocation.outfit_prompt_receipt(body["prompt"], "")
             return BackendResult((image,), receipt={"backend":"online_api", "endpoint_id":config["id"],
-                                                   "model":config["model"], "response_received":True})
+                                                   "model":config["model"], "response_received":True,
+                                                   **extra_receipt, **saved_prompt})
+
+    async def _poll_modelscope_task(self, session, base: str, task_id: str, base_headers: dict,
+                                    secrets, before_dispatch) -> tuple[list, dict]:
+        """Poll ModelScope's async image task endpoint until completion or timeout."""
+        config = self.config
+        task_url = modelscope_task_url(base, task_id)
+        poll_headers = {**base_headers, "X-ModelScope-Task-Type": MODELSCOPE_TASK_TYPE}
+        raw_interval = config.get("poll_interval_seconds", MODELSCOPE_DEFAULT_POLL_INTERVAL_SECONDS)
+        if isinstance(raw_interval, bool) or not isinstance(raw_interval, (int, float)) or raw_interval <= 0:
+            poll_interval: int | float = MODELSCOPE_DEFAULT_POLL_INTERVAL_SECONDS
+        else:
+            poll_interval = raw_interval
+        timeout_seconds = config.get("timeout_seconds", 180)
+        budget = float(timeout_seconds) if isinstance(timeout_seconds, (int, float)) and timeout_seconds > 0 else 180.0
+        deadline = time.monotonic() + max(5.0, budget)
+        read_guard = getattr(before_dispatch, "read", before_dispatch)
+        while True:
+            await checked(read_guard)
+            try:
+                async with session.get(
+                    task_url,
+                    headers=poll_headers,
+                    allow_redirects=False,
+                    **self._request_options(task_url),
+                ) as response:
+                    if response.status >= 300:
+                        failure = await self._failure(response, secrets)
+                        raise NativeImageError(
+                            "backend_result_unconfirmed",
+                            unconfirmed=True,
+                            diagnostics=getattr(failure, "diagnostics", ()),
+                        )
+                    task_raw = await self._read(response)
+            except NativeImageError:
+                raise
+            except (aiohttp.ClientError, asyncio.TimeoutError) as exc:
+                raise NativeImageError(
+                    "backend_result_unconfirmed",
+                    unconfirmed=True,
+                    diagnostics=(_diagnostic(config, 0, "poll_transport_error", type(exc).__name__),),
+                ) from exc
+            try:
+                task_payload = json.loads(task_raw)
+            except (ValueError, UnicodeError) as exc:
+                raise NativeImageError("backend_result_unconfirmed", unconfirmed=True) from exc
+            if not isinstance(task_payload, dict):
+                raise NativeImageError("backend_result_unconfirmed", unconfirmed=True)
+            task_status = str(task_payload.get("task_status") or task_payload.get("status") or "").strip().upper()
+            if task_status in MODELSCOPE_SUCCESS_STATUSES:
+                entries = modelscope_image_entries(task_payload)
+                if not entries:
+                    raise NativeImageError("backend_result_unconfirmed", unconfirmed=True)
+                return entries, {"task_id": task_id, "task_status": task_status}
+            if task_status in MODELSCOPE_FAILURE_STATUSES:
+                detail = _error_detail(task_raw, secrets)
+                raise NativeImageError(
+                    "backend_result_failed",
+                    unconfirmed=False,
+                    diagnostics=(_diagnostic(config, 200, "task_failed", detail, scope=SCOPE_ENDPOINT),),
+                )
+            if task_status not in MODELSCOPE_PENDING_STATUSES:
+                raise NativeImageError(
+                    "backend_result_unconfirmed",
+                    unconfirmed=True,
+                    diagnostics=(_diagnostic(config, 200, "task_status_unknown", _flatten(task_status)[:64]),),
+                )
+            if time.monotonic() >= deadline:
+                raise NativeImageError(
+                    "backend_result_unconfirmed",
+                    unconfirmed=True,
+                    diagnostics=(_diagnostic(config, 0, "task_timeout", f"task_id={task_id}"),),
+                )
+            await asyncio.sleep(poll_interval)
+
+    _DOWNLOAD_RETRY_DELAYS = (0.3, 0.9)
+    _DOWNLOAD_RETRY_STATUSES = frozenset({408, 429, 500, 502, 503, 504, 520, 521, 522, 524})
+    _DOWNLOAD_REDIRECT_STATUSES = frozenset({301, 302, 303, 307, 308})
+    _DOWNLOAD_MAX_REDIRECTS = 2
+
+    @staticmethod
+    def _is_blocked_redirect_host(hostname: str) -> bool:
+        host = (hostname or "").strip().lower().rstrip(".")
+        if not host or host in {"localhost", "localhost.localdomain"} or host.endswith(".local"):
+            return True
+        try:
+            addr = ipaddress.ip_address(host.strip("[]"))
+        except ValueError:
+            return False
+        return (
+            addr.is_private
+            or addr.is_loopback
+            or addr.is_link_local
+            or addr.is_multicast
+            or addr.is_reserved
+            or addr.is_unspecified
+        )
+
+    async def _download_remote_image(self, session, url: str, before_dispatch) -> bytes:
+        """Idempotently download a paid remote image URL with bounded retries and safe HTTPS redirects."""
+        try:
+            remote = urlsplit(url)
+        except (TypeError, ValueError, AttributeError) as error:
+            raise NativeImageError("backend_image_url_invalid") from error
+        if remote.scheme not in {"http", "https"} or not remote.hostname or remote.username or remote.password:
+            raise NativeImageError("backend_image_url_invalid")
+        delays = tuple(self._DOWNLOAD_RETRY_DELAYS)
+        read_guard = getattr(before_dispatch, "read", before_dispatch)
+        last_diag = None
+        for attempt in range(len(delays) + 1):
+            current_url = url
+            try:
+                for hop in range(self._DOWNLOAD_MAX_REDIRECTS + 1):
+                    await checked(read_guard)
+                    async with session.get(
+                        current_url,
+                        allow_redirects=False,
+                        **self._request_options(current_url),
+                    ) as response:
+                        status = int(response.status)
+                        if status == 200:
+                            return await self._read(response)
+                        if status in self._DOWNLOAD_REDIRECT_STATUSES:
+                            location = response.headers.get("Location") or response.headers.get("location")
+                            if not location or hop >= self._DOWNLOAD_MAX_REDIRECTS:
+                                last_diag = _diagnostic(self.config, status, "download_redirect_failed", f"hop={hop}")
+                                raise NativeImageError("backend_result_unconfirmed", diagnostics=(last_diag,))
+                            src_parts = urlsplit(current_url)
+                            next_url = urljoin(current_url, location.strip())
+                            dst_parts = urlsplit(next_url)
+                            if (
+                                src_parts.scheme != "https"
+                                or dst_parts.scheme != "https"
+                                or not dst_parts.hostname
+                                or dst_parts.username
+                                or dst_parts.password
+                                or self._is_blocked_redirect_host(dst_parts.hostname)
+                            ):
+                                raise NativeImageError("backend_image_url_invalid")
+                            current_url = next_url
+                            continue
+                        last_diag = _diagnostic(self.config, status, "download_http_error", f"status={status}")
+                        if status in self._DOWNLOAD_RETRY_STATUSES and attempt < len(delays):
+                            break
+                        raise NativeImageError("backend_result_unconfirmed", diagnostics=(last_diag,))
+            except NativeImageError:
+                raise
+            except (aiohttp.ClientError, asyncio.TimeoutError) as exc:
+                last_diag = _diagnostic(self.config, 0, "download_transport_error", type(exc).__name__)
+                if attempt >= len(delays):
+                    raise NativeImageError("backend_result_unconfirmed", diagnostics=(last_diag,)) from exc
+            if attempt < len(delays):
+                delay = delays[attempt]
+                if delay > 0:
+                    await asyncio.sleep(delay)
+        raise NativeImageError("backend_result_unconfirmed", diagnostics=(last_diag,) if last_diag else ())
 
     async def _failure(self, response, secrets):
         """Classify one response into a definitive refusal or an unconfirmed one."""
@@ -787,13 +1463,14 @@ class OnlineImageBackend:
         bytes.  Uploading them first keeps the edit request JSON-only.
         """
         uploaded = []
+        url = self._xai_files_url()
         try:
             for index, reference in enumerate(references, start=1):
                 form = aiohttp.FormData()
                 form.add_field("file", reference.data, filename=f"reference-{index}.png",
                                content_type="image/png")
-                async with session.post(self._xai_files_url(), headers=headers, data=form,
-                                        allow_redirects=False) as response:
+                async with session.post(url, headers=headers, data=form, allow_redirects=False,
+                                        **self._api_request_options(url)) as response:
                     if response.status >= 300:
                         failure = await self._failure(response, secrets)
                         if isinstance(failure, Rejected):
@@ -823,13 +1500,48 @@ class OnlineImageBackend:
         """Best-effort deletion of uploaded references; never masks the result."""
         for file_id in file_ids:
             try:
-                async with session.delete(self._xai_files_url(file_id), headers=headers,
-                                          allow_redirects=False) as response:
+                url = self._xai_files_url(file_id)
+                async with session.delete(url, headers=headers, allow_redirects=False,
+                                          **self._api_request_options(url)) as response:
                     reader = getattr(response, "read", None)
                     if callable(reader):
                         await reader()
             except Exception:
                 continue
+
+
+def _flatten_characters_for_fallback(prompt: str, characters) -> str:
+    """Merge NAI multi-character slot descriptions into the base prompt for non-NAI backends."""
+    base = prompt.strip() if isinstance(prompt, str) else ""
+    if not isinstance(characters, (list, tuple)) or not characters:
+        return prompt if isinstance(prompt, str) else ""
+    segments: list[str] = []
+    for entry in characters:
+        if not isinstance(entry, dict):
+            continue
+        raw_desc = entry.get("prompt")
+        if not isinstance(raw_desc, str):
+            continue
+        desc = raw_desc.strip()
+        if not desc:
+            continue
+        raw_x = entry.get("x", 0.5)
+        if type(raw_x) in (int, float) and math.isfinite(float(raw_x)):
+            pos_x = float(raw_x)
+        else:
+            pos_x = 0.5
+        lowered = desc.casefold()
+        if pos_x < 0.38 and "on the left" not in lowered:
+            desc = f"{desc}, on the left"
+        elif pos_x > 0.62 and "on the right" not in lowered:
+            desc = f"{desc}, on the right"
+        segments.append(desc)
+    if not segments:
+        return prompt if isinstance(prompt, str) else ""
+    joined = "; ".join(segments)
+    if not base:
+        return joined
+    return f"{base.rstrip(' ,，;；.')}; {joined}"
 
 
 class OutputRoutingBackend:
@@ -840,6 +1552,41 @@ class OutputRoutingBackend:
         self.context = context
         self.revision = fingerprint(settings)
         self._closed = False
+        self._comfyui_unloaders: dict[str, ComfyUIIdleUnloader] = {}
+        self._comfyui_object_info_caches: dict[str, ObjectInfoCache] = {}
+        self._comfyui_ws_results: dict[str, dict] = {}
+
+    def _comfyui_object_info_cache(self, comfy_config: dict) -> ObjectInfoCache | None:
+        if not isinstance(comfy_config, dict):
+            return None
+        base_url = str(comfy_config.get("base_url") or "").strip().rstrip("/")
+        if not base_url:
+            return None
+        cache = self._comfyui_object_info_caches.get(base_url)
+        if cache is None:
+            cache = ObjectInfoCache()
+            self._comfyui_object_info_caches[base_url] = cache
+        return cache
+
+    def _comfyui_idle_unloader(self, comfy_config: dict) -> ComfyUIIdleUnloader | None:
+        if self._closed or not isinstance(comfy_config, dict):
+            return None
+        base_url = str(comfy_config.get("base_url") or "").strip().rstrip("/")
+        if not base_url:
+            return None
+        unloader = self._comfyui_unloaders.get(base_url)
+        if unloader is None:
+            unloader = ComfyUIIdleUnloader(
+                base_url,
+                normalize_comfyui_idle_unload_seconds(comfy_config.get("idle_unload_seconds"), strict=False),
+                api_key=str(comfy_config.get("api_key") or ""),
+            )
+            self._comfyui_unloaders[base_url] = unloader
+        return unloader
+
+    def cancel_idle_unload(self) -> None:
+        for unloader in self._comfyui_unloaders.values():
+            unloader.close_sync()
 
     @property
     def operations(self):
@@ -872,7 +1619,15 @@ class OutputRoutingBackend:
                     continue
                 if route in {"comfyui", "sd_webui"}:
                     try:
-                        yield NativeTransportBackend(route, self.config.get(route, {}), self.directory / route)
+                        cfg = self.config.get(route, {})
+                        yield NativeTransportBackend(
+                            route,
+                            cfg,
+                            self.directory / route,
+                            idle_unloader=(self._comfyui_idle_unloader(cfg) if route == "comfyui" else None),
+                            object_info_cache=(self._comfyui_object_info_cache(cfg) if route == "comfyui" else None),
+                            ws_results=(self._comfyui_ws_results if route == "comfyui" else None),
+                        )
                     except NativeImageError:
                         continue
             return
@@ -887,7 +1642,15 @@ class OutputRoutingBackend:
         for name in ("comfyui", "sd_webui"):
             if selected in {"auto", name}:
                 try:
-                    yield NativeTransportBackend(name, self.config.get(name, {}), self.directory / name)
+                    cfg = self.config.get(name, {})
+                    yield NativeTransportBackend(
+                        name,
+                        cfg,
+                        self.directory / name,
+                        idle_unloader=(self._comfyui_idle_unloader(cfg) if name == "comfyui" else None),
+                        object_info_cache=(self._comfyui_object_info_cache(cfg) if name == "comfyui" else None),
+                        ws_results=(self._comfyui_ws_results if name == "comfyui" else None),
+                    )
                 except NativeImageError:
                     continue
 
@@ -897,10 +1660,16 @@ class OutputRoutingBackend:
         prompt = invocation.envelope.get("image_prompt", {})
         if prompt:
             invocation = replace(invocation, prompt=prompt["positive"], negative_prompt=prompt["negative"])
-        routed = rejected = request_invalid = rate_limited = False
+        routed = rejected = request_invalid = rate_limited = unsupported_characters = False
         diagnostics: list[dict] = []
         pre_fence_local_codes: list[str] = []
         rate_budget = RATE_LIMIT_ATTEMPTS
+        arguments = invocation.envelope.get("arguments", {})
+        fallback_characters = ()
+        if invocation.operation == "generate":
+            fallback_characters = invocation.parameters.get("characters", ())
+            if not fallback_characters and isinstance(arguments, dict) and "characters" in arguments:
+                fallback_characters = normalize_characters(arguments["characters"])
         for backend in self._routes(invocation.operation):
             routed = True
             operations = backend.operations
@@ -920,12 +1689,30 @@ class OutputRoutingBackend:
                 dispatched = True
 
             dispatch.read = getattr(before_dispatch, "read", before_dispatch)
+            effective_invocation = invocation
+            if not isinstance(backend, NAIImageBackend) and fallback_characters:
+                flattened_prompt = _flatten_characters_for_fallback(
+                    invocation.prompt, fallback_characters,
+                )
+                stripped_parameters = {
+                    key: value for key, value in invocation.parameters.items() if key != "characters"
+                }
+                effective_invocation = replace(
+                    invocation,
+                    prompt=flattened_prompt,
+                    parameters=stripped_parameters,
+                )
             try:
-                return await backend.execute(invocation, references, dispatch)
+                return await backend.execute(effective_invocation, references, dispatch)
             except Rejected as failure:
                 # Every ``Rejected`` is definitive: the provider's own answer or a
                 # local check proves this attempt was not billed.
-                diagnostics.append(dict(failure.diagnostics[0]))
+                diagnostic = dict(failure.diagnostics[0])
+                if effective_invocation is not invocation:
+                    diagnostic["detail"] = _redact(
+                        diagnostic.get("detail", ""), tuple(item["prompt"] for item in fallback_characters),
+                    )
+                diagnostics.append(diagnostic)
                 if failure.kind == REJECTED_STOP:
                     raise NativeImageError("native_endpoint_rejected", diagnostics=diagnostics,
                                            unconfirmed=False)
@@ -943,6 +1730,12 @@ class OutputRoutingBackend:
                 rejected = True
                 continue
             except Exception as exc:
+                if (isinstance(exc, NativeImageError) and not dispatched and not exc.unconfirmed
+                        and exc.code == "unsupported_image_characters"):
+                    diagnostics.append(_diagnostic(_backend_config(backend), 0, exc.code, "", scope=SCOPE_ENDPOINT))
+                    unsupported_characters = True
+                    rejected = True
+                    continue
                 if getattr(exc, "code", "") in ABORTING_CODES:
                     raise NativeImageError(exc.code, unconfirmed=dispatched, diagnostics=(
                         _diagnostic(_backend_config(backend), 0, exc.code, "", scope=SCOPE_ENDPOINT),)) from None
@@ -965,9 +1758,13 @@ class OutputRoutingBackend:
                 reason = "endpoint_unavailable"
                 if isinstance(exc, NativeImageError) and isinstance(backend, NativeTransportBackend) and exc.code:
                     pre_fence_local_codes.append(exc.code)
+                    if exc.diagnostics:
+                        diagnostics.extend(exc.diagnostics)
+                        rejected = True
+                        continue
                     if exc.code == "native_workflow_mapping_invalid" and exc.__cause__ is not None:
                         reason = exc.code
-                        detail = _redact(str(exc.__cause__), _secrets(config, invocation.prompt, invocation.negative_prompt))
+                        detail = _redact(str(exc.__cause__), _secrets(config, effective_invocation))
                 diagnostics.append(_diagnostic(config, 0, reason, _flatten(detail)[:280]))
                 rejected = True
         if request_invalid:
@@ -977,6 +1774,9 @@ class OutputRoutingBackend:
             raise NativeImageError("backend_rate_limited", diagnostics=diagnostics,
                                    unconfirmed=False)
         if rejected or diagnostics:
+            if unsupported_characters and len(diagnostics) == 1:
+                raise NativeImageError("unsupported_image_characters", diagnostics=diagnostics,
+                                       unconfirmed=False)
             if len(diagnostics) == 1 and len(pre_fence_local_codes) == 1:
                 raise NativeImageError(pre_fence_local_codes[0], diagnostics=diagnostics,
                                        unconfirmed=False)
@@ -986,12 +1786,39 @@ class OutputRoutingBackend:
             raise NativeImageError("native_backend_unconfigured", unconfirmed=False)
         raise NativeImageError("unsupported_image_operation", unconfirmed=False)
 
+    async def wait_for_locator(self, locator, authorize, *, timeout_seconds: float) -> bool:
+        name = locator.get("backend")
+        if name != "comfyui":
+            return False
+        cfg = self.config.get(name, {})
+        backend = NativeTransportBackend(
+            name,
+            cfg,
+            self.directory / name,
+            idle_unloader=self._comfyui_idle_unloader(cfg),
+            object_info_cache=self._comfyui_object_info_cache(cfg),
+            ws_results=self._comfyui_ws_results,
+        )
+        return await backend.wait_for_locator(locator, authorize, timeout_seconds=timeout_seconds)
+
     async def recover(self, locator, authorize):
         name = locator.get("backend")
         if name not in {"comfyui", "sd_webui"}:
             raise NativeImageError("native_backend_changed")
-        backend = NativeTransportBackend(name, self.config.get(name, {}), self.directory / name)
+        cfg = self.config.get(name, {})
+        backend = NativeTransportBackend(
+            name,
+            cfg,
+            self.directory / name,
+            idle_unloader=(self._comfyui_idle_unloader(cfg) if name == "comfyui" else None),
+            object_info_cache=(self._comfyui_object_info_cache(cfg) if name == "comfyui" else None),
+            ws_results=(self._comfyui_ws_results if name == "comfyui" else None),
+        )
         return await backend.recover(locator, authorize)
 
     async def close(self):
         self._closed = True
+        unloaders = tuple(self._comfyui_unloaders.values())
+        self._comfyui_unloaders.clear()
+        for unloader in unloaders:
+            await unloader.close()

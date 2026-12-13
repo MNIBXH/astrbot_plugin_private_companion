@@ -9,7 +9,7 @@ from threading import Lock
 from companion_v2.conversation.group_admission import REASONS
 from companion_v2.execution.models import TaskContext
 from companion_v2.foundation.refs import ScopeKind
-from .core_reply import CORE_REPLY_CONTEXT_EXTRA, is_core_sendable_message
+from .core_reply import CORE_REPLY_CONTEXT_EXTRA, is_core_delivery_guard_active, is_core_sendable_message
 
 
 CORE_REPLY_TRACKING_EXTRA = "_companion_v2_core_reply_tracking"
@@ -109,7 +109,7 @@ def _is_core_delivery(event, state, *, streaming=False):
         name = getattr(getattr(result, "result_content_type", None), "name", "")
         if streaming and name == "STREAMING_RESULT":
             return True
-        if not core.get("delivery_guard_active"):
+        if not is_core_delivery_guard_active(event, core):
             return False
         if not callable(getter):
             return True
@@ -149,6 +149,11 @@ def prepare_core_reply_tracking(event, prepared, *, admission, now, reason="", m
             _persist(state, "send_started", at=at)
 
         def send_returned(result):
+            core = event.get_extra(CORE_REPLY_CONTEXT_EXTRA)
+            if isinstance(core, dict) and core.get("denial_notified"):
+                state["send_state"] = "denied"
+                _persist(state, "send_denied")
+                return
             state["send_returns"] += 1
             if state["send_state"] not in ("unknown", "denied"):
                 state["send_state"] = "returned"

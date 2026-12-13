@@ -7,9 +7,13 @@
     host_not_running: "请先启动当前 V2 配置。", life_not_bound: "请先启动当前 V2 配置，以载入原角色。", authorization_revoked: "执行权限已关闭或撤销，请确认生活日程设置。",
     authorization_missing: "请先启用生活日程与执行权限。", life_view_stale: "记录或权限已经变化，请刷新后重新确认。", life_reading_unresolved: "原阅读结果尚未确定，不能重复调用。",
     life_reading_active: "当前片段仍在阅读，请完成或取消后再入睡。", life_sleeping: "角色正在睡眠，请先醒来再阅读。", life_command_invalid: "生活记录或操作信息已变化，请刷新后重新尝试。", journal_trigger_unresolved: "原书写仍在进行、结果未知或已经成功，不能重复执行。",
-    configuration_revision_conflict: "设置已变化，请刷新后重新保存。", core_access_required: "当前账号没有本体管理权限。", source_revoked: "原文已撤回，依赖它的内容已停止使用。", life_activity_not_removable: "只有已完成或已取消的阅读记录可以删除。" };
+    configuration_revision_conflict: "设置已变化，请刷新后重新保存。", core_access_required: "当前账号没有本体管理权限。", source_revoked: "原文已撤回，依赖它的内容已停止使用。", life_activity_not_removable: "只有已完成或已取消的阅读记录可以删除。", life_timezone_mode_invalid: "角色时区策略只支持同频陪伴或真实异地时区。",
+    journal_realign_stale: "引用版本又有变化，请刷新记录后重新确认。", journal_dependencies_already_aligned: "这篇记录的引用版本已经对齐。", journal_realign_provenance_changed: "上游日记的原始来源已无法核对。"};
   let bridge, state, selected, dialogAction, dialogItem, busy = false, loading = false, loadSeq = 0, dirty = false, tab = "archive";
   let datePages = [null], datePage = 0, activityCursor = null, readingCursor = null, sleepCursor = null, polling = null;
+  let openingReadingSource = false;
+  let readingPage = 1;
+  const selectedPassages = new Map();
   let embedded = false, sleepOverviewUserToggled = false, settingSleepOverview = false;
   const formatClock = (date = new Date()) => `${String(date.getHours()).padStart(2, "0")}:${String(date.getMinutes()).padStart(2, "0")}:${String(date.getSeconds()).padStart(2, "0")}`;
   function setRefreshState(active) {
@@ -104,9 +108,33 @@
     }
   }
   const booleanFields = ["enabled", "diary_enabled", "sleep_enabled", "reading_enabled", "reading_share_in_group", "derive_enabled"];
-  const configFields = [...booleanFields, "timezone", "diary_time", "sleep_time", "sleep_timezone", "sleep_variation_minutes", "sleep_window_minutes", "sleep_minutes"];
+  const configFields = [...booleanFields, "timezone", "diary_time", "timezone_mode", "sleep_time", "sleep_timezone", "sleep_variation_minutes", "sleep_window_minutes", "sleep_minutes"];
   const date = value => value ? new Intl.DateTimeFormat("zh-CN", { dateStyle: "medium", timeStyle: "short" }).format(new Date(value)) : "—";
   const kind = item => item.kind === "dream" ? "梦境" : "日记";
+  function journalUnavailableMessage(item) {
+    const dependency = item.unavailable_details?.dependency;
+    if (item.unavailable_reason === "journal_dependency_changed" && dependency?.local_date) {
+      return `引用的 ${dependency.local_date} ${kind(dependency)} 已从版本 ${dependency.expected_revision} 更新到版本 ${dependency.current_revision}，因此这篇记录的正文与索引暂时隐藏。`;
+    }
+    if (["source_revoked", "source_expired"].includes(item.unavailable_reason)) {
+      return "原素材已撤回或过期，正文与索引暂时隐藏。";
+    }
+    if (item.unavailable_reason === "journal_unavailable") {
+      return "引用的日记已删除或不可用，正文与索引暂时隐藏。";
+    }
+    return "依赖的原来源已不可用，正文与摘要已隐藏。";
+  }
+  function journalEditImpactDescription(item) {
+    const dependentCount = Number(item?.dependent_journal_count || item?.dependent_journals?.length || 0);
+    if (dependentCount <= 0) return "更正会保存为新的日记版本。";
+    const dependents = (item.dependent_journals || []).slice(0, 5)
+      .map(dependent => `${dependent.local_date} ${kind(dependent)}`);
+    const more = Math.max(0, dependentCount - dependents.length);
+    const names = dependents.length
+      ? `受影响记录包括 ${dependents.join("、")}${more ? `，另有 ${more} 篇` : ""}。`
+      : "";
+    return `保存后，${dependentCount} 篇后续日记引用的旧版本会失效，正文与索引将暂时隐藏。${names}`;
+  }
   const display = () => bridge?.getContext?.()?.display || {};
   function roleName() {
     if (display().role_name || state.role_name) return display().role_name || state.role_name;
@@ -154,12 +182,18 @@
     $("newer").disabled = value || datePage === 0; $("older").disabled = value || !state?.next_date;
     $("more-activities").disabled = value || !nextActivityCursorForTab();
     $("first-activities").disabled = value || !activeActivityCursor();
+    const shelf = state?.reading_shelf;
+    $("activity-pages").hidden = tab !== "sleep" && (tab !== "reading" || Boolean(shelf));
+    $("shelf-pages").hidden = !shelf || shelf.pages <= 1;
+    $("shelf-prev").disabled = value || !shelf || shelf.page <= 1;
+    $("shelf-next").disabled = value || !shelf || shelf.page >= shelf.pages;
+    $("shelf-page").textContent = shelf ? `第 ${shelf.page} / ${shelf.pages} 页` : "";
     $("start-host").disabled = value || state?.host_state === "running";
     $("stop-host").disabled = value || !state || ["new", "stopped"].includes(state.host_state);
     ["write-diary", "start-sleep"].forEach(id => { $(id).disabled = value || !state?.config.enabled || state?.host_state !== "running"; });
     /* 配置没读到（state 为 null）时别让用户对着能点的表单白点：整组禁用，
        具体原因由 load() 的提示给出，刷新成功后自动恢复。 */
-    $("config-form").querySelectorAll("input, button").forEach(el => { el.disabled = value || !state; });
+    $("config-form").querySelectorAll("input, select, button").forEach(el => { el.disabled = value || !state; });
     if ($("refresh")) $("refresh").disabled = value || loading;
   }
   async function api(method, body) {
@@ -184,6 +218,7 @@
       const result = await api("POST", pending.get(signature));
       pending.delete(signature);
       if (action === "configure") dirty = false;
+      if (action === "add_text") readingPage = 1;
       $("editor").close();
       const retryOf = action === "diary" ? String(args.retry_of || "") : "";
       if (retryOf && result.state === "unknown") blockedRetries.add(retryOf);
@@ -219,7 +254,9 @@
         const b = node("button", `${item.local_date} · ${kind(item)}`, "journal-link"); b.type = "button";
         b.dataset.journalKey = `${item.kind}:${item.local_date}`;
         b.setAttribute("aria-current", String(item === selected));
-        b.append(node("small", item.state === "deleted" ? "已删除" : item.unavailable_reason ? "来源不可用" : (item.body || item.afterglow || "").slice(0, 45)));
+        b.append(node("small", item.state === "deleted" ? "已删除" : item.unavailable_reason
+          ? (item.unavailable_reason === "journal_dependency_changed" ? "引用日记已更正" : "来源不可用")
+          : (item.body || item.afterglow || "").slice(0, 45)));
         b.addEventListener("click", () => { selected = item; renderArchive(false); }); list.append(b);
       }
     } else {
@@ -235,7 +272,7 @@
     const item = selected;
     detail.append(node("p", item.local_date, "eyebrow"), node("h2", kind(item)));
     if (item.state === "deleted") detail.append(node("p", "这篇记录已删除。可以主动填写正文后恢复。", "prose"));
-    else if (item.unavailable_reason) detail.append(node("p", "依赖的原来源已不可用，正文与摘要已隐藏。", "prose"));
+    else if (item.unavailable_reason) detail.append(node("p", journalUnavailableMessage(item), "prose"));
     else {
       detail.append(node("p", item.body, "prose"));
       if (item.afterglow) detail.append(node("p", item.afterglow, "afterglow"));
@@ -244,8 +281,39 @@
     }
     const actions = node("div", undefined, "actions");
     if (item.state === "deleted") actions.append(actionButton("填写正文并恢复", "restore", item));
-    else { if (!item.unavailable_reason) actions.append(actionButton("更正正文", "edit", item), actionButton("提取索引", "derive", item, true)); actions.append(actionButton("删除", "delete", item)); }
+    else {
+      if (!item.unavailable_reason) actions.append(actionButton("更正正文", "edit", item), actionButton("提取索引", "derive", item, true));
+      if (item.unavailable_reason === "journal_dependency_changed" && item.unavailable_details?.realign_token) {
+        actions.append(actionButton("重新对齐依赖版本", "realign_journal_dependencies", item));
+      }
+      actions.append(actionButton("删除", "delete", item));
+    }
     detail.append(actions);
+  }
+  function readingCards(items, shelf) {
+    const byId = new Map(items.map(item => [item.activity_id, item]));
+    return shelf.books.map(book => {
+      const parts = book.parts.map(id => byId.get(id)).filter(Boolean);
+      const selectedId = selectedPassages.get(book.parts[0]);
+      const item = parts.find(part => part.activity_id === selectedId)
+        || parts.find(part => part.state === "active") || parts.find(part => part.reflection) || parts[0];
+      return {item, title: book.title, parts};
+    }).filter(card => card.item);
+  }
+  function passageSelect(parts, item, title) {
+    const select = node("select", undefined, "reading-part");
+    select.setAttribute("aria-label", `${title}的阅读片段`);
+    parts.forEach((part, index) => {
+      const range = `${part.start_offset + 1}–${part.end_offset} 字符`;
+      select.append(new Option(`片段 ${index + 1} · ${range} · ${names[part.state] || "状态待核对"}`, part.activity_id));
+    });
+    select.value = item.activity_id;
+    select.addEventListener("change", () => {
+      selectedPassages.set(parts[0].activity_id, select.value);
+      renderedKeys.reading = null;
+      renderActivities(true);
+    });
+    return select;
   }
   function renderActivities(background = false) {
     for (const type of ["reading", "sleep"]) {
@@ -260,9 +328,12 @@
       applyEntranceClass(list, type + "-list", items.length > 0, background);
       list.replaceChildren();
       if (!items.length) list.append(node("p", type === "reading" ? "本批暂无阅读片段。" : "本批没有睡眠记录。", "empty"));
-      for (const item of items) {
+      const rows = type === "reading" && state.reading_shelf
+        ? readingCards(items, state.reading_shelf) : items.map(item => ({item, title: item.title}));
+      for (const {item, title, parts} of rows) {
         const card = node("article", undefined, "activity");
-        card.append(node("h3", item.title), node("span", names[item.state] || "状态待核对", "badge"));
+        card.append(node("h3", title), node("span", names[item.state] || "状态待核对", "badge"));
+        if (parts?.length > 1) card.append(passageSelect(parts, item, title));
         card.append(node("p", `${date(item.started_at)}${item.due_at ? " · 计划醒来 " + date(item.due_at) : ""}`, "muted"));
         if (type === "reading" && item.book_progress && !item.unavailable_reason) {
           const {completed, total} = item.book_progress;
@@ -381,10 +452,16 @@
     $("next-routines").textContent = nextText;
     $("next-routines").hidden = !nextText;
     renderSleepPlan();
+    const effectiveTimezoneMode = () => state?.sleep_schedule?.timezone_mode ?? state?.config?.timezone_mode ?? "follow_user";
     if (!dirty) configFields.forEach(k => {
       const input = $(k);
+      if (!input) return;
       if (booleanFields.includes(k)) { const next = Boolean(state.config[k]); if (input.checked !== next) input.checked = next; }
-      else { const next = String(state.config[k] ?? ""); if (String(input.value ?? "") !== next) input.value = state.config[k]; }
+      else {
+        const raw = k === "timezone_mode" ? effectiveTimezoneMode() : (state.config[k] ?? "");
+        const next = String(raw);
+        if (String(input.value ?? "") !== next) input.value = next;
+      }
     });
     renderArchive(background); renderActivities(background); renderReceipts(background); controls(busy);
     if (state.failure_code) notice(errors[state.failure_code] || "生活日程已暂停，请检查执行权限与设置。", true);
@@ -400,11 +477,12 @@
       const next = await api("GET", {
         ...(datePages[datePage] ? { before: datePages[datePage] } : {}),
         ...(activityCursor ? { after_activity: activityCursor } : {}),
-        ...(readingCursor ? { after_reading: readingCursor } : {}),
+        ...(readingCursor ? { after_reading: readingCursor } : { reading_page: readingPage }),
         ...(sleepCursor ? { after_sleep: sleepCursor } : {}),
       });
       if (seq !== loadSeq) return;
       state = next;
+      readingPage = state.reading_shelf?.page || 1;
       if (!preserveNotice) notice(manual ? `刚刚已刷新 ${formatClock()}` : "");
       render(background);
       schedulePolling();
@@ -440,11 +518,28 @@
       }
     }
   }
+  async function openReadingSource() {
+    if (!state || busy || openingReadingSource) return;
+    openingReadingSource = true;
+    try {
+      const saved = await bridge?.addReadingSource?.(state.view_token, state.reading_shelf?.titles || []);
+      if (saved == null && state) open("add_text");
+      if (saved === true) {
+        readingPage = 1;
+        notice("操作已完成。");
+        await load(true);
+      }
+      if (saved != null) $("add-text").focus?.({preventScroll: true});
+    } finally {
+      openingReadingSource = false;
+    }
+  }
   function open(action, item = null) {
     dialogAction = action; dialogItem = item;
-    const titles = { add_text: "添加阅读原文", sleep: "开始睡眠", edit: "更正正文", restore: "主动恢复正文", delete: "删除这篇书写", cancel: "取消活动", withdraw: "撤回阅读原文", remove: "删除阅读记录", wake: "结束这段睡眠", dream: "记录或重试梦境" };
+    const titles = { add_text: "添加阅读原文", sleep: "开始睡眠", edit: "更正正文", restore: "主动恢复正文", delete: "删除这篇书写", cancel: "取消活动", withdraw: "撤回阅读原文", remove: "删除阅读记录", wake: "结束这段睡眠", dream: "记录或重试梦境", realign_journal_dependencies: "重新对齐依赖版本" };
     $("dialog-title").textContent = titles[action];
-    $("dialog-description").textContent = { withdraw: "整份原文及其所有片段将停止使用，依赖它的私人书写也将隐藏。", remove: "这条阅读记录会从书架移除；原文与依赖它的私人书写也会停止使用，删除后无法恢复。", delete: "删除后自动书写不会覆盖此记录，恢复需要主动填写正文。", wake: "确认醒来后，会独立记录这段睡眠的梦境。", add_text: "保存完整原文，较长资料会拆为连续阅读片段。收存不会标记已读。" }[action] || "确认当前记录后保存。";
+    $("dialog-description").textContent = action === "edit" ? journalEditImpactDescription(item)
+      : ({ withdraw: "整份原文及其所有片段将停止使用，依赖它的私人书写也将隐藏。", remove: "这条阅读记录会从书架移除；原文与依赖它的私人书写也将停止使用，删除后无法恢复。", delete: "删除后自动书写不会覆盖此记录，恢复需要主动填写正文。", wake: "确认醒来后，会独立记录这段睡眠的梦境。", add_text: "保存完整原文，较长资料会拆为连续阅读片段。收存不会标记已读。", realign_journal_dependencies: "确认后恢复这篇记录的正文，并清除旧索引。后续引用它的记录可能需要逐篇对齐。" }[action] || "确认当前记录后保存。");
     $("title-field").hidden = action !== "add_text";
     $("body-field").hidden = !["add_text", "edit", "restore"].includes(action);
     $("glow-field").hidden = !["edit", "restore"].includes(action) || item?.kind !== "dream";
@@ -471,7 +566,13 @@
     if (!state) { $("settings").open = true; notice("配置尚未读取成功，请先点「刷新记录」重试后再保存。", true); return; }
     try {
       const changes = {};
-      configFields.forEach(k => { changes[k] = booleanFields.includes(k) ? $(k).checked : ["sleep_minutes", "sleep_variation_minutes", "sleep_window_minutes"].includes(k) ? Number($(k).value) : $(k).value; });
+      const currentTzMode = state?.sleep_schedule?.timezone_mode ?? state?.config?.timezone_mode ?? "follow_user";
+      configFields.forEach(k => {
+        const el = $(k);
+        if (!el) return;
+        if (k === "timezone_mode" && el.value === currentTzMode) return;
+        changes[k] = booleanFields.includes(k) ? el.checked : ["sleep_minutes", "sleep_variation_minutes", "sleep_window_minutes"].includes(k) ? Number(el.value) : el.value;
+      });
       send("configure", { changes, edit_token: state.edit_token });
     } catch (error) { notice(error?.message || "保存失败，请刷新后重试。", true); }
   });
@@ -481,6 +582,7 @@
     if (["edit", "restore"].includes(dialogAction)) { args.body = $("text-body").value; args.afterglow = dialogItem.kind === "dream" ? $("text-glow").value : ""; }
     if (dialogAction === "sleep") args.minutes = Number($("minutes").value);
     if (dialogAction === "dream" && $("dream-retry").value.trim()) args.retry_of = $("dream-retry").value.trim();
+    if (dialogAction === "realign_journal_dependencies") args.dependency_token = dialogItem.unavailable_details.realign_token;
     send(dialogAction, args, dialogItem);
   });
   $("retry-form").addEventListener("submit", e => { e.preventDefault(); send("diary", { local_date: $("retry-date").value, retry_of: $("retry-id").value.trim() }); });
@@ -500,7 +602,9 @@
   }
   $("start-host").addEventListener("click", () => hostControl("start"));
   $("stop-host").addEventListener("click", () => hostControl("stop"));
-  $("add-text").addEventListener("click", () => { if (state) open("add_text"); });
+  $("add-text").addEventListener("click", openReadingSource);
+  $("shelf-prev").addEventListener("click", () => { readingPage = state.reading_shelf.page - 1; load(); });
+  $("shelf-next").addEventListener("click", () => { readingPage = state.reading_shelf.page + 1; load(); });
   $("start-sleep").addEventListener("click", () => open("sleep"));
   $("write-diary").addEventListener("click", () => send("diary"));
   $("older").addEventListener("click", () => { datePages[++datePage] = state.next_date; load(); });

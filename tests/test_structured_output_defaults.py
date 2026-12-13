@@ -69,7 +69,7 @@ class OutputDefaultTableTests(unittest.TestCase):
     def test_reply_and_verdict_kinds_keep_the_host_budget(self):
         from companion_v2.model_gateway import output_defaults
 
-        for kind in ("conversation.reply", "proactive.judge", "role.journal.select"):
+        for kind in ("conversation.reply", "proactive.judge"):
             with self.subTest(kind=kind):
                 self.assertEqual(output_defaults.default_output_tokens(kind, 2048), 2048)
         self.assertEqual(output_defaults.default_output_tokens("conversation.poke_reply", 128), 4096)
@@ -104,15 +104,16 @@ class StagingOutputDefaultTests(StagingFixture, unittest.IsolatedAsyncioTestCase
         profiles = session.application.router.profiles
         self.assertLessEqual(set(profiles), set(THINKING_MARGIN))
         expected = {
-            "role.expression.learn": 30000,
-            "role.self_review": 30000,
-            "memory.reflect": 30000,
-            "content.authoring.draft": 30000,
-            "role.expression.review": 30000,
-            "role.state.maintain": 30000,
-            "proactive.compose": 30000,
-            "calendar.plan": 30000,
-            "screen.interpretation": 30000,
+            "role.expression.learn": 16384,
+            "role.self_review": 16384,
+            "memory.reflect": 16384,
+            "content.authoring.draft": 16384,
+            "role.expression.review": 8192,
+            "role.journal.select": 8192,
+            "role.state.maintain": 8192,
+            "proactive.compose": 8192,
+            "calendar.plan": 8192,
+            "screen.interpretation": 8192,
             "conversation.reply": 2048,
             "conversation.poke_reply": 4096,
             "proactive.judge": 2048,
@@ -125,7 +126,7 @@ class StagingOutputDefaultTests(StagingFixture, unittest.IsolatedAsyncioTestCase
         session = self.staging_with_global_budget()
         group = "model.role.expression.learn"
         field = self.snapshot_field(session, group)
-        self.assertEqual(field.value, 30000)
+        self.assertEqual(field.value, 16384)
         self.assertIsNone(field.source)
         self.assertFalse(field.explicit)
         self.assertIsNone(self.runtime.read_one(
@@ -139,7 +140,7 @@ class StagingOutputDefaultTests(StagingFixture, unittest.IsolatedAsyncioTestCase
         field = self.snapshot_field(session, group)
         self.assertEqual(field.value, 4096)
         self.assertTrue(field.explicit)
-        self.assertEqual(session.application.router.profiles[group.removeprefix("model.")].max_output_tokens, 30000)
+        self.assertEqual(session.application.router.profiles[group.removeprefix("model.")].max_output_tokens, 16384)
 
 
 class StagingRegistrationTests(StagingFixture, unittest.IsolatedAsyncioTestCase):
@@ -266,10 +267,12 @@ class OutputCeilingProjectionTests(unittest.TestCase):
                     for name, value in values.items()},
             edit_token="token", apply_mode=SimpleNamespace(value="immediate"), revision=1)
         manager = object.__new__(ModelManagement)
+        providers = {
+            name: SimpleNamespace(maximum_output_tokens=ceiling, capabilities=("text",))
+            for name, ceiling in (capacities or {"primary": 8192, "fallback": 8192, "small": 50}).items()
+        }
         manager.app = SimpleNamespace(
-            router=SimpleNamespace(providers={
-                name: SimpleNamespace(maximum_output_tokens=ceiling, capabilities=("text",))
-                for name, ceiling in (capacities or {"primary": 8192, "fallback": 8192, "small": 50}).items()}),
+            router=SimpleNamespace(providers=providers, provider_for=providers.get),
             configuration=SimpleNamespace(application_status=lambda *a, **k: SimpleNamespace(
                 failure=None, unwrap=lambda: SimpleNamespace(state="applied"))),
             now=lambda: NOW)

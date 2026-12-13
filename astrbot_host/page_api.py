@@ -3,15 +3,17 @@
 import asyncio
 import inspect
 import json
+import math
 import os
 from pathlib import Path
+import re
 from urllib.parse import parse_qs, urlsplit
 from uuid import uuid4
 
 from astrbot.api import logger
 from astrbot.api.web import json_response, request
 from companion_v2.adapters.astrbot.memory_owner import read_memory_companion_status
-from companion_v2.execution.models import TaskError, require
+from companion_v2.execution.models import TaskError, digest, require
 from companion_v2.foundation.outcome import Outcome
 from companion_v2.foundation.refs import ScopeKind, ScopeRef
 from companion_v2.identity_policy.object_access import ObjectAccessPolicy
@@ -29,7 +31,7 @@ from .browser_preferences import (
 )
 from .display_names import display_names
 from .group_remarks import GroupRemarks
-from .identity_derivation import role_display_name
+from .identity_derivation import resolve_role_profile_name, role_display_name
 from .search_catalog import build_search_catalog
 from .settings import HostControlError
 
@@ -37,6 +39,15 @@ from .settings import HostControlError
 PREFIX = "/astrbot_plugin_private_companion"
 DISPLAY_PREFERENCES_FILE = "dashboard_display_preferences.json"
 DISPLAY_PREFERENCES_KEYS = frozenset(("appearance", "followLight", "largeText"))
+OPTIONAL_DISPLAY_PREFERENCES_KEYS = frozenset(
+    ("liteRoom3D", "simplePrivate", "railHidden", "railOrder"))
+# 可选键里布尔与布局两类，校验方式不同：布尔必须严格为 bool，布局是结构化的。
+BOOLEAN_DISPLAY_PREFERENCES_KEYS = frozenset(("liteRoom3D", "simplePrivate"))
+# 左栏导航的分组 id 与项 id 白名单。项 id 与前端 shell.js 的 RAIL_GROUPS 一致；
+# 这里只校验形状不校验具体取值，新增导航项时不必同步改后端。
+RAIL_GROUP_IDS = frozenset(("topic", "capability", "settings"))
+RAIL_ITEM_ID = re.compile(r"[a-z][a-z0-9-]{0,31}")
+MAX_RAIL_ITEMS = 64
 HINT_PREFERENCE_KEYS = frozenset(("memoryCompanion",))
 DISPLAY_APPEARANCE_VALUES = {
     "theme": frozenset(("courtyard", "dawn", "dusk", "night", "walnut", "contrast")),
@@ -47,10 +58,56 @@ DISPLAY_APPEARANCE_VALUES = {
 }
 MAX_DISPLAY_PREFERENCES_BYTES = 8192
 MAX_HINT_PREFERENCES_BYTES = 2048
+MAX_ROOM_LAYOUT_BYTES = 65536
+ROOM_STYLE_IDS = frozenset(("classic", "cabin", "coastal", "french", "loft", "washitsu"))
+ROOM_ITEM_FIELDS = frozenset(("x", "y", "z", "rotation", "style", "model", "surface", "stored"))
+ROOM_ITEM_ID = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9_-]{0,79}")
+
+
+def _valid_room_layout(layout):
+    if (type(layout) is not dict or set(layout) != {"version", "houseStyle", "items"}
+            or type(layout["version"]) is not int or layout["version"] != 1
+            or type(layout["houseStyle"]) is not str or layout["houseStyle"] not in ROOM_STYLE_IDS):
+        return False
+    items = layout["items"]
+    if type(items) is not dict:
+        return False
+    for key, item in items.items():
+        if not ROOM_ITEM_ID.fullmatch(key) or type(item) is not dict or set(item) - ROOM_ITEM_FIELDS:
+            return False
+        for name, value in item.items():
+            if name in ("x", "y", "z", "rotation"):
+                valid = type(value) in (int, float) and math.isfinite(value) and abs(value) <= 10000
+            elif name == "stored":
+                valid = type(value) is bool
+            else:
+                valid = type(value) is str and (not value or ROOM_ITEM_ID.fullmatch(value))
+            if not valid:
+                return False
+    return True
+
+
+def _valid_rail_ids(values):
+    """一组导航项 id：去重、有为负数、长度受控。未知 id 放行——
+    前端读取时会按内建清单过滤，后端卡具体取值只会让「加一项导航要改两处」。"""
+    if type(values) is not list or len(values) > MAX_RAIL_ITEMS:
+        return False
+    if len(set(values)) != len(values):
+        return False
+    return all(type(item) is str and RAIL_ITEM_ID.fullmatch(item) for item in values)
+
+
+def _valid_rail_order(value):
+    """组内顺序覆盖：{组 id: [项 id, ...]}，未出现的组走内建顺序。"""
+    if type(value) is not dict or set(value) - RAIL_GROUP_IDS:
+        return False
+    return all(_valid_rail_ids(items) for items in value.values())
 
 
 def _valid_display_preferences(value):
-    if type(value) is not dict or set(value) != DISPLAY_PREFERENCES_KEYS:
+    if (type(value) is not dict
+            or not DISPLAY_PREFERENCES_KEYS.issubset(value)
+            or set(value) - DISPLAY_PREFERENCES_KEYS - OPTIONAL_DISPLAY_PREFERENCES_KEYS):
         return False
     appearance = value["appearance"]
     if type(appearance) is not dict or set(appearance) != set(DISPLAY_APPEARANCE_VALUES):
@@ -58,6 +115,12 @@ def _valid_display_preferences(value):
     for name, options in DISPLAY_APPEARANCE_VALUES.items():
         if type(appearance[name]) is not str or appearance[name] not in options:
             return False
+    if any(type(value[key]) is not bool for key in BOOLEAN_DISPLAY_PREFERENCES_KEYS if key in value):
+        return False
+    if "railHidden" in value and not _valid_rail_ids(value["railHidden"]):
+        return False
+    if "railOrder" in value and not _valid_rail_order(value["railOrder"]):
+        return False
     return type(value["followLight"]) is bool and type(value["largeText"]) is bool
 
 
@@ -110,6 +173,10 @@ class PageWebAPI:
                  "Read which plugin currently provides model-facing memory"),
                 (PREFIX + "/page/memory-companion", self.memory_companion, ["GET"],
                  "Read whether the recommended MemoryCompanion plugin is installed and active"),
+                (PREFIX + "/page/extension-cards", self.extension_cards, ["GET"],
+                 "Read registered optional UI extension cards"),
+                (PREFIX + "/page/world-globe", self.world_globe, ["GET"],
+                 "Read sanitized read-only telemetry for the Cottage 3D world globe"),
                 (PREFIX + "/page/display-preferences", self.display_preferences, ["GET"],
                  "Read this Dashboard account's Companion display preferences"),
                 (PREFIX + "/page/display-preferences", self.save_display_preferences, ["POST"],
@@ -122,8 +189,120 @@ class PageWebAPI:
                  "Read this browser's Companion role and card preferences"),
                 (PREFIX + "/page/browser-preferences", self.save_browser_preferences, ["POST"],
                  "Save Companion role and card preferences in this browser's cookies"),
+                 (PREFIX + "/page/room-layout", self.room_layout, ["GET"],
+                  "Read this Dashboard user's saved room layout"),
+                 (PREFIX + "/page/room-layout", self.save_room_layout, ["POST"],
+                  "Save this Dashboard user's room layout"),
                 (PREFIX + "/search/catalog", self.search_catalog, ["GET"],
                  "Read searchable model tasks, plugin schema and native extension metadata")]
+
+    async def extension_cards(self):
+        """Return read-only registered UI extension cards (empty list when none registered)."""
+        from .extension_bus import extension_bus_for
+        from .web_api import outcome_response
+
+        try:
+            username = request.username
+            if (
+                type(username) is not str
+                or not username.strip()
+                or username.startswith("api_key:")
+            ):
+                raise TaskError("dashboard_identity_required", "sign in to the AstrBot Dashboard")
+            if request.query:
+                raise TaskError("page_request_invalid", "extension cards endpoint does not accept query overrides")
+            if getattr(self.controller, "_terminated", False):
+                raise TaskError("staging_host_terminated", "plugin is stopped")
+            bus = (
+                extension_bus_for(getattr(self.controller, "context", None))
+                or extension_bus_for(self.controller)
+            )
+            cards = bus.list_ui_extension_cards() if bus is not None else []
+            if cards:
+                from urllib.parse import quote
+                from .integration_registry import IntegrationRegistry
+
+                ctx = getattr(self.controller, "context", None)
+                stars = ()
+                try:
+                    stars = ctx.get_all_stars() if ctx is not None else ()
+                except Exception:
+                    stars = ()
+                by_id = {}
+                for star in stars:
+                    ident = getattr(star, "root_dir_name", None) or getattr(star, "name", None)
+                    if ident:
+                        by_id.setdefault(ident, star)
+                for card in cards:
+                    if not card.get("route"):
+                        pid = str(card.get("plugin_id") or card.get("id") or "").strip()
+                        star = by_id.get(pid)
+                        pages = IntegrationRegistry._discover_star_pages(star, pid) if pid else []
+                        if pages:
+                            card["route"] = f"/#/plugin-view/{quote(pid, safe='')}/{quote(pages[0], safe='')}"
+            return outcome_response(Outcome.success({"cards": cards}))
+        except TaskError as error:
+            return outcome_response(Outcome.failed(error.code, str(error)))
+
+    async def world_globe(self):
+        """Return sanitized read-only globe telemetry (O(1) offline response when none registered)."""
+        from urllib.parse import quote
+        from .extension_bus import WORLD_GLOBE_TELEMETRY_SCHEMA, extension_bus_for
+        from .integration_registry import IntegrationRegistry
+        from .web_api import outcome_response
+
+        try:
+            username = request.username
+            if (
+                type(username) is not str
+                or not username.strip()
+                or username.startswith("api_key:")
+            ):
+                raise TaskError("dashboard_identity_required", "sign in to the AstrBot Dashboard")
+            query = dict(request.query or {})
+            unknown = set(query) - {"role_id", "scope"}
+            if unknown:
+                raise TaskError("page_request_invalid", "world globe endpoint received unsupported query parameters")
+            raw_role = str(query.get("role_id") or "").strip()
+            if len(raw_role) > 160 or any(ord(ch) < 32 or ord(ch) == 127 for ch in raw_role):
+                raise TaskError("page_request_invalid", "invalid role_id parameter")
+            raw_scope = str(query.get("scope") or "private").strip().lower()
+            if raw_scope not in ("private", "group"):
+                raise TaskError("page_request_invalid", "scope must be 'private' or 'group'")
+            if getattr(self.controller, "_terminated", False):
+                raise TaskError("staging_host_terminated", "plugin is stopped")
+            bus = (
+                extension_bus_for(getattr(self.controller, "context", None))
+                or extension_bus_for(self.controller)
+            )
+            if bus is None:
+                return outcome_response(Outcome.success({
+                    "schema": WORLD_GLOBE_TELEMETRY_SCHEMA,
+                    "connected": False,
+                    "provider": None,
+                    "telemetry": None,
+                }))
+            payload = await bus.collect_world_globe(scope=raw_scope, role_id=raw_role)
+            provider = payload.get("provider")
+            if isinstance(provider, dict) and not provider.get("route"):
+                pid = str(provider.get("plugin_id") or provider.get("id") or "").strip()
+                ctx = getattr(self.controller, "context", None)
+                matched_star = None
+                try:
+                    for star in (ctx.get_all_stars() if ctx is not None else ()):
+                        ident = getattr(star, "root_dir_name", None) or getattr(star, "name", None)
+                        if ident and ident == pid:
+                            matched_star = star
+                            break
+                except Exception:
+                    matched_star = None
+                pages = IntegrationRegistry._discover_star_pages(matched_star, pid) if pid else []
+                if pages:
+                    provider["route"] = f"/#/plugin-view/{quote(pid, safe='')}/{quote(pages[0], safe='')}"
+                    provider["pages"] = pages
+            return outcome_response(Outcome.success(payload))
+        except TaskError as error:
+            return outcome_response(Outcome.failed(error.code, str(error)))
 
     async def search_catalog(self):
         """Return non-secret searchable metadata for global search and all-features overview."""
@@ -272,18 +451,99 @@ class PageWebAPI:
         except TaskError as error:
             return outcome_response(Outcome.failed(error.code, str(error)))
 
-    def _display_preferences_identity(self):
+    def _display_preferences_identity(self, *, query_fields=()):
         username = request.username
         if (type(username) is not str or not username.strip() or username.startswith("api_key:")
                 or len(username.strip()) > 128):
             raise TaskError("dashboard_identity_required", "sign in to the AstrBot Dashboard")
         if request.plugin_name != PREFIX.lstrip("/"):
             raise TaskError("page_request_invalid", "page preferences are only available to this plugin")
-        if request.query:
+        if set(request.query.keys()).difference(query_fields):
             raise TaskError("page_request_invalid", "page preferences do not accept query overrides")
         if getattr(self.controller, "_terminated", False):
             raise TaskError("staging_host_terminated", "plugin is stopped")
         return username.strip()
+
+    def _room_layout_path(self, username, scope):
+        if type(scope) is not str or len(scope) > 2048:
+            raise ValueError("invalid room scope")
+        keys = json.loads(scope)
+        if (type(keys) is not list or len(keys) != 4
+                or any(key is not None and (type(key) is not str or not key or len(key) > 512) for key in keys)):
+            raise ValueError("invalid room scope")
+        root = getattr(self.controller, "data_root", None)
+        if root is None:
+            raise TaskError("room_layout_unavailable", "the plugin data directory is unavailable")
+        return Path(root) / "dashboard_room_layouts" / (digest([username, keys]) + ".json")
+
+    async def room_layout(self):
+        from .web_api import outcome_response
+
+        try:
+            username = self._display_preferences_identity(query_fields=("scope",))
+            if len(request.query.getlist("scope")) != 1:
+                raise ValueError("room scope is required")
+            path = self._room_layout_path(username, request.query.get("scope"))
+
+            def read():
+                try:
+                    with path.open("rb") as stream:
+                        raw = stream.read(MAX_ROOM_LAYOUT_BYTES + 1)
+                except FileNotFoundError:
+                    return None
+                if len(raw) > MAX_ROOM_LAYOUT_BYTES:
+                    raise ValueError("stored room layout is too large")
+                layout = json.loads(raw.decode("utf-8"))
+                if not _valid_room_layout(layout):
+                    raise ValueError("invalid stored room layout")
+                return layout
+
+            layout = await asyncio.to_thread(read)
+            return json_response(outcome_response(Outcome.success({"layout": layout})),
+                                 headers={"Cache-Control": "no-store"})
+        except TaskError as error:
+            return outcome_response(Outcome.failed(error.code, str(error)))
+        except (OSError, ValueError, OverflowError, RecursionError):
+            return outcome_response(Outcome.failed("room_layout_unavailable", "the room layout could not be read"))
+
+    async def save_room_layout(self):
+        from .web_api import outcome_response
+
+        try:
+            username = self._display_preferences_identity()
+            raw = await request.body()
+            if len(raw) > MAX_ROOM_LAYOUT_BYTES:
+                raise ValueError("room layout is too large")
+            value = json.loads(raw.decode("utf-8"))
+            if type(value) is not dict or set(value) != {"scope", "layout"} or not _valid_room_layout(value["layout"]):
+                raise ValueError("invalid room layout")
+            path = self._room_layout_path(username, value["scope"])
+            layout = value["layout"]
+            payload = json.dumps(layout, ensure_ascii=False, allow_nan=False, separators=(",", ":")).encode("utf-8")
+            await asyncio.to_thread(self._write_room_layout, path, payload)
+            return outcome_response(Outcome.success({"saved": True}))
+        except TaskError as error:
+            return outcome_response(Outcome.failed(error.code, str(error)))
+        except (ValueError, OverflowError, RecursionError):
+            return outcome_response(Outcome.failed("room_layout_invalid", "check the room layout and retry"))
+        except OSError:
+            return outcome_response(Outcome.failed("room_layout_unavailable", "the room layout could not be saved"))
+
+    @staticmethod
+    def _write_room_layout(path, payload):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        temporary = path.with_name("." + path.name + "." + uuid4().hex + ".tmp")
+        try:
+            with temporary.open("xb") as stream:
+                stream.write(payload)
+                stream.flush()
+                os.fsync(stream.fileno())
+            os.replace(temporary, path)
+        finally:
+            try:
+                temporary.unlink(missing_ok=True)
+            except OSError:
+                pass
 
     def _display_preferences_path(self):
         root = getattr(self.controller, "data_root", None)
@@ -446,9 +706,14 @@ class PageWebAPI:
                                           for name in DISPLAY_APPEARANCE_VALUES},
                            "followLight": value["followLight"],
                            "largeText": value["largeText"]}
+            preferences.update((key, value[key]) for key in OPTIONAL_DISPLAY_PREFERENCES_KEYS if key in value)
             async with self._display_preferences_lock:
                 def save():
                     rows = self._read_display_preferences()
+                    previous = rows.get(username, {})
+                    for key in OPTIONAL_DISPLAY_PREFERENCES_KEYS - preferences.keys():
+                        if key in previous:
+                            preferences[key] = previous[key]
                     rows[username] = preferences
                     self._write_display_preferences(rows)
 
@@ -570,7 +835,6 @@ class PageWebAPI:
                                    "perception_native_api": PREFIX + "/perception-native",
                                    "reality_access_api": PREFIX + "/reality-access",
                                    "screen_access_api": PREFIX + "/screen-access",
-                                   "game_access_api": PREFIX + "/game-access",
                                    # QQ 空间拓展按角色安装与授权，所以它的地址也跟角色走。
                                    "qzone_extension_api": PREFIX + "/qzone-extension",
                                    "image_material_api": PREFIX + "/image-materials"}]}]
@@ -579,14 +843,17 @@ class PageWebAPI:
                     ("target_id", "scope_kind", "platform_id", "account_id", "bot_id", "participant_id", "group_id",
                      "display_name", "group_name", "account_name")}
                     | {"roles": [{"role_id": role["role_id"],
-                                 "role_name": role.get("role_name") or role_display_name(
-                                     role["role_id"], role.get("persona_ids", [])),
+                                 "role_name": (
+                                     resolve_role_profile_name(runtime, target.get("bot_id"), role["role_id"])
+                                     or role.get("role_name")
+                                     or role_display_name(role["role_id"], role.get("persona_ids", []))
+                                 ),
                                  **({"group_memory_api": role["group_memory_api"]} if role.get("group_memory_api") else {}),
                                  **({"legacy_group_data_api": role["legacy_group_data_api"]}
                                     if role.get("legacy_group_data_api") else {}),
                                  **{name + "_api": role.get(name + "_api") for name in
                                     ("memory", "state", "life", "relationships", "growth", "reply", "model",
-                                     "config", "perception_native", "reality_access", "screen_access", "game_access", "persona", "legacy",
+                                     "config", "perception_native", "reality_access", "screen_access", "persona", "legacy",
                                      "qzone_extension", "image_material")}}
                                  for role in target["roles"]]} for target in targets]
                 return operator, GroupRemarks(runtime).apply(public), raw_targets
@@ -609,6 +876,8 @@ class PageWebAPI:
                     action="memory.manage", observed_at=recheck_at))
 
             await asyncio.to_thread(recheck_access)
+            from .native_perception_api import NativePerceptionWebAPI
+            NativePerceptionWebAPI.schedule_prewarm(controller, username=username, delay_seconds=0.0)
             return outcome_response(Outcome.success({"installation_id": runtime.installation_id,
                 # Backups cover the whole installation, not one relationship, so the
                 # endpoint sits beside the target list rather than inside a role.

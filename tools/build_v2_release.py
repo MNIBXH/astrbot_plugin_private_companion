@@ -14,7 +14,7 @@ import zipfile
 
 ROOT = Path(__file__).resolve().parents[1]
 CORE_ID = "astrbot_plugin_private_companion"
-VERSION = "7.3.7"
+VERSION = "7.6.1"
 RELEASE_SCHEMA = "companion.v2.release.v2"
 MARKET_MAX_BYTES = 16 * 1024 * 1024
 NATIVE_EXTENSION_FILES = {
@@ -44,19 +44,6 @@ NATIVE_EXTENSION_FILES = {
                  "astrbot_host/native_extensions/together/web/app.css",
                  "astrbot_host/native_extensions/together/web/default-avatar.svg",
                  "astrbot_host/native_extensions/together/web/lucide.min.js"),
-    "game": ("companion_v2/games/native/provider.py", "companion_v2/games/native/xiangqi.py",
-             "astrbot_host/native_extensions/game/runtime.py",
-             "astrbot_host/native_extensions/game/settings-schema.json",
-             "astrbot_host/native_extensions/game/settings-defaults.json",
-             "astrbot_host/native_extensions/game/web/index.html",
-             "astrbot_host/native_extensions/game/web/app.js",
-             "astrbot_host/native_extensions/game/web/app.css",
-             "astrbot_host/native_extensions/game/web/native.html",
-             "astrbot_host/native_extensions/game/web/native.js",
-             "astrbot_host/native_extensions/game/web/native-gomoku.js",
-             "astrbot_host/native_extensions/game/web/native-gomoku-input.js",
-             "astrbot_host/native_extensions/game/web/native.css",
-             "astrbot_host/native_extensions/game/web/lucide.min.js"),
     "live": ("companion_v2/live/provider.py",
              "astrbot_host/native_extensions/live/runtime.py",
              "astrbot_host/native_extensions/live/soullink_bridge.mjs",
@@ -68,6 +55,7 @@ NATIVE_EXTENSION_FILES = {
              "astrbot_host/native_extensions/live/vendor/soullink_emotion_engine/chunk-WF7NFOHV.mjs",
              "astrbot_host/native_extensions/live/vendor/soullink_emotion_engine/LICENSE"),
 }
+PROVIDER_INTEGRATION = f"{len(NATIVE_EXTENSION_FILES)} native internal extensions are bundled and owned by one plugin"
 NATIVE_ASSEMBLY_FILES = ("astrbot_host/native_extensions/__init__.py",
                          "astrbot_host/native_extensions/builtins.py",
                          "astrbot_host/native_extensions/settings.py",
@@ -82,21 +70,13 @@ NATIVE_HASH_GLOBS = {
 NATIVE_HASH_FILES = {
     "screen": ("astrbot_host/native_extensions/screen_provider.py",
                "astrbot_host/native_extensions/screen_source.py"),
-    "game": (
-        "companion_v2/games/native/provider.py", "companion_v2/games/tictactoe.py",
-        "companion_v2/games/gomoku.py", "companion_v2/games/pig_dice.py",
-        "companion_v2/games/blackjack.py", "companion_v2/games/xiangqi.py",
-        "companion_v2/games/pikafish.py", "companion_v2/games/native/xiangqi.py",
-        "companion_v2/games/turtle_soup.py", "companion_v2/games/draw_guess.py",
-        "companion_v2/games/native/context.py",
-    ),
     "live": ("companion_v2/live/provider.py",),
 }
 LEGACY_PROVIDER_IDS = frozenset("astrbot_plugin_" + name + "_companion" for name in
     ("content", "image", "reality", "screen", "together", "game", "live_stream"))
 CORE_DIRS = ("companion_v2", "astrbot_host", "pages", "docs", "fixtures", "tools", "skills")
 ROOT_FILES = {
-    "metadata.yaml", "_conf_schema.json", "README.md", "CHANGELOG.md", "CONTRIBUTING.md",
+    "metadata.yaml", "_conf_schema.json", "README.md", "CHANGELOG.md", "THIRD_PARTY_NOTICES.md",
     "requirements.txt", "requirements-optional-input.txt", "requirements-optional-mic.txt",
     "pyproject.toml", "LICENSE", "NOTICE", "logo.png", ".editorconfig",
 }
@@ -175,7 +155,7 @@ def native_artifact_hashes(files):
         missing = sorted(set(names).difference(files))
         if missing:
             raise ValueError("native capability source files missing: " + ", ".join(missing))
-        if capability in ("game", "screen"):
+        if capability == "screen":
             result[capability] = digest(b"".join(files[name] for name in names))
         else:
             result[capability] = digest(files[names[0]])
@@ -426,7 +406,7 @@ def build(output, core_only=False):
         manifest = {"schema": RELEASE_SCHEMA, "product": "我会永远陪着你", "version": VERSION,
                     "astrbot_version": packages[0]["astrbot_version"],
                     "data_policy": "隔离运行数据；仅在用户确认后读取旧版来源并写入新数据根",
-                    "provider_integration": "Seven native internal extensions are bundled and owned by one plugin",
+                    "provider_integration": PROVIDER_INTEGRATION,
                     "native_extensions": sorted(NATIVE_EXTENSION_FILES),
                     "external_plugin_dependencies": [],
                     "packages": packages}
@@ -445,7 +425,7 @@ def build(output, core_only=False):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output", type=Path)
-    parser.add_argument("--core-only", action="store_true", help="deprecated compatibility flag; all seven internal extensions are always bundled")
+    parser.add_argument("--core-only", action="store_true", help="deprecated compatibility flag; all six internal extensions are always bundled")
     parser.add_argument("--refresh-native-capability-baseline", action="store_true",
                         help="pin current native hashes after advancing the release version")
     args = parser.parse_args()

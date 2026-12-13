@@ -585,6 +585,33 @@ class QuotaWatchService:
                     checked_at=self._current_time().isoformat(),
                 )
 
+    @staticmethod
+    def _merge_transient_subscriptions(
+        snap: QuotaSnapshot,
+        prev: QuotaSnapshot | None,
+    ) -> QuotaSnapshot:
+        """Preserve last-known cached subscriptions on transient subscription endpoint errors.
+
+        Confirmed HTTP 200 empty lists (``subscriptions_stale=False``) intentionally clear prior
+        subscriptions; only transient failures (timeout/network/408/429/5xx) carry them forward.
+        """
+        if not snap.ok or not snap.subscriptions_stale or snap.subscriptions:
+            return snap
+        if prev is None or not prev.subscriptions:
+            return snap
+        if prev.server_address and snap.server_address and not same_origin(prev.server_address, snap.server_address):
+            return snap
+        base_err = snap.subscriptions_error or "订阅接口暂时不可用"
+        note = base_err if ("已沿用" in base_err or "已保留" in base_err) else f"{base_err}，已沿用上次缓存"
+        return QuotaSnapshot(
+            **{
+                **snap.to_dict(),
+                "subscriptions": prev.to_dict()["subscriptions"],
+                "subscriptions_stale": True,
+                "subscriptions_error": note,
+            }
+        )
+
     async def refresh_station(
         self,
         station_id: str,
@@ -603,7 +630,9 @@ class QuotaWatchService:
             raise QuotaSettingsError("quota_station_not_found", "未找到指定的站点")
 
         async def _run() -> QuotaSnapshot:
+            prev = self.snapshot_cache.get(spec.id)
             snap = await self.probe_spec(spec, session=session)
+            snap = self._merge_transient_subscriptions(snap, prev)
             self.snapshot_cache.put(snap, updated_at=self._current_time().isoformat())
             return snap
 
@@ -642,12 +671,17 @@ class QuotaWatchService:
                 self._last_refresh_all_monotonic = monotonic()
                 return self.snapshot_cache.all()[0]
 
+            prev_snaps, _ = self.snapshot_cache.all()
             results = await asyncio.gather(
                 *(self.probe_spec(st, connections=connections, session=session) for st in enabled_specs),
                 return_exceptions=False,
             )
+            merged_results = [
+                self._merge_transient_subscriptions(snap, prev_snaps.get(snap.station_id))
+                for snap in results
+            ]
             now_iso = self._current_time().isoformat()
-            self.snapshot_cache.put_many(results, updated_at=now_iso)
+            self.snapshot_cache.put_many(merged_results, updated_at=now_iso)
             self.snapshot_cache.prune([st.id for st in stations])
             self._last_refresh_all_monotonic = monotonic()
             return self.snapshot_cache.all()[0]
@@ -698,6 +732,7 @@ class QuotaWatchService:
             merged_results: list[QuotaSnapshot] = []
             for snap in results:
                 prev = cached.get(snap.station_id)
+                snap = self._merge_transient_subscriptions(snap, prev)
                 if not snap.logo_version:
                     preserved_ver = ""
                     preserved_err = ""
@@ -721,6 +756,69 @@ class QuotaWatchService:
             for snap in merged_results:
                 cached[snap.station_id] = snap
         return cached
+
+    def read_cached_for_awareness(
+        self,
+        specs: list[QuotaStationSpec] | None = None,
+        *,
+        schedule_refresh: bool = True,
+        session: Any = None,
+    ) -> tuple[dict[str, QuotaSnapshot], bool]:
+        """Return cached quota snapshots immediately (<5ms) without blocking on upstream HTTP.
+
+        When ``schedule_refresh`` is True and any participating/enabled station is stale or
+        missing, schedules a single-flight background refresh task on the running event loop.
+        """
+        cached, _ = self.snapshot_cache.all()
+        scheduled = False
+        if schedule_refresh:
+            scheduled = self.maybe_schedule_background_refresh(session=session)
+            if not scheduled and specs:
+                now = self._current_time()
+                needs_probe = False
+                for spec in specs:
+                    if not spec.enabled:
+                        continue
+                    snap = cached.get(spec.id)
+                    if snap is None or not snap.checked_at:
+                        needs_probe = True
+                        break
+                    try:
+                        checked = datetime.fromisoformat(snap.checked_at)
+                        if checked.tzinfo is None:
+                            checked = checked.replace(tzinfo=timezone.utc)
+                        ttl = min(float(spec.interval_sec), AWARENESS_SNAPSHOT_FRESHNESS_CAP_SECONDS)
+                        if not (0 <= (now - checked).total_seconds() <= ttl):
+                            needs_probe = True
+                            break
+                    except ValueError:
+                        needs_probe = True
+                        break
+                if needs_probe:
+                    scheduled = self._schedule_background_refresh_now(session=session)
+        return cached, bool(scheduled or self.is_background_refresh_running())
+
+    def _schedule_background_refresh_now(self, *, session: Any = None) -> bool:
+        if self._bg_task is not None and not self._bg_task.done():
+            return False
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return False
+
+        async def _bg() -> None:
+            try:
+                await asyncio.sleep(DEFAULT_BACKGROUND_DEBOUNCE_SECONDS)
+                await self.refresh_all(force=False, session=session)
+            except asyncio.CancelledError:
+                return
+            except Exception as exc:
+                logger.warning("[CompanionV2] 后台额度刷新失败 error_type=%s", type(exc).__name__)
+
+        task = loop.create_task(_bg(), name="companion-quota-bg-refresh")
+        self._bg_task = task
+        task.add_done_callback(lambda t: setattr(self, "_bg_task", None) if self._bg_task is t else None)
+        return True
 
     def maybe_schedule_background_refresh(self, *, session: Any = None) -> bool:
         """Schedule a non-blocking refresh if any enabled station snapshot is due."""
@@ -748,26 +846,7 @@ class QuotaWatchService:
                 break
         if not any_due:
             return False
-        if self._bg_task is not None and not self._bg_task.done():
-            return False
-        try:
-            loop = asyncio.get_running_loop()
-        except RuntimeError:
-            return False
-
-        async def _bg() -> None:
-            try:
-                await asyncio.sleep(DEFAULT_BACKGROUND_DEBOUNCE_SECONDS)
-                await self.refresh_all(force=False, session=session)
-            except asyncio.CancelledError:
-                return
-            except Exception as exc:
-                logger.warning("[CompanionV2] 后台额度刷新失败 error_type=%s", type(exc).__name__)
-
-        task = loop.create_task(_bg(), name="companion-quota-bg-refresh")
-        self._bg_task = task
-        task.add_done_callback(lambda t: setattr(self, "_bg_task", None) if self._bg_task is t else None)
-        return True
+        return self._schedule_background_refresh_now(session=session)
 
     async def detect(
         self,

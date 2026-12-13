@@ -14,7 +14,7 @@ class FixedDate extends Date {
   static now() { return fixedNow.getTime(); }
 }
 
-function harness({windowKind="private",balanceSource=null,runtimeWeatherState="available",mihomeEnabled=true,balanceEnabled=true,automaticAllowed=true,balanceConfigured=false,balanceResponse=null,otherInjections=[{label:"参考资料",detail:"本轮加入 1 项"}],recallEnabled=true,recallEntries=[{local_time:"17:42",withdrawn_at:"2026-10-01T09:42:00Z",author:"user-1",text:"周末去公园走走"}],imageTask=true,imageProviderId="image-live",imagePreferred=null,huaweiBound=false,huaweiLatest=null,materialPool={state:"ready",checked_at:"2026-10-01T09:50:00Z",count:2,items:[{title:"AI 早报一",detail:"摘要一",note:"橘鸦 AI 早报",captured_at:"2026-10-01T09:50:00Z"},{title:"AI 早报二",detail:"摘要二",note:"橘鸦 AI 早报",captured_at:"2026-10-01T09:48:00Z"}]},contactDates=[{calendar:"gregorian",month:10,day:3,label:"相识纪念日"}],contactLookaheadDays=3}={}) {
+function harness({windowKind="private",balanceSource=null,runtimeWeatherState="available",mihomeEnabled=true,balanceEnabled=true,automaticAllowed=true,balanceConfigured=false,balanceResponse=null,otherInjections=[{label:"参考资料",detail:"本轮加入 1 项"}],recallEnabled=true,recallEntries=[{local_time:"17:42",withdrawn_at:"2026-10-01T09:42:00Z",author:"user-1",text:"周末去公园走走"}],imageTask=true,imageProviderId="image-live",imagePreferred=null,huaweiBound=false,huaweiLatest=null,mobileHealthSnapshots=null,materialPool={state:"ready",checked_at:"2026-10-01T09:50:00Z",count:2,items:[{title:"AI 早报一",detail:"摘要一",note:"橘鸦 AI 早报",captured_at:"2026-10-01T09:50:00Z"},{title:"AI 早报二",detail:"摘要二",note:"橘鸦 AI 早报",captured_at:"2026-10-01T09:48:00Z"}]},contactDates=[{calendar:"gregorian",month:10,day:3,label:"相识纪念日"}],contactLookaheadDays=3}={}) {
   let listener = null, intervalCallback = null, cleared = false, requested = [], bridgeRequests = [];
   const runtimeQueries = [];
   const failedRequests = new Set(), tabActivations = [], focused = [];
@@ -94,7 +94,7 @@ function harness({windowKind="private",balanceSource=null,runtimeWeatherState="a
         providers:[{id:"tts-main",label:"TTS 主路由",model:"tts-live"}],catalog_state:"ready",voice_enabled:true};
       if (route.endsWith("/image")) return {actions:[{action:"image.generate",enabled:true,
         owner:"Image 扩展",provider_id:imageProviderId,state:"ready"}],preferred_image:imagePreferred};
-      if (route === "huawei-health/status") return {bound:huaweiBound,latest:huaweiLatest,
+      if (route === "huawei-health/status") return {bound:huaweiBound,latest:huaweiLatest,mobile_snapshots:mobileHealthSnapshots,
         token:{cached:false,left:0},cookie:{exists:false,count:0},credentials:{state:huaweiBound?"ok":"absent"},
         login:{state:"IDLE"},browser:{found:true}};
       if (route === "reply/recalls") return {enabled:recallEnabled,entries:recallEntries};
@@ -229,7 +229,7 @@ test("overview shows the requested context, live routes, authorized devices and 
   assert.match(page.root.innerHTML, /model-live/);
   assert.match(page.root.innerHTML, /Provider provider-main · 备用 model-safe/);
   for (const model of ["model-live", "tts-live", "image-live", "vision-live"])
-    assert.match(page.root.innerHTML, new RegExp(`<strong>${model}</strong>`));
+    assert.match(page.root.innerHTML, new RegExp('<span class="perception-setting-value">' + model + '</span>'));
   assert.match(page.root.innerHTML, /image-live/);
   assert.match(page.root.innerHTML, /中文 · 已就绪/);
   assert.match(page.root.innerHTML, /Image 扩展 · image-live · 已就绪/);
@@ -258,8 +258,8 @@ test("overview shows the requested context, live routes, authorized devices and 
   assert.match(page.root.innerHTML, /data-context-clock-time/);
   assert.match(page.root.innerHTML, /data-context-clock-date/);
   assert.doesNotMatch(page.root.innerHTML, /perception-group|perception-stream-container|perception-stream-details|perception-board-config/);
-  assert.equal((page.root.innerHTML.match(/class="perception-board-card/g) || []).length, 4);
-  for (const item of ["所在地", "天气实况", "天气预警", "余额感知", "核心管理员对话", "语音模型", "生图模型",
+  assert.equal((page.root.innerHTML.match(/class="perception-settings-group/g) || []).length, 4);
+  for (const item of ["所在地", "天气实况", "天气预警", "余额感知", "对话模型", "语音模型", "生图模型",
     "视觉模型", "外部资讯", "当前定位", "识屏", "摄像头", "撤回记录", "运动健康", "语音模型",
     "米家设备", "其他注入"]) {
     assert.match(page.root.innerHTML, new RegExp(item));
@@ -310,7 +310,7 @@ test("image card shows the configured preferred model instead of the native owne
   await new Promise(resolve => setImmediate(resolve));
 
   for (const model of ["model-live", "tts-live", "gpt-image-2", "vision-live"])
-    assert.match(page.root.innerHTML, new RegExp(`<strong>${model}</strong>`));
+    assert.match(page.root.innerHTML, new RegExp('<span class="perception-setting-value">' + model + '</span>'));
   assert.match(page.root.innerHTML, /备选在线 API · 首选/);
   assert.doesNotMatch(page.root.innerHTML, /image\.native/);
   page.page.unmount();
@@ -329,6 +329,21 @@ test("dashboard prefers an actual Huawei health summary when the account is boun
   assert.match(preview, /health-preview-section/);
   assert.match(preview, /昨晚睡了 7 小时 12 分/);
   assert.match(preview, /静息心率/);
+  page.page.unmount();
+});
+
+test("overview shows mobile snapshot sync without a Huawei account", async () => {
+  const page = harness({mobileHealthSnapshots: {
+    available: true, latest_source: "healthkit", total_days: 2,
+    latest_date: "2026-10-01", latest_captured_at: fixedNow.getTime() / 1000 - 300,
+  }});
+  page.page.mount(page.root);
+  await new Promise(resolve => setImmediate(resolve));
+
+  const row = page.root.innerHTML.match(/<button[^>]*id="perception-channel-device-health"[\s\S]*?<\/button>/)[0];
+  assert.match(row, /Apple 健康 · 已同步 2 天/);
+  assert.match(row, /手机跨平台/);
+  assert.match(page.page.preview("device-health"), /跨平台健康快照 · 5 分钟前/);
   page.page.unmount();
 });
 
@@ -392,7 +407,7 @@ test("configured balance is read through the model balance route and failed read
   const page=harness({balanceConfigured:true});
   page.page.mount(page.root);
   await new Promise(resolve=>setImmediate(resolve));
-  assert.match(page.root.innerHTML,/class="perception-hero is-balance is-ready" id="perception-channel-ext-balance"/);
+  assert.match(page.root.innerHTML,/class="perception-setting-row is-ready" id="perception-channel-ext-balance"/);
   assert.match(page.root.innerHTML,/123\.45 额度/);
   assert.ok(page.requested.includes("/astrbot_plugin_private_companion/model/balance"));
   assert.equal(page.bridgeRequests.some(([method,route])=>method==="POST"&&route==="host-options/balance/test"),false,
@@ -731,9 +746,6 @@ test("failed reads clear stale results, name the failed settings and recover on 
 });
 
 test("perception board enumerates real perception items and keeps every count consistent", async () => {
-  // 态势板把"真实能感知到的内容"逐条铺成一行；state=ready 即实况在线。
-  // 校验口径一致：每条通道只有一个出口、卡片读数之和＝页头读数，
-  // 且态势板与下方明细列表沿用同一份 percepts（不存在两边各喊一个数）。
   const page = harness({mihomeEnabled:false,otherInjections:[],recallEnabled:false,recallEntries:[]});
   page.page.mount(page.root);
   await new Promise(resolve => setImmediate(resolve));
@@ -747,16 +759,17 @@ test("perception board enumerates real perception items and keeps every count co
   const total = Number(headline[1]), live = Number(headline[2]);
   assert.ok(total >= 1 && live <= total, "实况在线数不应多于通道总数");
 
-  const heads = [...html.matchAll(/aria-label="([^"]*)：(\d+) 个条目，(\d+) 项实况在线/g)];
-  assert.equal(heads.length, 4, "四张卡都要各自给出条目数");
-  assert.ok(heads.every(match => Number(match[2]) >= 1), "每张功能板至少展示一个真实条目");
+  const rows = [...html.matchAll(/class="perception-setting-row is-(\w+)" id="perception-channel-([^"]+)"/g)];
+  assert.equal(rows.length, total);
+  assert.equal(rows.filter(row => row[1] === "ready").length, live);
+  assert.equal(new Set(rows.map(row => row[2])).size, total);
 
   assert.doesNotMatch(html, /data-perception-toggle|data-balance-toggle|perception-stream-container|perception-group/);
-  assert.equal((html.match(/class="perception-board-card/g) || []).length, 4);
+  assert.equal((html.match(/class="perception-settings-group/g) || []).length, 4);
   page.page.unmount();
 });
 
-test("perception dashboard uses theme tokens, clear clickable cards and no hardcoded v9 paper skin", async () => {
+test("perception dashboard uses theme tokens and flat, individually clickable settings", async () => {
   const page = harness();
   page.page.mount(page.root);
   await new Promise(resolve => setImmediate(resolve));
@@ -764,13 +777,10 @@ test("perception dashboard uses theme tokens, clear clickable cards and no hardc
   const html = page.root.innerHTML;
   assert.doesNotMatch(html, /perception-v9-page|perception-v9-hub|四象素面/);
   assert.match(html, /class="perception-board-bar"/);
-  assert.match(html, /class="perception-board"/);
-  assert.equal((html.match(/class="perception-board-open"/g) || []).length, 4,
-    "四个分区卡片头部都应提供明确的「分区设置」按钮");
-  assert.ok((html.match(/class="perception-hero /g) || []).length >= 5,
-    "主读数应以独立可点击卡片展示");
-  assert.ok((html.match(/class="perception-mini /g) || []).length >= 6,
-    "次级感知条目应以带边框与箭头的独立按钮展示");
+  assert.match(html, /class="perception-board perception-settings-list"/);
+  assert.equal((html.match(/class="perception-board-open"/g) || []).length, 4);
+  assert.match(html, /<li><button type="button" class="perception-setting-row /);
+  assert.doesNotMatch(html, /class="perception-(?:board-card|hero|mini)\b/);
   assert.doesNotMatch(styles, /--pv9-paper|--pv9-ink|#EFECE4/);
   page.page.unmount();
 });
@@ -984,6 +994,26 @@ test("overview shows parallel web exploration alongside AI daily RSS without con
   assert.match(page.root.innerHTML, /AI 日报已装配/);
   assert.match(page.root.innerHTML, /已并行开启网络探索/);
   assert.match(page.page.preview("ext-external"), /并行启用 · AstrBot 网页搜索 · 已记 2 条笔记/);
+  page.page.unmount();
+});
+
+test("overview shows the host default UID repair alongside usable web exploration", async () => {
+  const page = harness();
+  page.page.mount(page.root);
+  await new Promise(resolve => setImmediate(resolve));
+  page.emit({...page.snapshot, news:{
+    ready:false, assembled:false, label:"B 站动态", sourceKind:"bilibili",
+    networkStatus:"configuration_error", failureCode:"news_bilibili_uid_invalid",
+    failureMessage:"请填写有效的 B 站 UID。修改位置为 AstrBot 插件配置的「AI 资讯来源（宿主级默认）」。",
+    explorationEnabled:true, explorationSearchReady:true,
+  }});
+  assert.match(page.root.innerHTML, /B 站动态已暂停/);
+  assert.match(page.root.innerHTML, /请填写有效的 B 站 UID/);
+  assert.match(page.root.innerHTML, /已并行开启网络探索/);
+  assert.doesNotMatch(page.root.innerHTML, /news_bilibili_uid_invalid/);
+  const preview = page.page.preview("ext-external");
+  assert.match(preview, /修复方式/);
+  assert.match(preview, /AstrBot 插件配置/);
   page.page.unmount();
 });
 

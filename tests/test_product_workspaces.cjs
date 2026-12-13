@@ -157,6 +157,10 @@ async function harness(savedTheme = null, extensions = [], options = {}) {
     head: {appendChild(script) {
       loadedScripts.push(script);
       if (options.lazyBundles) {
+        if (options.stallWorkspaceLoads > 0) {
+          options.stallWorkspaceLoads -= 1;
+          return;
+        }
         if (options.failWorkspaceLoads > 0) {
           options.failWorkspaceLoads -= 1;
           script.onerror?.();
@@ -175,7 +179,10 @@ async function harness(savedTheme = null, extensions = [], options = {}) {
     },
     getElementById: id => id === "stageRole" ? stageRole : null,
     querySelectorAll: selector => selector === ".product-workspace-frame" ? frames : [],
-    createElement: () => ({addEventListener() {}, setAttribute() {}}), addEventListener() {},
+    createElement: () => ({addEventListener() {}, setAttribute() {}, remove() { this.removed = true; }}),
+    addEventListener(name, handler) {
+      if (name === "click") { events.documentClicks ||= []; events.documentClicks.push(handler); events.documentClick = handler; }
+    },
   };
   vm.runInNewContext(sidebarSource, {window, document});
   const pageSetTimeout = options.captureTimers
@@ -189,6 +196,7 @@ async function harness(savedTheme = null, extensions = [], options = {}) {
   if (options.designerMemory) vm.runInNewContext(designerMemorySource, {window});
   vm.runInNewContext(source, {window, document, URL, navigator: {language: "zh-CN"},
     setTimeout: pageSetTimeout, clearTimeout: pageClearTimeout, console: pageConsole,
+    AbortController, crypto: globalThis.crypto,
     fetch: pageFetch,
     matchMedia: () => ({matches: false}),
     localStorage: {getItem(key) {
@@ -240,6 +248,73 @@ async function harness(savedTheme = null, extensions = [], options = {}) {
     }};
 }
 
+test("the cottage reading form retains failed input and cancels on a role change", async () => {
+  let writeAttempts = 0;
+  const h = await harness(null, [], {multipleRoles: true, lazyBundles: true,
+    postResponder: (endpoint) => {
+      if (!endpoint.endsWith("/life/command")) return {};
+      writeAttempts += 1;
+      return writeAttempts === 1 ? {status: "error", data: {code: "life_command_invalid"}}
+        : {status: "ok", data: {activity_ids: ["book-1"]}};
+    }});
+  const life = h.addFrame("life");
+  const title = {value: "", focus() {}};
+  const text = {value: "", focus() {}};
+  const status = {hidden: true};
+  const shelf = {hidden: true};
+  const search = Object.assign(new EventTarget(), {value: ""});
+  const list = {rows: [], replaceChildren() { this.rows = []; }, append(row) { this.rows.push(row.textContent); }};
+  const form = Object.assign(new EventTarget(), {
+    elements: {namedItem: key => ({title, text})[key]},
+    querySelector: selector => ({"[data-reading-source-cancel]": new EventTarget(),
+      "[type=submit]": {}, "[role=alert]": status, ".reading-source-shelf": shelf,
+      "[data-reading-search]": search, "[data-reading-titles]": list})[selector],
+    setAttribute() {},
+    reset() { title.value = text.value = ""; },
+  });
+  const dialog = Object.assign(new EventTarget(), {
+    open: false,
+    querySelector: () => form,
+    showModal() { this.open = true; },
+    close() { this.open = false; },
+  });
+  h.document.getElementById = id => id === "readingSourceDialog" ? dialog : null;
+  h.product.mountWorkspace();
+  const open = requestId => h.events.message({source: life.contentWindow, data: {
+    channel: "companion-workspace", kind: "reading-source", requestId, viewToken: "view-test", titles: ["旧书", "诗集"],
+  }});
+  const opening = open("reading-one");
+  assert.equal(dialog.open, true);
+  assert.deepEqual(list.rows, ["旧书", "诗集"]);
+  search.value = "诗";
+  search.dispatchEvent(new Event("input"));
+  assert.deepEqual(list.rows, ["诗集"]);
+  title.value = "想读的书";
+  text.value = "第一章原文";
+  form.dispatchEvent(new Event("submit", {cancelable: true}));
+  await new Promise(setImmediate);
+  assert.equal(status.hidden, false);
+  assert.equal(dialog.open, true);
+  assert.equal(text.value, "第一章原文");
+
+  form.dispatchEvent(new Event("submit", {cancelable: true}));
+  await opening;
+  assert.equal(dialog.open, false);
+  assert.deepEqual(list.rows, []);
+  assert.equal(life.messages.at(-1).saved, true);
+  const writes = h.calls.filter(call => call.endpoint.endsWith("/life/command"));
+  assert.equal(writes.length, 2);
+  assert.equal(writes[0].body.operation_key, writes[1].body.operation_key);
+  assert.equal(writes[0].body.view_token, "view-test");
+
+  const pending = open("reading-two");
+  assert.equal(dialog.open, true);
+  await h.product.choose("first", "another-role", true);
+  await pending;
+  assert.equal(dialog.open, false);
+  assert.equal(writeAttempts, 2);
+});
+
 test("designer is installation scoped and available before companion setup; relays only its allowlist", async () => {
   const h = await harness(null, [], {directoryUnavailable: true, designerMemory: true, lazyBundles: true});
   assert.match(h.product.workspace("designer"), /product-workspace-frame/);
@@ -279,10 +354,10 @@ test("designer state and late replies survive remount while leaving the extensio
 });
 
 test("persona pickers use modern searchable card grids without blocking parent wheel scroll chaining", () => {
-  const designerMarkup = fs.readFileSync(path.join(__dirname, "../pages/陪伴小屋/workspaces/designer/index.html"), "utf8");
-  const designerCss = fs.readFileSync(path.join(__dirname, "../pages/陪伴小屋/workspaces/designer/style.css"), "utf8");
-  const personaMarkup = fs.readFileSync(path.join(__dirname, "../pages/陪伴小屋/workspaces/persona/index.html"), "utf8");
-  const personaCss = fs.readFileSync(path.join(__dirname, "../pages/陪伴小屋/workspaces/persona/style.css"), "utf8");
+  const designerMarkup = fs.readFileSync(path.join(__dirname, "../pages/新的她/workspace.html"), "utf8");
+  const designerCss = fs.readFileSync(path.join(__dirname, "../pages/新的她/style.css"), "utf8");
+  const personaMarkup = fs.readFileSync(path.join(__dirname, "../pages/人物设定工坊/workspace.html"), "utf8");
+  const personaCss = fs.readFileSync(path.join(__dirname, "../pages/人物设定工坊/style.css"), "utf8");
   const profileDraft = fs.readFileSync(path.join(__dirname, "../pages/陪伴小屋/role-profile-draft.js"), "utf8");
   const selfCss = fs.readFileSync(path.join(__dirname, "../pages/陪伴小屋/self-page.css"), "utf8");
   assert.doesNotMatch(designerMarkup, /id="persona-select"[^>]*size=/);
@@ -349,6 +424,32 @@ test("workspace bundles load only when that workspace is mounted", async () => {
   await new Promise(resolve => setImmediate(resolve));
   assert.equal(host.srcdoc, "<p>host lazy</p>");
   assert.equal(h.loadedScripts.length, 1, "unvisited workspace bundles stay unloaded");
+  await h.events.message({source: host.contentWindow, data: {channel: "companion-workspace", kind: "ready"}});
+});
+
+test("a stalled workspace script releases its pending load so the next attempt can finish", async () => {
+  const h = await harness(null, [], {lazyBundles: true, captureTimers: true, stallWorkspaceLoads: 1});
+  h.frames.splice(0);
+  const host = h.addFrame("host");
+  h.product.mountWorkspace();
+  assert.equal(h.loadedScripts.length, 1);
+  const deadline = h.timers.find(timer => timer.ms === 8000 && !timer.cleared);
+  assert.ok(deadline, "bundle download has a deadline");
+  deadline.callback();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(host.parentElement.dataset.loadState, "error");
+  assert.match(host.parentElement.workspaceStatus.textContent, /资源下载超时/);
+  assert.equal(h.loadedScripts[0].removed, true);
+
+  const wrapper = {querySelector: () => host};
+  const retryButton = {closest: () => wrapper, hasAttribute: () => false, dataset: {}};
+  const clickEvent = {target: {closest: selector => selector === "[data-workspace]" ? wrapper : retryButton}};
+  const retryHandler = h.events.documentClicks.find(handler => handler.toString().includes("[data-workspace-load-retry]"));
+  assert.ok(retryHandler, "workspace load retry handler is registered");
+  retryHandler(clickEvent);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(h.loadedScripts.length, 2);
+  assert.equal(host.srcdoc, "<p>host lazy</p>");
   await h.events.message({source: host.contentWindow, data: {channel: "companion-workspace", kind: "ready"}});
 });
 
@@ -438,17 +539,19 @@ test("persona questionnaire reads the selected source and relays standardization
 test("persona questionnaire relays all model steps only within its selected role", async () => {
   const h = await harness();
   h.product.mountWorkspace();
-  for (const operation of ["standardize", "tryouts", "style-rules"]) {
-    await h.request(h.persona, "POST", "persona/" + operation, "questionnaire-" + operation, 180000);
+  for (const operation of ["standardize", "tryouts", "style-rules", "cancel"]) {
+    await h.request(h.persona, "POST", "persona/" + operation, "questionnaire-" + operation, 195000);
     assert.equal(h.persona.messages.at(-1).ok, true, operation);
     assert.equal(h.calls.at(-1).endpoint, "targets/first/roles/synthetic-role/persona/" + operation);
   }
   const before = h.calls.length;
   for (const [frame, method, path] of [
     [h.persona, "GET", "persona/tryouts"],
+    [h.persona, "GET", "persona/cancel"],
     [h.persona, "POST", "persona/apply"],
     [h.persona, "POST", "persona/style-rules/extra"],
     [h.relationships, "POST", "persona/tryouts"],
+    [h.relationships, "POST", "persona/cancel"],
   ]) {
     await h.request(frame, method, path);
     assert.equal(frame.messages.at(-1).ok, false, path);
@@ -630,8 +733,8 @@ test("the role cottage selector is inside the room and the outer status bar is a
      那条缩略态规则），于是断言随时序变化而指向另一条规则。锚到行首。 */
   const roleStyle = shellCss.match(/^\.stage-role\s*\{([^}]*)\}/m)?.[1] || "";
   assert.match(roleStyle, /position:\s*absolute/);
-  assert.match(roleStyle, /top:\s*12px/);
-  assert.match(roleStyle, /left:\s*12px/);
+  assert.match(roleStyle, /top:\s*var\(--sp-3\)/);
+  assert.match(roleStyle, /left:\s*var\(--sp-3\)/);
   assert.doesNotMatch(shellHtml, /class="topbar"|id="breadcrumb"|data-host-badge/);
 });
 
@@ -798,6 +901,7 @@ test("account display preferences restore after a sandboxed iframe reload and la
     appearance: {theme: "walnut", density: "roomy", radius: "round", typeScale: "l", motion: "low"},
     followLight: true,
     largeText: true,
+    simplePrivate: true,
   };
   const h = await harness(null, [], {displayPreferences: {preferences: saved}});
   await new Promise(resolve => setImmediate(resolve));
@@ -807,9 +911,11 @@ test("account display preferences restore after a sandboxed iframe reload and la
   }
   assert.equal(h.product.followLight(), true);
   assert.equal(h.largeText(), true, "large text restores with the same account preference document");
+  assert.equal(h.product.viewMode(), "simple_private");
 
   h.product.setAppearance("theme", "night");
   h.product.setFollowLight(false);
+  h.product.setViewMode("full");
   await new Promise(resolve => setTimeout(resolve, 160));
   const saves = h.calls.filter(call => call.method === "POST"
     && call.endpoint === "page/display-preferences");
@@ -817,6 +923,7 @@ test("account display preferences restore after a sandboxed iframe reload and la
   assert.equal(saves[0].body.appearance.theme, "night");
   assert.equal(saves[0].body.followLight, false);
   assert.equal(saves[0].body.largeText, true);
+  assert.equal(saves[0].body.simplePrivate, false);
 });
 
 test("each workspace sends requests only to its own API and response channel", async () => {
@@ -1071,8 +1178,8 @@ test("bundled Image and Screen furniture use the V2 lifecycle route and never li
   assert.equal(h.calls.at(-1).endpoint, "integration/manifest", "家具状态来自真实 V2 manifest 刷新");
 });
 
-test("Content, Reality, Together, Game and Live share the V2 lifecycle route", async () => {
-  const names = ["content", "reality", "together", "game", "live"];
+test("Content, Reality, Together and Live share the V2 lifecycle route", async () => {
+  const names = ["content", "reality", "together", "live"];
   const h = await harness(null, names.map(name => ({capability_id:name, owner:"companion_v2",
     extension_id:name, assembled:true, desired_state:"active", installed_revision:3})));
   for (const name of names) {
@@ -1081,6 +1188,8 @@ test("Content, Reality, Together, Game and Live share the V2 lifecycle route", a
     assert.equal(JSON.stringify(command.body), JSON.stringify({extension_id:name, action:"pause",
       expected_revision:3, operation_key:name + "-pause", role_id:"synthetic-role", target_id:"first"}));
   }
+  await assert.rejects(h.product.manageExtension("game", "pause", 3, "game-pause"),
+    {code: "integration_lifecycle_request_invalid"});
 });
 
 /* 相识详情页的授权面板要写，而这一页的主要通道是只读的。放行的必须是**它自己的

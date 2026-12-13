@@ -25,9 +25,38 @@ window.CompanionTuningPage = (() => {
     };
   }
 
+  let highlightTimer = null;
+  function clearHighlightTimer() {
+    if (highlightTimer) {
+      clearTimeout(highlightTimer);
+      highlightTimer = null;
+    }
+  }
+  function prefersReducedMotion() {
+    return Boolean(
+      document.body?.classList?.contains?.("reduce-motion")
+      || ["low", "off"].includes(document.documentElement?.dataset?.motion)
+      || window.matchMedia?.("(prefers-reduced-motion: reduce)")?.matches
+    );
+  }
+  function scheduleHighlightCleanup(validKey) {
+    clearHighlightTimer();
+    highlightTimer = setTimeout(() => {
+      highlightTimer = null;
+      if (state.highlightField === validKey) state.highlightField = "";
+      if (typeof root?.querySelectorAll === "function") {
+        for (const el of root.querySelectorAll("[data-tuning-field].is-highlighted")) {
+          el.classList?.remove?.("is-highlighted");
+        }
+      }
+    }, 2400);
+    highlightTimer?.unref?.();
+  }
+
   function live(ticket) { return ticket === version && root?.isConnected; }
   function stop() {
     version += 1;
+    clearHighlightTimer();
     if (listenerAbort) {
       try { listenerAbort.abort(); } catch {}
       listenerAbort = null;
@@ -332,9 +361,11 @@ window.CompanionTuningPage = (() => {
       </div>`;
     }).join("");
 
-    const lite = data.lite_page || {};
-    const liteSaved = Boolean(lite.saved_enabled);
-    const liteReload = Boolean(lite.reload_required);
+    const lite3dOff = Boolean(
+      typeof window.CompanionDisplayPreferences?.liteRoom3D === "function"
+        ? window.CompanionDisplayPreferences.liteRoom3D()
+        : document.documentElement?.dataset?.performanceMode === "lite"
+    );
     const messageHtml = state.message
       ? `<p class="tuning-message${state.error ? " is-error" : ""}" role="status">${text(state.message)}</p>`
       : "";
@@ -402,13 +433,13 @@ window.CompanionTuningPage = (() => {
         <section class="tuning-shortcut-card" data-tuning-lite-card>
           <div class="tuning-shortcut-head">
             <div>
-              <h4>极简网页模式（低配设备专用）</h4>
-              <p>关闭 3D 陪伴小屋只留轻量状态页，大幅降低浏览器内存与远端加载开销；聊天、记忆与主动联系照常运行。</p>
+              <h4>关闭 3D 小屋场景渲染（仅保留轻量文字入口）</h4>
+              <p>仅在当前浏览器关闭首页 3D 小屋画布渲染，保留全部设置页、工作区与管理接口；随时可一键切换，无需重载插件。</p>
             </div>
-            <button class="switch" type="button" role="switch" aria-checked="${liteSaved}" aria-label="启用极简网页模式" data-tuning-lite-toggle${state.busy ? " disabled" : ""}></button>
+            <button class="switch" type="button" role="switch" aria-checked="${lite3dOff}" aria-label="关闭 3D 小屋场景渲染（仅保留轻量文字入口）" data-tuning-lite-toggle></button>
           </div>
-          <div class="tuning-shortcut-foot${liteReload ? " is-warn" : ""}">
-            <span>${liteReload ? "已保存切换，请重载插件后生效。" : liteSaved ? "当前已开启极简网页模式，关闭并重载可恢复完整小屋。" : "当前为完整陪伴小屋模式；切换后需重载插件生效。"}</span>
+          <div class="tuning-shortcut-foot">
+            <span>${lite3dOff ? "当前已关闭 3D 小屋场景渲染，首页使用轻量文字与家具入口；随时可点上方开关立即恢复 3D 小屋。" : "当前正常渲染 3D 小屋场景；如浏览器偏卡可随时关闭，不影响任何后台设置或聊天功能。"}</span>
           </div>
         </section>
 
@@ -499,8 +530,9 @@ window.CompanionTuningPage = (() => {
     if (!validKey || !root?.querySelector) return;
     const target = root.querySelector(`[data-tuning-field="${validKey}"]`);
     if (target) {
-      target.scrollIntoView?.({behavior: "smooth", block: "center"});
+      target.scrollIntoView?.({behavior: prefersReducedMotion() ? "instant" : "smooth", block: "center"});
       target.querySelector?.("input, button")?.focus?.({preventScroll: true});
+      scheduleHighlightCleanup(validKey);
     }
   }
 
@@ -799,14 +831,23 @@ window.CompanionTuningPage = (() => {
         return;
       }
       if (button.hasAttribute("data-tuning-lite-toggle")) {
-        const nextEnabled = !Boolean(state.data?.lite_page?.saved_enabled);
-        save(
-          {action: "lite_page", lite_page_enabled: nextEnabled},
-          nextEnabled
-            ? "已开启极简网页模式，请重载插件后生效。"
-            : "已关闭极简网页模式，请重载插件恢复完整小屋。",
-          ticket,
+        const currentOff = Boolean(
+          typeof window.CompanionDisplayPreferences?.liteRoom3D === "function"
+            ? window.CompanionDisplayPreferences.liteRoom3D()
+            : document.documentElement?.dataset?.performanceMode === "lite"
         );
+        const nextOff = !currentOff;
+        if (typeof window.CompanionDisplayPreferences?.setLiteRoom3D === "function") {
+          window.CompanionDisplayPreferences.setLiteRoom3D(nextOff);
+        } else if (document.documentElement?.dataset) {
+          if (nextOff) document.documentElement.dataset.performanceMode = "lite";
+          else delete document.documentElement.dataset.performanceMode;
+        }
+        state.error = false;
+        state.message = nextOff
+          ? "已关闭 3D 小屋场景渲染（仅保留轻量文字入口），立即生效，无需重载插件。"
+          : "已恢复 3D 小屋场景渲染，立即生效。";
+        render();
       }
     });
 

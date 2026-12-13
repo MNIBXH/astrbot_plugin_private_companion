@@ -11,7 +11,8 @@ window.CompanionHostOptionsPage = (() => {
     host_options_save_failed: "设置未能写入，请检查插件配置权限。",
     host_options_unavailable: "插件设置暂时不可读取。",
   };
-  const state = {voice: null, poke: null, forwardIntake: null, forwardBounds: {},
+  const state = {voice: null, poke: null, qqPreReplyReaction: null, qqEmojiReact: null, forwardIntake: null, forwardBounds: {},
+    groupToolBudget: null, groupToolBudgetBounds: {max_steps: 256},
     editTokens: {}, applyModes: {}, loading: false,
     error: "", notices: {}, roots: [], generation: 0, saving: ""};
   let listeners = [];
@@ -114,32 +115,64 @@ window.CompanionHostOptionsPage = (() => {
     </details>`;
   }
 
+  const POKE_RESPONSE_MODE_OPTIONS = [
+    ["independent", "独立判定回复与回戳"],
+    ["weighted_pool", "权重随机池"],
+    ["after_reply_legacy", "仅回复后再回戳"],
+  ];
+  const POKE_DECISION_ENGINE_OPTIONS = [
+    ["auto_jev", "自动优先 Laya JEV"],
+    ["llm", "轻量 LLM 辅助"],
+    ["rules_only", "仅概率规则"],
+  ];
+
+  function renderSelectOptions(options, current) {
+    return options.map(([val, label]) =>
+      `<option value="${esc(val)}" ${current === val ? "selected" : ""}>${esc(label)}</option>`
+    ).join("");
+  }
+
   function renderPoke() {
     const value = state.poke;
     if (state.loading && !value) return '<p class="host-options-empty" role="status">正在读取戳一戳回应设置…</p>';
     if (!value) return `<div class="host-options-empty" role="status"><p>${esc(state.error || "戳一戳回应设置暂时不可用。")}</p>
       <button type="button" class="button small" data-host-reload>重新读取</button></div>`;
     const replies = value.replies.map(esc).join("\n");
-    return `<section class="host-options-panel" aria-label="收到戳一戳回应">
+    const responseMode = POKE_RESPONSE_MODE_OPTIONS.some(([val]) => val === value.poke_response_mode)
+      ? value.poke_response_mode : "independent";
+    const decisionEngine = POKE_DECISION_ENGINE_OPTIONS.some(([val]) => val === value.poke_decision_engine)
+      ? value.poke_decision_engine : "auto_jev";
+    return `<section id="pokePolicySection" class="host-options-panel" aria-label="收到戳一戳回应">
       <header class="host-options-heading"><div><h3>收到戳一戳</h3>
         <p>仅响应已配置目标发给当前 Bot 的 OneBot 戳一戳。保存后立即生效。</p></div></header>
+      <aside class="laya-hub-jump-banner is-compact" role="note" aria-label="Laya 决策控制中心入口"><span class="laya-hub-jump-copy"><span>所有 Laya / JEV 开关（含戳一戳决策与 QQ 回复前表情）现已汇总至「决策 → Laya 控制中心」，可一键统调</span></span><button type="button" class="laya-hub-jump-btn" data-laya-hub-jump data-go="manage" data-manage="decision" data-manage-subtab="laya" data-decision-view="laya">前往控制中心 ›</button></aside>
       <form data-host-form="poke" novalidate>
         <div class="host-options-row"><div class="host-options-copy"><strong>回应收到的戳一戳</strong>
           <small>关闭后仍可单独保留下方短句和概率设置。</small></div>
           <label class="host-options-switch"><input type="checkbox" role="switch" name="enabled" data-wb-field="enabled" ${value.enabled ? "checked" : ""}>
             <span>${value.enabled ? "已开启" : "已关闭"}</span></label></div>
+        <div class="host-options-row"><div class="host-options-copy"><strong>戳一戳响应模式</strong>
+          <small>独立判定支持纯回戳不发文字、仅回文字、双响应或忽略；权重随机池按回复/回戳概率分配四类结果；旧模式仅在决定文字回复后再判定是否回戳。</small></div>
+          <select class="host-options-select" name="poke_response_mode" data-wb-field="poke_response_mode">${renderSelectOptions(POKE_RESPONSE_MODE_OPTIONS, responseMode)}</select></div>
+        <div class="host-options-row"><div class="host-options-copy"><strong>戳一戳智能决策引擎</strong>
+          <small>自动优先 Laya JEV 时结合当前状态与场景做四选一及流 B 前置门控（不可用时静默回退本地概率规则）；轻量 LLM 复用任务模型路由；仅概率规则全程零模型开销。</small></div>
+          <select class="host-options-select" name="poke_decision_engine" data-wb-field="poke_decision_engine">${renderSelectOptions(POKE_DECISION_ENGINE_OPTIONS, decisionEngine)}</select></div>
         <div class="host-options-row"><div class="host-options-copy"><strong>回复概率</strong>
-          <small>决定收到戳一戳后是否回复。</small></div>
+          <small>决定收到戳一戳后是否发送文字回复（独立判定与权重随机池下与回戳概率相互解耦）。</small></div>
           <label class="host-options-percent"><input type="number" name="trigger_probability" min="0" max="100" step="1"
             inputmode="numeric" data-wb-field="trigger_probability" value="${percent(value.trigger_probability)}"><span>%</span></label></div>
         <div class="host-options-row"><div class="host-options-copy"><strong>回戳概率</strong>
-          <small>平台支持时，决定回复后是否再戳回去。</small></div>
+          <small>平台支持时，按响应模式决定是否戳回去；独立判定与权重随机池下支持「仅回戳不发文字」。</small></div>
           <label class="host-options-percent"><input type="number" name="back_probability" min="0" max="100" step="1"
             inputmode="numeric" data-wb-field="back_probability" value="${percent(value.back_probability)}"><span>%</span></label></div>
         <div class="host-options-row"><div class="host-options-copy"><strong>连续回戳次数</strong>
           <small>命中回戳后连续戳回对方的次数。</small></div>
           <input class="host-options-number" type="number" name="back_times" min="1" max="5" step="1"
             inputmode="numeric" data-wb-field="back_times" value="${value.back_times}"></div>
+        <div class="host-options-row"><div class="host-options-copy"><strong>五连戳彩蛋</strong>
+          <small>同时命中文字回复与回戳时有小概率触发。群聊和同一发起人各有触发间隔。</small></div>
+          <label class="host-options-switch"><input type="checkbox" role="switch" name="super_poke_enabled" data-wb-field="super_poke_enabled" aria-label="五连戳彩蛋" ${value.super_poke_enabled ? "checked" : ""}>
+            <span>${value.super_poke_enabled ? "已开启" : "已关闭"}</span></label></div>
         <div class="host-options-row"><div class="host-options-copy"><strong>模型即兴回复</strong>
           <small>开启后由戳一戳专用模型生成短回复，生成失败时使用预设短句。</small></div>
           <label class="host-options-switch"><input type="checkbox" role="switch" name="model_reply_enabled" data-wb-field="model_reply_enabled" ${value.model_reply_enabled ? "checked" : ""}>
@@ -207,20 +240,188 @@ window.CompanionHostOptionsPage = (() => {
     </section>`;
   }
 
+  const QQ_REACTION_PICKER_OPTIONS = [
+    ["auto_jev", "优先 Laya 动态选表情"],
+    ["hybrid", "向量匹配 + Laya"],
+    ["embedding", "仅向量匹配"],
+    ["static", "固定表情编号"],
+  ];
+  const QQ_REACTION_SEMANTICS_OPTIONS = [
+    ["auto", "自动区分处理状态与情感"],
+    ["processing_ack", "处理中提示"],
+    ["emotional_keep", "保留情感表情"],
+  ];
+  const QQ_REACTION_CHANNEL_OPTIONS = [
+    ["group_only", "仅群聊"],
+    ["all", "群聊与私聊"],
+  ];
+  const QQ_REACTION_SCOPE_OPTIONS = [
+    ["all", "所有会话"],
+    ["companion", "仅陪伴对象"],
+  ];
+
+  function renderQqReaction() {
+    const value = state.qqPreReplyReaction;
+    if (!value) return "";
+    const selectedMode = value.picker_mode === "fixed" ? "static" : value.picker_mode;
+    const pickerOptions = QQ_REACTION_PICKER_OPTIONS.filter(([mode]) =>
+      ["auto_jev", "static", selectedMode].includes(mode) || value.supported_picker_modes?.includes(mode));
+    const pickerMode = pickerOptions.some(([mode]) => mode === selectedMode) ? selectedMode : "auto_jev";
+    const scope = value.scope === "companion" ? "companion" : "all";
+    const semantics = value.semantics_mode || "auto";
+    const channels = value.channel_scope || "group_only";
+    const emojiId = Number.isInteger(Number(value.emoji_id)) ? Number(value.emoji_id) : 212;
+    return `<section id="qqReactionPolicySection" class="host-options-panel" aria-label="QQ 消息气泡贴回应（回复前）">
+      <header class="host-options-heading"><div><h3>QQ 消息气泡贴回应（回复前）</h3>
+        <p>NapCat / OneBot v11 确认进入回复后先在原消息上贴表情，保存后立即生效。</p></div></header>
+      <form data-host-form="qq_pre_reply_reaction" novalidate>
+        <div class="host-options-row"><div class="host-options-copy"><strong>开启回复前气泡贴表情</strong>
+          <small>关闭后回复前不再贴表情。</small></div>
+          <label class="host-options-switch"><input type="checkbox" role="switch" name="enabled" data-wb-field="enabled" ${value.enabled ? "checked" : ""}>
+            <span>${value.enabled ? "已开启" : "已关闭"}</span></label></div>
+        <div class="host-options-row"><div class="host-options-copy"><strong>贴表情用途</strong>
+          <small>处理中提示使用固定表情。情感表情贴上后会保留。</small></div>
+          <select class="host-options-select" name="semantics_mode" data-wb-field="semantics_mode">${renderSelectOptions(QQ_REACTION_SEMANTICS_OPTIONS, semantics)}</select></div>
+        <div class="host-options-row"><div class="host-options-copy"><strong>贴表情选择方式</strong>
+          <small>向量模式使用语义服务配置的向量模型。混合模式在向量服务不可用时使用 Laya。</small></div>
+          <select class="host-options-select" name="picker_mode" data-wb-field="picker_mode">${renderSelectOptions(pickerOptions, pickerMode)}</select></div>
+        <div class="host-options-row"><div class="host-options-copy"><strong>固定 / 兜底 QQ 表情编号</strong>
+          <small>常用编号有 212（托腮）和 76（赞）。</small></div>
+          <input class="host-options-number" type="number" name="emoji_id" min="0" max="1114111" step="1"
+            inputmode="numeric" data-wb-field="emoji_id" value="${emojiId}"></div>
+        <div class="host-options-row"><div class="host-options-copy"><strong>生效范围</strong>
+          <small>控制全部会话生效还是仅对陪伴对象生效。</small></div>
+          <select class="host-options-select" name="scope" data-wb-field="scope">${renderSelectOptions(QQ_REACTION_SCOPE_OPTIONS, scope)}</select></div>
+        <div class="host-options-row"><div class="host-options-copy"><strong>适用会话渠道</strong>
+          <small>部分 QQ 适配器只支持在群聊贴表情。</small></div>
+          <select class="host-options-select" name="channel_scope" data-wb-field="channel_scope">${renderSelectOptions(QQ_REACTION_CHANNEL_OPTIONS, channels)}</select></div>
+        <div class="host-options-row"><div class="host-options-copy"><strong>回复后撤回处理中表情</strong>
+          <small>发送回复后移除处理中提示。</small></div>
+          <label class="host-options-switch"><input type="checkbox" role="switch" name="clear_after_reply" data-wb-field="clear_after_reply" ${value.clear_after_reply ? "checked" : ""}>
+            <span>${value.clear_after_reply ? "已开启" : "已关闭"}</span></label></div>
+        <div class="host-options-row"><div class="host-options-copy"><strong>告知模型已贴的情感表情</strong>
+          <small>贴表情成功后，在当轮上下文中记录表情，方便模型自然接话。</small></div>
+          <label class="host-options-switch"><input type="checkbox" role="switch" name="turn_note_enabled" data-wb-field="turn_note_enabled" ${value.turn_note_enabled !== false ? "checked" : ""}>
+            <span>${value.turn_note_enabled !== false ? "已开启" : "已关闭"}</span></label></div>
+        <footer class="host-options-footer">${messageMarkup("qq_pre_reply_reaction")}
+          <button type="submit" class="button small primary" ${state.saving === "qq_pre_reply_reaction" ? "disabled" : ""}>${state.saving === "qq_pre_reply_reaction" ? "正在保存…" : "保存贴回应设置"}</button>
+        </footer>
+      </form>
+    </section>`;
+  }
+
+  function renderQqEmojiReact() {
+    const value = state.qqEmojiReact;
+    if (!value) return "";
+    const intVal = (key, fallback) => Number.isInteger(Number(value[key])) ? Number(value[key]) : fallback;
+    const maxPerTurn = intVal("max_per_turn", 0);
+    const maxPerMessage = intVal("max_per_message", 0);
+    const maxMessagesPerTurn = intVal("max_messages_per_turn", 0);
+    const rateLimit = intVal("group_rate_limit_per_min", 40);
+    const pacingMin = intVal("pacing_min_ms", 220);
+    const pacingMax = intVal("pacing_max_ms", 450);
+    const allowPrivate = Boolean(value.allow_private);
+    return `<section id="qqEmojiReactPolicySection" class="host-options-panel" aria-label="QQ 主动贴表情（工具）">
+      <header class="host-options-heading">
+        <div>
+          <span class="host-options-eyebrow">气泡互动工具</span>
+          <h3>QQ 主动贴表情（工具）</h3>
+          <p>控制角色调用 qq_emoji_react 给消息气泡贴表情的上限、防风控限频与连贴节奏；多项上限设为 0 即不限制，贴满 QQ 单条消息真实上限（约 20 枚，65001）后自动优雅收口。保存后立即生效。</p>
+        </div>
+        <span class="host-options-scope-badge">全局设置 · 立即生效</span>
+      </header>
+      <form data-host-form="qq_emoji_react" novalidate>
+        <div class="host-options-row"><div class="host-options-copy"><strong>单轮最多贴表情数</strong>
+          <small>范围 0–200；默认 0 表示不限制，随角色心意与 QQ 协议自然上限。</small></div>
+          <input class="host-options-number" type="number" name="max_per_turn" min="0" max="200" step="1"
+            inputmode="numeric" data-wb-field="max_per_turn" value="${maxPerTurn}"></div>
+        <div class="host-options-row"><div class="host-options-copy"><strong>单条消息最多贴表情数</strong>
+          <small>范围 0–50；默认 0 表示跟随 QQ 协议真实上限（约 20 枚，触发 65001 后自动收口）。</small></div>
+          <input class="host-options-number" type="number" name="max_per_message" min="0" max="50" step="1"
+            inputmode="numeric" data-wb-field="max_per_message" value="${maxPerMessage}"></div>
+        <div class="host-options-row"><div class="host-options-copy"><strong>单轮最多跨消息数</strong>
+          <small>范围 0–20；默认 0 表示不限制（自然受同群最近 12 条消息白名单约束）。</small></div>
+          <input class="host-options-number" type="number" name="max_messages_per_turn" min="0" max="20" step="1"
+            inputmode="numeric" data-wb-field="max_messages_per_turn" value="${maxMessagesPerTurn}"></div>
+        <div class="host-options-row"><div class="host-options-copy"><strong>同群每分钟防风控上限</strong>
+          <small>范围 0–240；默认 40 次/分（足够一次贴满单条消息并兼顾日常互动），0 表示关闭插件侧限频。</small></div>
+          <input class="host-options-number" type="number" name="group_rate_limit_per_min" min="0" max="240" step="1"
+            inputmode="numeric" data-wb-field="group_rate_limit_per_min" value="${rateLimit}"></div>
+        <div class="host-options-row"><div class="host-options-copy"><strong>连贴最小点击间隔（毫秒）</strong>
+          <small>范围 0–2000 ms；默认 220，长连贴（≥10 枚）自动温和退避保护账号。</small></div>
+          <input class="host-options-number" type="number" name="pacing_min_ms" min="0" max="2000" step="10"
+            inputmode="numeric" data-wb-field="pacing_min_ms" value="${pacingMin}"></div>
+        <div class="host-options-row"><div class="host-options-copy"><strong>连贴最大点击间隔（毫秒）</strong>
+          <small>范围 0–2000 ms；默认 450，须大于等于最小间隔，均设为 0 可关闭人工停顿。</small></div>
+          <input class="host-options-number" type="number" name="pacing_max_ms" min="0" max="2000" step="10"
+            inputmode="numeric" data-wb-field="pacing_max_ms" value="${pacingMax}"></div>
+        <div class="host-options-row"><div class="host-options-copy"><strong>允许私聊贴表情</strong>
+          <small>默认关闭。多数 OneBot v11 / NapCat 实现的 set_msg_emoji_like 仅支持群聊，私聊调用会触发报错；适配器支持时可按需开启。</small></div>
+          <label class="host-options-switch"><input type="checkbox" role="switch" name="allow_private" data-wb-field="allow_private" ${allowPrivate ? "checked" : ""}>
+            <span>${allowPrivate ? "已开启" : "已关闭"}</span></label></div>
+        <footer class="host-options-footer">${messageMarkup("qq_emoji_react")}
+          <button type="submit" class="button small primary" ${state.saving === "qq_emoji_react" ? "disabled" : ""}>${state.saving === "qq_emoji_react" ? "正在保存…" : "保存主动贴表情设置"}</button>
+        </footer>
+      </form>
+    </section>`;
+  }
+
+  function renderGroupToolBudget() {
+    const value = state.groupToolBudget;
+    if (state.loading && !value) return '<p class="host-options-empty" role="status">正在读取群聊工具步数设置…</p>';
+    if (!value) return `<div class="host-options-empty" role="status"><p>${esc(state.error || "群聊工具步数设置暂时不可用。")}</p>
+      <button type="button" class="button small" data-host-reload>重新读取</button></div>`;
+    const maxSteps = Number.isInteger(Number(state.groupToolBudgetBounds?.max_steps))
+      ? Number(state.groupToolBudgetBounds.max_steps) : 256;
+    const current = Number.isInteger(Number(value.group_max_tool_steps)) ? Number(value.group_max_tool_steps) : 0;
+    return `<section id="groupToolBudgetSection" class="host-options-panel" aria-label="群聊单轮工具步数上限">
+      <header class="host-options-heading">
+        <div>
+          <span class="host-options-eyebrow">群聊运行保护</span>
+          <h3>群聊单轮工具步数上限</h3>
+          <p>可选限制群聊单轮最多执行几轮工具调用，避免单次问答反复查工具长时间占用群聊队列。私聊与后台子代理不受此项影响。</p>
+        </div>
+        <span class="host-options-scope-badge">全局设置 · 下轮生效</span>
+      </header>
+      <form data-host-form="group_tool_budget" novalidate>
+        <div class="host-options-row">
+          <div class="host-options-copy">
+            <strong>群聊单轮工具步数上限</strong>
+            <small>默认 0（跟随 AstrBot 全局上限，不额外限制）；填写 1–${maxSteps} 时仅对群聊普通回复生效，达到上限后自动引导模型直接收敛作答。</small>
+          </div>
+          <span class="host-options-unit-input">
+            <input class="host-options-number" type="number" name="group_max_tool_steps" min="0" max="${maxSteps}"
+              step="1" inputmode="numeric" data-wb-field="group_max_tool_steps" value="${current}">
+            <span class="host-options-unit">步</span>
+          </span>
+        </div>
+        <footer class="host-options-footer">${messageMarkup("group_tool_budget")}
+          <button type="submit" class="button small primary" ${state.saving === "group_tool_budget" ? "disabled" : ""}>
+            ${state.saving === "group_tool_budget" ? "正在保存…" : "保存群聊步数上限"}</button>
+        </footer>
+      </form>
+    </section>`;
+  }
+
   function paint() {
     for (const root of state.roots) {
       if (!root) continue;
       if (root.id === "voiceReplyPolicyWorkspace") root.innerHTML = renderVoice();
-      if (root.id === "pokePolicyWorkspace") root.innerHTML = renderPoke();
+      if (root.id === "pokePolicyWorkspace") root.innerHTML = renderPoke() + renderQqReaction() + renderQqEmojiReact();
       if (root.id === "forwardIntakeWorkspace") root.innerHTML = renderForwardIntake();
+      if (root.id === "groupToolBudgetWorkspace") root.innerHTML = renderGroupToolBudget();
     }
   }
 
   function adopt(value) {
     state.voice = value.voice_reply || null;
     state.poke = value.poke || null;
+    state.qqPreReplyReaction = value.qq_pre_reply_reaction || null;
+    state.qqEmojiReact = value.qq_emoji_react || null;
     state.forwardIntake = value.forward_intake || null;
     state.forwardBounds = value.forward_bounds || {};
+    state.groupToolBudget = value.group_tool_budget || null;
+    state.groupToolBudgetBounds = value.group_tool_budget_bounds || {max_steps: 256};
     state.editTokens = value.edit_tokens || {};
     state.applyModes = value.apply_modes || {};
     onStatus?.(state);
@@ -238,7 +439,7 @@ window.CompanionHostOptionsPage = (() => {
       const code = error.code || error.message;
       state.error = errors[code] || (error.code ? errors.host_options_unavailable : error.message)
         || errors.host_options_unavailable;
-      state.voice = null;state.poke = null;state.forwardIntake = null;
+      state.voice = null;state.poke = null;state.qqPreReplyReaction = null;state.qqEmojiReact = null;state.forwardIntake = null;state.groupToolBudget = null;
     } finally {
       if (ticket === state.generation) {state.loading = false;paint();}
     }
@@ -277,6 +478,8 @@ window.CompanionHostOptionsPage = (() => {
         const delaySeconds = Number(delayRaw);
         if (!Number.isInteger(delaySeconds) || delaySeconds < 0 || delaySeconds > 30)
           throw new Error("上下文接话延迟请输入 0 到 30 之间的整数。");
+        const modeControl = formElement(form, "poke_response_mode");
+        const engineControl = formElement(form, "poke_decision_engine");
         changes = {enabled: !!formElement(form, "enabled")?.checked,
           trigger_probability: fraction(form, "trigger_probability"),
           back_probability: fraction(form, "back_probability"), back_times: backTimes,
@@ -284,6 +487,74 @@ window.CompanionHostOptionsPage = (() => {
           model_reply_probability: fraction(form, "model_reply_probability"), replies,
           context_reply_enabled: !!formElement(form, "context_reply_enabled")?.checked,
           context_delay_seconds: delaySeconds};
+        const superPokeControl = formElement(form, "super_poke_enabled");
+        if (superPokeControl) changes.super_poke_enabled = superPokeControl.checked;
+        if (modeControl) {
+          const responseMode = String(modeControl.value || "").trim();
+          if (!POKE_RESPONSE_MODE_OPTIONS.some(([val]) => val === responseMode))
+            throw new Error("请选择有效的戳一戳响应模式。");
+          changes.poke_response_mode = responseMode;
+        }
+        if (engineControl) {
+          const decisionEngine = String(engineControl.value || "").trim();
+          if (!POKE_DECISION_ENGINE_OPTIONS.some(([val]) => val === decisionEngine))
+            throw new Error("请选择有效的戳一戳智能决策引擎。");
+          changes.poke_decision_engine = decisionEngine;
+        }
+      } else if (group === "qq_pre_reply_reaction") {
+        const emojiRaw = String(formElement(form, "emoji_id")?.value ?? "");
+        const emojiId = Number(emojiRaw);
+        if (!emojiRaw.trim() || !Number.isInteger(emojiId) || emojiId < 0 || emojiId > 0x10FFFF)
+          throw new Error("QQ 表情编号请输入 0 到 1114111 之间的整数。");
+        const pickerMode = String(formElement(form, "picker_mode")?.value || "auto_jev").trim();
+        if (!QQ_REACTION_PICKER_OPTIONS.some(([mode]) => mode === pickerMode))
+          throw new Error("请选择有效的贴表情选择方式。");
+        const scope = String(formElement(form, "scope")?.value || "all").trim();
+        if (!["all", "companion"].includes(scope))
+          throw new Error("请选择有效的生效范围。");
+        const semantics = String(formElement(form, "semantics_mode")?.value || "auto");
+        const channels = String(formElement(form, "channel_scope")?.value || "group_only");
+        if (!QQ_REACTION_SEMANTICS_OPTIONS.some(([mode]) => mode === semantics)
+            || !QQ_REACTION_CHANNEL_OPTIONS.some(([mode]) => mode === channels))
+          throw new Error("请选择有效的贴表情用途和会话渠道。");
+        changes = {
+          enabled: !!formElement(form, "enabled")?.checked,
+          picker_mode: pickerMode,
+          emoji_id: emojiId,
+          scope,
+          semantics_mode: semantics,
+          channel_scope: channels,
+          clear_after_reply: !!formElement(form, "clear_after_reply")?.checked,
+          turn_note_enabled: formElement(form, "turn_note_enabled")?.checked !== false,
+        };
+      } else if (group === "qq_emoji_react") {
+        const bounds = [
+          ["max_per_turn", "单轮最多贴表情数", 0, 200],
+          ["max_per_message", "单条消息最多贴表情数", 0, 50],
+          ["max_messages_per_turn", "单轮最多跨消息数", 0, 20],
+          ["group_rate_limit_per_min", "同群每分钟防风控上限", 0, 240],
+          ["pacing_min_ms", "连贴最小点击间隔", 0, 2000],
+          ["pacing_max_ms", "连贴最大点击间隔", 0, 2000],
+        ];
+        changes = {};
+        for (const [name, label, low, high] of bounds) {
+          const raw = String(formElement(form, name)?.value ?? "").trim();
+          const num = Number(raw);
+          if (!raw || !Number.isInteger(num) || num < low || num > high)
+            throw new Error(`${label}请输入 ${low} 到 ${high} 之间的整数。`);
+          changes[name] = num;
+        }
+        if (changes.pacing_min_ms > changes.pacing_max_ms)
+          throw new Error("连贴最小点击间隔不能大于最大点击间隔。");
+        changes.allow_private = !!formElement(form, "allow_private")?.checked;
+      } else if (group === "group_tool_budget") {
+        const maxSteps = Number.isInteger(Number(state.groupToolBudgetBounds?.max_steps))
+          ? Number(state.groupToolBudgetBounds.max_steps) : 256;
+        const raw = String(formElement(form, "group_max_tool_steps")?.value ?? "").trim();
+        const value = raw === "" ? NaN : Number(raw);
+        if (!Number.isInteger(value) || value < 0 || value > maxSteps)
+          throw new Error(`群聊单轮工具步数上限请输入 0 到 ${maxSteps} 之间的整数（0 表示跟随全局上限）。`);
+        changes = {group_max_tool_steps: value};
       } else {
         changes = {};
         const labels = {max_forwards: "每条消息中的转发数", max_nodes: "节点数", max_depth: "嵌套深度"};
@@ -312,7 +583,10 @@ window.CompanionHostOptionsPage = (() => {
       const value = await api("POST", `host-options/${group}`, {edit_token: state.editTokens[group], changes});
       adopt(value);
       state.notices[group] = group === "voice" ? "已保存。插件重启后应用到新回复。"
-        : group === "poke" ? "已保存，收到戳一戳的回应设置已生效。" : "已保存";
+        : group === "poke" ? "已保存，收到戳一戳的回应设置已生效。"
+          : group === "qq_pre_reply_reaction" ? "已保存，QQ 消息气泡贴回应设置已生效。"
+            : group === "qq_emoji_react" ? "已保存，QQ 主动贴表情设置已立即生效。"
+              : group === "group_tool_budget" ? "已保存，群聊单轮工具步数上限将于下一条群消息生效。" : "已保存";
       saved = true;
     } catch (error) {
       const code = error.code || error.message;
@@ -322,7 +596,10 @@ window.CompanionHostOptionsPage = (() => {
       state.saving = "";
       if (saved) paint();
       else if (button) {button.disabled = false;button.textContent = group === "voice" ? "保存语音默认值"
-        : group === "poke" ? "保存戳一戳设置" : "保存合并转发设置";}
+        : group === "poke" ? "保存戳一戳设置"
+          : group === "qq_pre_reply_reaction" ? "保存贴回应设置"
+            : group === "qq_emoji_react" ? "保存主动贴表情设置"
+              : group === "group_tool_budget" ? "保存群聊步数上限" : "保存合并转发设置";}
     }
   }
 
@@ -362,10 +639,10 @@ window.CompanionHostOptionsPage = (() => {
     onStatus = null;
   }
 
-  function mount({voiceRoot = null, pokeRoot = null, forwardRoot = null, onStatus: statusCallback = null} = {}) {
+  function mount({voiceRoot = null, pokeRoot = null, forwardRoot = null, groupToolBudgetRoot = null, onStatus: statusCallback = null} = {}) {
     unmount();
     onStatus = typeof statusCallback === "function" ? statusCallback : null;
-    state.roots = [voiceRoot, pokeRoot, forwardRoot].filter(Boolean);
+    state.roots = [voiceRoot, pokeRoot, forwardRoot, groupToolBudgetRoot].filter(Boolean);
     for (const root of state.roots) {
       root.dataset.hostOptionsRoot = "";
       for (const [type, handler] of [["change", onChange], ["submit", onSubmit], ["click", onClick]]) {
@@ -386,8 +663,10 @@ window.CompanionHostOptionsPage = (() => {
       field, label, help: "", section: "defaults", sectionTitle, sectionCount: 1, aliases}));
     const poke = [
       ["enabled", "回应收到的戳一戳", "收到戳一戳", ["戳一戳", "戳戳"]],
+      ["poke_response_mode", "戳一戳响应模式", "收到戳一戳", ["独立判定回复与回戳", "权重随机池", "仅回复后再回戳", "纯回戳", "只回戳", "解耦", "拍一拍"]],
+      ["poke_decision_engine", "戳一戳智能决策引擎", "收到戳一戳", ["自动优先 Laya JEV", "轻量 LLM 辅助", "仅概率规则", "Laya", "JEV", "智能门控", "流B门控", "拍一拍"]],
       ["trigger_probability", "回复概率", "收到戳一戳", ["回应概率", "戳一戳"]],
-      ["back_probability", "回戳概率", "收到戳一戳", ["戳一戳"]],
+      ["back_probability", "回戳概率", "收到戳一戳", ["戳一戳", "纯回戳", "反戳"]],
       ["back_times", "连续回戳次数", "收到戳一戳", ["连戳", "回戳次数"]],
       ["model_reply_enabled", "模型即兴回复", "收到戳一戳", ["模型", "即兴回复"]],
       ["model_reply_probability", "模型回复概率", "收到戳一戳", ["模型", "即兴回复"]],
@@ -403,7 +682,13 @@ window.CompanionHostOptionsPage = (() => {
       ["parse_nested", "展开嵌套合并转发", "关闭时保留未展开提示", ["嵌套", "开关"]],
     ].map(([field, label, sectionTitle, aliases]) => ({group: "forward_intake", groupTitle: "合并转发理解",
       field, label, help: "", section: "intake", sectionTitle, sectionCount: 1, aliases}));
-    return [...voice, ...poke, ...forward];
+    const groupToolBudget = [
+      ["group_max_tool_steps", "群聊单轮工具步数上限", "群聊运行保护",
+        ["群聊工具步数", "群聊步数上限", "工具步数上限", "群聊工具上限", "防死循环", "group_max_tool_steps"]],
+    ].map(([field, label, sectionTitle, aliases]) => ({group: "group_tool_budget", groupTitle: "群聊单轮工具步数上限",
+      field, label, help: "默认 0 跟随 AstrBot 全局上限；>0 仅限制群聊单轮工具步数，不影响私聊与子代理。",
+      section: "tempo", sectionTitle, sectionCount: 1, aliases}));
+    return [...voice, ...poke, ...forward, ...groupToolBudget];
   }
 
   return {mount, unmount, searchEntries, get state() {return state;}};
