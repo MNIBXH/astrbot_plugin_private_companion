@@ -29,8 +29,17 @@ from .foreground import (
 )
 from .date_context import ALMANAC_INSTRUCTION, CALENDAR_INSTRUCTION, project_local_date
 from .busy_gate import BUSY_DELAY_INSTRUCTION
-from .perception_settings import (DEFAULTS as PERCEPTION_DEFAULTS, life_context_options, sent_history_options,
-    validate_snapshot as validate_perception_snapshot)
+from .perception_settings import (
+    DEFAULTS as PERCEPTION_DEFAULTS,
+    awareness_context_options,
+    growth_context_options,
+    life_context_options,
+    open_items_context_options,
+    relationship_context_options,
+    self_review_context_options,
+    sent_history_options,
+    validate_snapshot as validate_perception_snapshot,
+)
 from .reply_settings import validate as validate_reply_settings
 from .models import InboundConversationEvent
 from . import debounce_log
@@ -56,7 +65,7 @@ from .forwards.service import ConversationForwards
 from .relationship_context import RELATIONSHIP_INSTRUCTION, RelationshipContext
 from companion_v2.relationships.profile import ConversationRelationshipProfileContext
 from companion_v2.relationships.group_network import GroupRelationshipStore
-from .life_context import ConversationLifeContext, LIFE_INSTRUCTION
+from .life_context import ConversationLifeContext, life_reference_instruction
 from .growth_context import ConversationRoleGrowthContext, ROLE_GROWTH_INSTRUCTION
 from .self_review_context import ConversationSelfReviewContext, SELF_REVIEW_INSTRUCTION
 from .style_context import ConversationExpressionStyleContext, EXPRESSION_STYLE_INSTRUCTION
@@ -194,6 +203,10 @@ class ConversationMessages:
         self.role_growth_context = role_growth
         self.role_self_review_context = role_self_review
         self.expression_style_context = expression_style
+        # When trailing ``<pc_meta>`` is active, defer regex expression feedback
+        # scoring to post-LLM so playful banter never fires premature strikes or
+        # deletes the pending feedback window before the Main LLM runs.
+        self.trailing_meta_active = True
         self.reference_materials = reference_materials
         self.role_state_context = ConversationStateContext(role_state, calendar=calendar) if role_state is not None else None
         if memory is not None:
@@ -280,7 +293,7 @@ class ConversationMessages:
 
     @outcome
     def accept(self, context: TaskContext, event: InboundConversationEvent, *, role_instruction: str,
-               batch_id: str | None = None) -> str:
+               batch_id: str | None = None, defer_expression_feedback: bool | None = None) -> str:
         if not isinstance(role_instruction, str) or len(role_instruction) > 65536:
             raise ValueError("role instruction must be bounded text")
         # The optional derived decisions stay outside the intake transaction so
@@ -312,7 +325,12 @@ class ConversationMessages:
             record = self._read_source(event.source, context, event.capability, self.tasks.now())
             if record.content_hash != event.input_hash:
                 raise TaskError("message_input_changed", "input hash must match its governed source")
-            if self.expression_style_context is not None:
+            defer_feedback = (
+                bool(getattr(self, "trailing_meta_active", False))
+                if defer_expression_feedback is None
+                else bool(defer_expression_feedback)
+            )
+            if self.expression_style_context is not None and not defer_feedback:
                 connection.execute("SAVEPOINT expression_feedback_intake")
                 try:
                     self.expression_style_context.consume_feedback(connection, context=context,
@@ -537,6 +555,22 @@ class ConversationMessages:
             else:
                 open_item_materials = self.open_items_context.contributions(open_item_snapshot, context, at)
                 contributions.extend(open_item_materials)
+        if isinstance(saved, dict) and "reminder_dispatch_notices" in saved and self.open_items_context is not None:
+            notice_ids = tuple(saved["reminder_dispatch_notices"]) if isinstance(saved["reminder_dispatch_notices"], list) else ()
+            if notice_ids:
+                from companion_v2.agenda.recovery import REMINDER_NOTICE_INSTRUCTION, build_notice_prompt_items
+                notice_items = build_notice_prompt_items(
+                    self.open_items_context.reader.agenda, context, now=at,
+                    occurrence_ids=notice_ids, consume=False,
+                )
+                for item in notice_items:
+                    contributions.append(ContextContribution(
+                        "reminder-notice:" + item["occurrence_id"],
+                        "agenda.reminder",
+                        "reminder_dispatch_notice",
+                        ContributionState.READY,
+                        encode({**item, "guidance": REMINDER_NOTICE_INSTRUCTION}),
+                    ))
         if isinstance(saved, dict) and "background_history" in saved:
             if self.background_history is None:
                 raise TaskError("delivery_history_unavailable", "original background history owner is unavailable")
@@ -579,16 +613,22 @@ class ConversationMessages:
                 raise TaskError("important_dates_snapshot_invalid", "sealed important dates are invalid")
             important_date_settings = important_dates["settings"]
         calendar_enabled = perception_values is None or perception_values["calendar_enabled"]
-        timezone_name = perception_values["calendar_timezone"] if perception_values else self.timezone_name
+        configured_timezone = perception_values["calendar_timezone"] if perception_values else self.timezone_name
+        from companion_v2.role_work.life.timezone_policy import effective_conversation_timezone
+        timezone_name, tz_policy = effective_conversation_timezone(
+            self.runtime, configured_timezone, context=context, return_policy=True)
         if calendar_enabled:
-            calendar_payload = json.dumps(project_local_date(calendar_at, timezone_name, annual_calendars,
-                                          lunar_enabled=perception_values is None or perception_values["lunar_enabled"],
-                                          holiday_enabled=perception_values is None or perception_values["holiday_enabled"],
-                                          holiday_country=perception_values["holiday_country"] if perception_values else "CN",
-                                          automatic_solar_terms_enabled=perception_values is not None and perception_values["automatic_solar_terms_enabled"],
-                                          almanac_enabled=perception_values is not None and perception_values["almanac_enabled"],
-                                          solar_term_port=self.solar_term_port),
-                                          ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+            projected_calendar = project_local_date(calendar_at, timezone_name, annual_calendars,
+                lunar_enabled=perception_values is None or perception_values["lunar_enabled"],
+                holiday_enabled=perception_values is None or perception_values["holiday_enabled"],
+                holiday_country=perception_values["holiday_country"] if perception_values else "CN",
+                automatic_solar_terms_enabled=perception_values is not None and perception_values["automatic_solar_terms_enabled"],
+                almanac_enabled=perception_values is not None and perception_values["almanac_enabled"],
+                solar_term_port=self.solar_term_port)
+            if (tz_policy is not None and tz_policy.effective_mode == "follow_user"
+                    and timezone_name == tz_policy.effective_role_timezone):
+                projected_calendar["timezone_mode"] = "follow_user"
+            calendar_payload = json.dumps(projected_calendar, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
             contributions.append(ContextContribution(
                 "calendar:" + timezone_name, "conversation.calendar", "local_calendar_context",
                 ContributionState.READY, calendar_payload))
@@ -657,8 +697,18 @@ class ConversationMessages:
             relationship_profile_snapshot, context)
         if relationship_profile_instruction:
             request = replace(request, instruction=request.instruction + relationship_profile_instruction)
+        has_life_material = any(item.state is ContributionState.READY for item in life_materials)
+        if calendar_enabled or has_life_material or state_materials:
+            from companion_v2.system_prompts.context import SystemPromptContext
+            prompt_overrides = SystemPromptContext(self.runtime).overrides(context)
         if calendar_enabled:
-            request = replace(request, instruction=request.instruction + "\n" + CALENDAR_INSTRUCTION)
+            from companion_v2.system_prompts.catalog import CORE_REPLY_TIME_STYLE
+            calendar_rules = [CALENDAR_INSTRUCTION]
+            if perception_values is None or perception_values["current_time_enabled"]:
+                time_style = prompt_overrides.get("reply_time_style", CORE_REPLY_TIME_STYLE)
+                if time_style:
+                    calendar_rules.append(time_style)
+            request = replace(request, instruction=request.instruction + "\n" + "\n".join(calendar_rules))
             if any(item.purpose == "upcoming_important_dates" and item.state is ContributionState.READY
                    for item in contributions):
                 request = replace(request, instruction=request.instruction + "\n" + IMPORTANT_DATES_INSTRUCTION)
@@ -690,15 +740,17 @@ class ConversationMessages:
             request = replace(request, instruction=request.instruction + "\n" + AWARENESS_INSTRUCTION)
         if any(item.state is ContributionState.READY for item in relationship_materials):
             request = replace(request, instruction=request.instruction + "\n" + RELATIONSHIP_INSTRUCTION)
-        if any(item.state is ContributionState.READY for item in life_materials):
-            request = replace(request, instruction=request.instruction + "\n" + LIFE_INSTRUCTION)
+        if has_life_material:
+            request = replace(request, instruction=request.instruction + "\n" + life_reference_instruction(prompt_overrides))
         if any(item.state is ContributionState.READY for item in growth_materials):
             request = replace(request, instruction=request.instruction + "\n" + ROLE_GROWTH_INSTRUCTION)
         if any(item.state is ContributionState.READY for item in open_item_materials):
             request = replace(request, instruction=request.instruction + "\n" + OPEN_ITEMS_INSTRUCTION)
         if state_materials:
-            request = replace(request, instruction=request.instruction + "\n" + STATE_INSTRUCTION
-                              + self.role_state_context.instruction(state_materials))
+            cycle_guidance = prompt_overrides.get("reply_cycle")
+            state_base = self.role_state_context.base_instruction(state_materials)
+            request = replace(request, instruction=request.instruction + "\n" + state_base
+                              + self.role_state_context.instruction(state_materials, cycle_guidance=cycle_guidance))
         if isinstance(saved, dict) and saved.get("busy_delay") is True:
             request = replace(request, instruction=request.instruction + "\n" + BUSY_DELAY_INSTRUCTION)
         if knowledge_materials:
@@ -834,13 +886,6 @@ class ConversationMessages:
             task_id = "generate-" + batch_id
             saved = {"inputs": [item["event_key"] for item in inputs], "materials": material_refs}
             saved["person_card"] = self.acquaintance.capture(context, self.tasks.now())
-            if (self.cross_window_context is not None
-                    and context.scope.kind in (ScopeKind.PRIVATE, ScopeKind.GROUP)):
-                try:
-                    saved["cross_window"] = self.cross_window_context.capture(
-                        context, self.tasks.now(), current_text=current_text, input_at=events[0].received_at)
-                except Exception as error:
-                    logger.warning("V2 cross-window snapshot failed: %s", type(error).__name__)
             profile_snapshot = self.role_profile_context.capture(context, self.tasks.now())
             if profile_snapshot is not None:
                 saved["role_profile"] = profile_snapshot
@@ -871,6 +916,14 @@ class ConversationMessages:
                         },
                         "configuration_token": contact_snapshot.unwrap().resolution_token,
                     }
+            if (self.cross_window_context is not None
+                    and context.scope.kind in (ScopeKind.PRIVATE, ScopeKind.GROUP)):
+                try:
+                    saved["cross_window"] = self.cross_window_context.capture(
+                        context, self.tasks.now(), current_text=current_text, input_at=events[0].received_at,
+                        **awareness_context_options(perception_values, non_default_only=True))
+                except Exception as error:
+                    logger.warning("V2 cross-window snapshot failed: %s", type(error).__name__)
             if context.scope.kind is ScopeKind.GROUP:
                 saved["group_context"] = self.group_context.capture(
                     context, batch_id, self.tasks.now(), max_age_hours=group_context_max_age_hours
@@ -879,7 +932,9 @@ class ConversationMessages:
                 saved["group_network"] = self.group_network.capture(context, events, at=self.tasks.now())
             private = context.scope.kind is ScopeKind.PRIVATE
             if private and self.relationship_context is not None:
-                saved["relationship_context"] = self.relationship_context.capture(context, self.tasks.now())
+                saved["relationship_context"] = self.relationship_context.capture(
+                    context, self.tasks.now(),
+                    **relationship_context_options(perception_values, non_default_only=True))
             if private and self.memory_context is not None:
                 references = tuple(source_from_document(json.loads(item["event_json"])["source"]) for item in inputs)
                 saved["memory_context"] = self.memory_context.capture(context, batch_id, references, deadline_at)
@@ -887,16 +942,32 @@ class ConversationMessages:
                 saved["life_context"] = self.life_context.capture(
                     context, self.tasks.now(), **life_context_options(perception_values))
             if private and self.role_growth_context is not None:
-                saved["role_growth"] = self.role_growth_context.capture(context, self.tasks.now())
+                saved["role_growth"] = self.role_growth_context.capture(
+                    context, self.tasks.now(),
+                    **growth_context_options(perception_values, non_default_only=True))
             if private and self.role_self_review_context is not None:
-                saved["role_self_review"] = self.role_self_review_context.capture(context, self.tasks.now())
+                saved["role_self_review"] = self.role_self_review_context.capture(
+                    context, self.tasks.now(),
+                    **self_review_context_options(perception_values, non_default_only=True))
             if self.expression_style_context is not None and style_policy is not None:
                 saved["expression_style"] = self.expression_style_context.capture(
                     context, self.tasks.now(), policy=style_policy)
             if private and self.role_state_context is not None:
                 saved["role_state"] = self.role_state_context.capture(context, self.tasks.now())
             if private and self.open_items_context is not None:
-                saved["open_items"] = self.open_items_context.capture(context, self.tasks.now())
+                saved["open_items"] = self.open_items_context.capture(
+                    context, self.tasks.now(),
+                    **open_items_context_options(perception_values, non_default_only=True))
+                from companion_v2.agenda.recovery import list_pending_notices
+                pending_notices = list_pending_notices(
+                    self.runtime,
+                    scope_key=context.scope.key,
+                    role_id=context.role_binding.role.subject_id,
+                    owner_id=context.actor.subject.subject_id,
+                    now=self.tasks.now(),
+                )
+                if pending_notices:
+                    saved["reminder_dispatch_notices"] = [row["occurrence_id"] for row in pending_notices]
             if private and self.background_history is not None:
                 history_at = self.tasks.now()
                 saved["background_history"] = self.background_history.capture(
@@ -1008,7 +1079,16 @@ class ConversationMessages:
             row = self.batch(run.task.spec.request_ref)
             require(self.validate_generation(run.task.spec, self.tasks.now()))
             request = self._request(row, run.task.spec.context, at, include_tools=include_tools)
-        return self._record_open_items_exposure(row, run.task.spec.context, request)
+        request = self._record_open_items_exposure(row, run.task.spec.context, request)
+        notice_ids = tuple(
+            json.loads(material.payload)["occurrence_id"]
+            for material in request.context.materials
+            if material.owner == "agenda.reminder" and material.purpose == "reminder_dispatch_notice"
+        )
+        if notice_ids:
+            from companion_v2.agenda.recovery import mark_notices_surfaced
+            mark_notices_surfaced(self.runtime, notice_ids, now=self.tasks.now())
+        return request
 
     @staticmethod
     def optional_guidance(material):

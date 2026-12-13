@@ -104,6 +104,7 @@
           <label class="check"><input id="diary_enabled" type="checkbox">每天写日记</label>
           <label>日记时间<input id="diary_time" type="time" value="23:50" required></label>
           <label class="check"><input id="sleep_enabled" type="checkbox">按角色作息自动入睡</label>
+          <label>角色时区策略<select id="timezone_mode"><option value="follow_user">同频陪伴 · 跟随我的时区（推荐）</option><option value="role_city">真实异地时区 · 按角色所在城市时区</option></select></label>
           <label>入睡时间<input id="sleep_time" type="time" value="00:30" required></label>
           <label>入睡时区<input id="sleep_timezone" type="text" value="Asia/Shanghai" required></label>
           <label>自然浮动上限（分钟）<input id="sleep_variation_minutes" type="number" min="0" max="120" value="20" required>
@@ -135,6 +136,11 @@
       <div class="section-head"><div><h2>阅读书架</h2></div>
         <button id="add-text" class="primary" type="button">添加原文</button></div>
       <div id="reading-list" class="activity-list"></div>
+      <nav id="shelf-pages" class="pagination" aria-label="书架分页" hidden>
+        <button id="shelf-prev" class="quiet" type="button">上一页</button>
+        <span id="shelf-page" aria-live="polite"></span>
+        <button id="shelf-next" class="quiet" type="button">下一页</button>
+      </nav>
     </section>
     <section id="sleep" class="tab-panel" hidden>
       <div class="section-head"><div><h2>睡眠与醒来</h2></div>

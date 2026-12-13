@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+from companion_v2.storage.hot_indexes import ensure_archive_and_native_indexes
 from companion_v2.storage.native_dedup import (
     DEDUP_INDEX_STATEMENTS,
     DEDUP_TABLE_STATEMENTS,
+    drop_dead_native_indexes,
     ensure_dedup_tables,
 )
 
@@ -28,18 +30,16 @@ STATEMENTS = (
     "ON astrbot_core_reply_observations(role_key, received_at, turn_id)",
     "CREATE INDEX IF NOT EXISTS idx_core_reply_role_watermark "
     "ON astrbot_core_reply_observations(role_key, received_at, revision, observed_at)",
-    "CREATE INDEX IF NOT EXISTS idx_core_reply_scope_lookup "
-    "ON astrbot_core_reply_observations("
-    "role_key, scope_kind, "
-    "json_extract(context_json, '$.role_binding.scope.native_scope_id'), "
-    "json_extract(context_json, '$.role_binding.scope.session_id'), "
-    "json_extract(context_json, '$.role_binding.scope.conversation_id'), "
-    "received_at DESC, turn_id DESC)",
+    "CREATE INDEX IF NOT EXISTS idx_core_reply_context_key "
+    "ON astrbot_core_reply_observations(context_key)",
     "CREATE INDEX IF NOT EXISTS idx_core_reply_context_hash "
     "ON astrbot_core_reply_observations(role_key, context_hash, received_at)",
     "CREATE INDEX IF NOT EXISTS idx_core_reply_role_scope_ctxhash "
     "ON astrbot_core_reply_observations("
     "role_key, scope_kind, context_hash, received_at DESC, turn_id DESC)",
+    "CREATE INDEX IF NOT EXISTS idx_core_reply_empty_ctxhash "
+    "ON astrbot_core_reply_observations(turn_id) "
+    "WHERE COALESCE(context_hash, '') = ''",
     """CREATE TABLE IF NOT EXISTS core_reply_daily_rollups (
         role_key TEXT NOT NULL,
         day TEXT NOT NULL,
@@ -96,7 +96,10 @@ def ensure_core_reply_telemetry_migrations(connection) -> bool:
     }
     changed = False
     if TABLE in tables:
-        ensure_dedup_tables(connection)
+        if ensure_dedup_tables(connection):
+            changed = True
+        if drop_dead_native_indexes(connection):
+            changed = True
         existing_indexes = {
             row[0]
             for row in connection.execute(
@@ -111,6 +114,11 @@ def ensure_core_reply_telemetry_migrations(connection) -> bool:
             changed = True
         for index_name, statement in (
             (
+                "idx_core_reply_context_key",
+                "CREATE INDEX IF NOT EXISTS idx_core_reply_context_key "
+                "ON astrbot_core_reply_observations(context_key)",
+            ),
+            (
                 "idx_core_reply_context_hash",
                 "CREATE INDEX IF NOT EXISTS idx_core_reply_context_hash "
                 "ON astrbot_core_reply_observations(role_key, context_hash, received_at)",
@@ -120,6 +128,12 @@ def ensure_core_reply_telemetry_migrations(connection) -> bool:
                 "CREATE INDEX IF NOT EXISTS idx_core_reply_role_scope_ctxhash "
                 "ON astrbot_core_reply_observations("
                 "role_key, scope_kind, context_hash, received_at DESC, turn_id DESC)",
+            ),
+            (
+                "idx_core_reply_empty_ctxhash",
+                "CREATE INDEX IF NOT EXISTS idx_core_reply_empty_ctxhash "
+                "ON astrbot_core_reply_observations(turn_id) "
+                "WHERE COALESCE(context_hash, '') = ''",
             ),
         ):
             if index_name not in existing_indexes:
@@ -195,6 +209,7 @@ def ensure_core_reply_telemetry_schema(runtime) -> None:
         for statement in STATEMENTS:
             connection.execute(statement)
         ensure_core_reply_telemetry_migrations(connection)
+        ensure_archive_and_native_indexes(connection, tables={TABLE})
 
     ensure = getattr(runtime, "ensure_schema", None)
     if callable(ensure):

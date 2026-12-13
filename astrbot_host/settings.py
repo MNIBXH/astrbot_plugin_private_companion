@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, fields
 from datetime import timedelta
+import math
 import re
 from typing import Any
 
@@ -13,12 +14,18 @@ from companion_v2.adapters.astrbot.provider_catalog import TextProviderSettings
 from companion_v2.conversation.flow import ConversationPolicy
 from companion_v2.conversation.forwards.models import (DEFAULT_MAX_NODES, MAX_DEPTH, MAX_FORWARDS, MAX_NODES,
                                                         ForwardIntakePolicy)
+from companion_v2.conversation.history_compaction import CompactionConfig
 from companion_v2.conversation.segmentation import SegmentationPolicy
+from companion_v2.conversation.tool_result_condenser import ToolCondenserConfig
 from companion_v2.conversation.voice_reply import VoiceReplyPolicy
 from companion_v2.execution.models import SupervisorLimits
 from companion_v2.model_gateway.budget import BudgetSoftPolicy
 from companion_v2.model_gateway.models import Amount, BudgetPolicy, MAX_MODEL_OUTPUT_TOKENS
-from .model_settings import parse_routing
+from .model_settings import (
+    DEFAULT_BACKGROUND_REASONING_POLICY,
+    normalize_background_reasoning_policy,
+    parse_routing,
+)
 
 
 PROFILE_PATTERN = re.compile(r"[a-z0-9][a-z0-9_-]{0,63}")
@@ -62,6 +69,125 @@ def _boolean(value: object) -> bool:
     if type(value) is not bool:
         raise HostControlError("staging_settings_invalid", "staging settings contain an invalid switch")
     return value
+
+
+def _float_in_range(value: object, *, minimum: float, maximum: float) -> float:
+    if type(value) not in (int, float) or isinstance(value, bool):
+        raise HostControlError("staging_settings_invalid", "staging settings contain an invalid ratio")
+    numeric = float(value)
+    if not math.isfinite(numeric) or not minimum <= numeric <= maximum:
+        raise HostControlError("staging_settings_invalid", "staging settings contain an out-of-range ratio")
+    return numeric
+
+
+@dataclass(frozen=True)
+class RuntimeCompactionSettings:
+    """Validated opt-in runtime compaction settings (disabled by default)."""
+
+    history: CompactionConfig = CompactionConfig()
+    tool_result: ToolCondenserConfig = ToolCondenserConfig()
+
+    @property
+    def any_enabled(self) -> bool:
+        return bool(self.history.enabled or self.tool_result.enabled)
+
+
+def parse_runtime_compaction_settings(
+    config: object,
+    *,
+    strict: bool = False,
+) -> RuntimeCompactionSettings:
+    """Read opt-in KV history & tool-result compaction settings from plugin ``runtime`` config.
+
+    Defaults keep BOTH features strictly disabled (``False``) so existing users see
+    zero behavioral change unless explicitly opted in.
+    """
+    if isinstance(config, RuntimeCompactionSettings):
+        return config
+    if not hasattr(config, "get"):
+        return RuntimeCompactionSettings()
+    raw_runtime = config.get("runtime", {})
+    if not isinstance(raw_runtime, dict):
+        if strict:
+            raise HostControlError("staging_settings_invalid", "staging settings contain an invalid section: runtime")
+        return RuntimeCompactionSettings()
+
+    if strict:
+        history_cfg = CompactionConfig(
+            enabled=_boolean(raw_runtime.get("kv_history_compaction_enabled", False)),
+            max_messages=_integer(
+                raw_runtime.get("kv_history_compaction_max_messages", 40),
+                minimum=2,
+                maximum=500,
+            ),
+            max_chars=_integer(
+                raw_runtime.get("kv_history_compaction_max_chars", 24000),
+                minimum=500,
+                maximum=500_000,
+            ),
+            target_retain_ratio=_float_in_range(
+                raw_runtime.get("kv_history_compaction_step_ratio", 0.20),
+                minimum=0.05,
+                maximum=0.80,
+            ),
+        )
+        tool_cfg = ToolCondenserConfig(
+            enabled=_boolean(raw_runtime.get("tool_result_compaction_enabled", False)),
+            threshold_chars=_integer(
+                raw_runtime.get("tool_result_compaction_min_chars", 2000),
+                minimum=100,
+                maximum=100_000,
+            ),
+            max_condensed_chars=_integer(
+                raw_runtime.get("tool_result_compaction_max_chars", 600),
+                minimum=120,
+                maximum=8_000,
+            ),
+        )
+        return RuntimeCompactionSettings(history=history_cfg, tool_result=tool_cfg)
+
+    def _safe_bool(key: str, default: bool = False) -> bool:
+        val = raw_runtime.get(key, default)
+        return val if type(val) is bool else default
+
+    def _safe_int(key: str, default: int, *, minimum: int, maximum: int) -> int:
+        val = raw_runtime.get(key, default)
+        if type(val) is int and minimum <= val <= maximum:
+            return val
+        return default
+
+    def _safe_float(key: str, default: float, *, minimum: float, maximum: float) -> float:
+        val = raw_runtime.get(key, default)
+        if type(val) in (int, float) and not isinstance(val, bool):
+            numeric = float(val)
+            if math.isfinite(numeric) and minimum <= numeric <= maximum:
+                return numeric
+        return default
+
+    return RuntimeCompactionSettings(
+        history=CompactionConfig(
+            enabled=_safe_bool("kv_history_compaction_enabled", False),
+            max_messages=_safe_int("kv_history_compaction_max_messages", 40, minimum=2, maximum=500),
+            max_chars=_safe_int("kv_history_compaction_max_chars", 24000, minimum=500, maximum=500_000),
+            target_retain_ratio=_safe_float("kv_history_compaction_step_ratio", 0.20, minimum=0.05, maximum=0.80),
+        ),
+        tool_result=ToolCondenserConfig(
+            enabled=_safe_bool("tool_result_compaction_enabled", False),
+            threshold_chars=_safe_int("tool_result_compaction_min_chars", 2000, minimum=100, maximum=100_000),
+            max_condensed_chars=_safe_int("tool_result_compaction_max_chars", 600, minimum=120, maximum=8_000),
+        ),
+    )
+
+
+def _temperature(value: object) -> float | None:
+    """对话温度 0–2；空值或 -1 表示不写这个键，沿用 provider 默认。"""
+    if value is None or value == "" or value == -1 or value == "-1":
+        return None
+    if type(value) not in (int, float) or isinstance(value, bool):
+        raise HostControlError("staging_settings_invalid", "staging settings contain an invalid temperature")
+    if not 0.0 <= float(value) <= 2.0:
+        raise HostControlError("staging_settings_invalid", "staging settings contain an invalid temperature")
+    return float(value)
 
 
 def _policy_values(policy_type, section: dict[str, Any]) -> dict[str, Any]:
@@ -130,6 +256,25 @@ def repair_host_policy_sections(config: dict[str, Any]) -> dict[str, list[str]]:
     return repaired
 
 
+DEFAULT_GROUP_MAX_TOOL_STEPS = 0
+GROUP_MAX_TOOL_STEPS_MAX = 256
+
+
+def read_group_max_tool_steps(config: object) -> int:
+    """Read optional group-only soft tool-step cap (0 = follow AstrBot global limit)."""
+    if not isinstance(config, dict):
+        return DEFAULT_GROUP_MAX_TOOL_STEPS
+    runtime = config.get("runtime")
+    if not isinstance(runtime, dict):
+        return DEFAULT_GROUP_MAX_TOOL_STEPS
+    raw = runtime.get("group_max_tool_steps", DEFAULT_GROUP_MAX_TOOL_STEPS)
+    if type(raw) is not int or isinstance(raw, bool):
+        return DEFAULT_GROUP_MAX_TOOL_STEPS
+    if raw <= 0:
+        return 0
+    return min(raw, GROUP_MAX_TOOL_STEPS_MAX)
+
+
 @dataclass(frozen=True)
 class HostSettings:
     enabled: bool
@@ -152,6 +297,9 @@ class HostSettings:
     limits: SupervisorLimits
     budget_soft: BudgetSoftPolicy = BudgetSoftPolicy()
     streaming: bool = False
+    conversation_temperature: float | None = None
+    background_temperature_locked: bool = False
+    background_reasoning_policy: str = DEFAULT_BACKGROUND_REASONING_POLICY
     segmentation: SegmentationPolicy = SegmentationPolicy()
     voice_reply_enabled: bool = False
     voice_singsing_enabled: bool = False
@@ -161,6 +309,8 @@ class HostSettings:
     replacement_rules: str = "[]"
     fallback_on_refusal: bool = False
     forward_intake: ForwardIntakePolicy = ForwardIntakePolicy()
+    group_max_tool_steps: int = DEFAULT_GROUP_MAX_TOOL_STEPS
+    compaction: RuntimeCompactionSettings = RuntimeCompactionSettings()
 
     @property
     def installation_id(self) -> str:
@@ -203,6 +353,13 @@ class HostSettings:
         output_parameter = _text(model.get("output_parameter", "max_tokens"), required=True)
         if output_parameter not in ("max_tokens", "max_completion_tokens"):
             raise HostControlError("staging_settings_invalid", "select a supported output token parameter")
+        try:
+            background_reasoning_policy = normalize_background_reasoning_policy(
+                model.get("background_reasoning_policy", DEFAULT_BACKGROUND_REASONING_POLICY),
+                strict=True,
+            )
+        except ValueError as error:
+            raise HostControlError("staging_settings_invalid", str(error)) from error
 
         budget_tokens = _integer(runtime.get("budget_tokens", 1_000_000), minimum=1, maximum=10**12)
         budget_cost = _integer(runtime.get("budget_cost_microusd", 100_000_000), minimum=0, maximum=10**15)
@@ -251,6 +408,9 @@ class HostSettings:
             ),
             output_parameter=output_parameter,
             streaming=_boolean(model.get("streaming", False)),
+            conversation_temperature=_temperature(model.get("conversation_temperature", None)),
+            background_temperature_locked=_boolean(model.get("background_temperature_locked", False)),
+            background_reasoning_policy=background_reasoning_policy,
             segmentation=segmentation,
             voice_reply_enabled=_boolean(voice_section.get("enabled", False)),
             voice_singsing_enabled=_boolean(voice_section.get("singsing_enabled", False)),
@@ -275,6 +435,12 @@ class HostSettings:
                 _integer(runtime.get("forward_max_depth", MAX_DEPTH), minimum=1, maximum=MAX_DEPTH),
                 _boolean(runtime.get("forward_parse_nested", True)),
             ),
+            group_max_tool_steps=_integer(
+                runtime.get("group_max_tool_steps", DEFAULT_GROUP_MAX_TOOL_STEPS),
+                minimum=0,
+                maximum=GROUP_MAX_TOOL_STEPS_MAX,
+            ),
+            compaction=parse_runtime_compaction_settings(config, strict=True),
             limits=SupervisorLimits(
                 _integer(runtime.get("foreground_slots", 2), minimum=1, maximum=32),
                 resolved_background_slots,

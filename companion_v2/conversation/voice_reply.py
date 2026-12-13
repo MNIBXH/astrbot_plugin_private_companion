@@ -2,6 +2,7 @@
 
 from dataclasses import dataclass, replace
 from datetime import timedelta
+from difflib import SequenceMatcher
 import json
 import math
 import re
@@ -9,14 +10,66 @@ import unicodedata
 
 from companion_v2.conversation.segment_control import control_token_ranges, controlled_parts
 from companion_v2.conversation.text_processing import markdown_code_runs, mask_markdown_code
+from companion_v2.decision.turn_intent_bundle import coerce_turn_intent_bundle
 from companion_v2.execution.models import digest, stamp
 from companion_v2.foundation.refs import ScopeKind
-from companion_v2.system_prompts.catalog import VOICE_RULES
+from companion_v2.system_prompts.catalog import VOICE_RULES, VOICE_RULES_FOREIGN_TRANSLATION
 from .voice_markup import (
-    VOICE_PROTOCOL_GT, VOICE_PROTOCOL_LT, VOICE_TAG_NAME_PATTERN, canonical_voice_tag,
-    slice_speech, strip_coverage_cues, strip_performance_controls, strip_singing_provider_cue,
+    BREEZE_BODY_CUES, DEFAULT_VOICE_DELIVERY_CUE, VOICE_LANGUAGES, VOICE_PROTOCOL_GT,
+    VOICE_PROTOCOL_LT, VOICE_TAG_NAME_PATTERN, VoiceDeliveryCue,
+    canonical_voice_tag, extract_voice_delivery_cue, extract_voice_language,
+    merge_voice_delivery_cues, slice_speech, strip_coverage_cues,
+    strip_performance_controls, strip_singing_provider_cue, strip_turn_instructions,
     visible_speech,
 )
+
+
+class AuthoredSpeech(str):
+    """A model-authored spoken span carrying optional lang and VoiceDeliveryCue metadata."""
+
+    __slots__ = ("lang", "cue")
+
+    def __new__(cls, text, *, lang="", cue=None):
+        obj = super().__new__(cls, text)
+        if isinstance(cue, VoiceDeliveryCue):
+            resolved_lang = lang if lang in VOICE_LANGUAGES else cue.lang
+            resolved_cue = cue if resolved_lang == cue.lang else replace(cue, lang=resolved_lang)
+        else:
+            resolved_lang = lang if lang in VOICE_LANGUAGES else ""
+            resolved_cue = (
+                VoiceDeliveryCue(lang=resolved_lang) if resolved_lang else DEFAULT_VOICE_DELIVERY_CUE
+            )
+        obj.lang = resolved_lang
+        obj.cue = resolved_cue
+        return obj
+
+
+def speech_delivery_cue(speech) -> VoiceDeliveryCue:
+    """Return the immutable ``VoiceDeliveryCue`` attached to ``speech``, or the default cue."""
+    cue = getattr(speech, "cue", None)
+    if isinstance(cue, VoiceDeliveryCue):
+        return cue
+    explicit_lang = getattr(speech, "lang", "")
+    if isinstance(explicit_lang, str) and explicit_lang in VOICE_LANGUAGES:
+        return VoiceDeliveryCue(lang=explicit_lang)
+    return DEFAULT_VOICE_DELIVERY_CUE
+
+
+def wrap_authored_speech(text, *, lang="", cue=None):
+    """Attach non-default lang/delivery metadata to ``text``, leaving plain speech untouched."""
+    if not isinstance(text, str) or not text:
+        return text
+    if isinstance(cue, VoiceDeliveryCue):
+        resolved_lang = lang if lang in VOICE_LANGUAGES else cue.lang
+        resolved_cue = cue if resolved_lang == cue.lang else replace(cue, lang=resolved_lang)
+    else:
+        resolved_lang = lang if lang in VOICE_LANGUAGES else ""
+        resolved_cue = (
+            VoiceDeliveryCue(lang=resolved_lang) if resolved_lang else DEFAULT_VOICE_DELIVERY_CUE
+        )
+    if resolved_cue.is_default:
+        return str(text)
+    return AuthoredSpeech(text, lang=resolved_lang, cue=resolved_cue)
 
 
 _TAG = re.compile(
@@ -44,8 +97,11 @@ _TURN_LANGUAGE_NAMES = {
 }
 
 
-def requested_voice_language(input_text):
+def requested_voice_language(input_text, *, turn_intent_bundle=None):
     """Recognize a direct, turn-local language request without changing settings."""
+    bundle = coerce_turn_intent_bundle(turn_intent_bundle)
+    if bundle is not None and bundle.is_laya_bundle and bundle.has_head("voice_lang"):
+        return "" if bundle.voice_lang == "auto" else bundle.voice_lang
     if not isinstance(input_text, str) or not input_text.strip():
         return ""
     text = input_text.strip()
@@ -92,11 +148,20 @@ def requested_voice_language(input_text):
     return ""
 
 
-def voice_policy_for_turn(policy, input_text):
-    """Apply an explicit request to this turn's copy of the saved voice policy."""
+def voice_policy_for_turn(policy, input_text, *, turn_intent_bundle=None):
+    """Apply an explicit request to this turn's copy of the saved voice policy.
+
+    In ``model_tag`` mode the speaking LLM directly sees the user's current
+    utterance and honors temporary language switches via static rules and
+    ``<pc_tts lang="...">`` attributes, so Laya 4B ``voice_lang`` guesses must
+    never override ``policy.language`` or inject contradictory turn-tail notes.
+    Non-tag ``plain`` mode retains backward-compatible turn-level overrides.
+    """
     if policy is None:
         return None
-    language = requested_voice_language(input_text)
+    if getattr(policy, "uses_model_tags", False):
+        return policy
+    language = requested_voice_language(input_text, turn_intent_bundle=turn_intent_bundle)
     return replace(policy, language=language) if language and language != policy.language else policy
 
 
@@ -109,16 +174,42 @@ _LATIN = re.compile(r"[A-Za-z]")
 
 
 def detected_speech_language(text):
-    """Language of what will be spoken, from its script; '' when undetermined."""
+    """Language of what will be spoken: explicit tag lang if present, else script detection."""
+    explicit = getattr(text, "lang", "")
+    if isinstance(explicit, str) and explicit in VOICE_LANGUAGES:
+        return explicit
     if not isinstance(text, str) or not text.strip():
         return ""
-    if _KANA.search(text):
+    # Strip bracketed/angle performance control markup before script detection so
+    # Japanese/English direction cues like ``[落ち着いた声で]`` never misclassify
+    # Chinese speech as Japanese.
+    spoken = visible_speech(text).strip() or text
+    if _KANA.search(spoken):
         return "ja"
-    if _HAN.search(text):
+    if _HAN.search(spoken):
         return "zh"
-    if len(_LATIN.findall(text)) >= 2:
+    if len(_LATIN.findall(spoken)) >= 2:
         return "en"
     return ""
+
+
+def resolve_speech_language(text, explicit_lang=""):
+    """Prefer validated explicit lang attribute, falling back deterministically to script detection."""
+    if isinstance(explicit_lang, str):
+        cleaned = explicit_lang.strip().lower()
+        if cleaned in VOICE_LANGUAGES:
+            return cleaned
+    return detected_speech_language(text)
+
+
+def extract_voice_tag_languages(text):
+    """Return a tuple of validated lang hints declared on voice tags in ``text``."""
+    if type(text) is not str or not text:
+        return ()
+    return tuple(
+        lang for match in _voice_matches(mask_markdown_code(text))
+        if (lang := extract_voice_language(match.group("attrs")))
+    )
 
 
 # A mid-reply segment must not wait the full TTS timeout while later text is still
@@ -140,6 +231,8 @@ def strip_voice_markup(text, *, singsing=False):
     """Remove internal voice wrappers while keeping their authored text visible."""
     if type(text) is not str:
         return text
+    # 整轮表演说明在 <pc_tts> 之外，按行剥除后才能得到与「没写说明」一致的正文。
+    text = strip_turn_instructions(text)
     body, cursor = [], 0
     for match in _voice_matches(mask_markdown_code(text)):
         body.append(_body_text(text[cursor:match.start()], singsing=singsing))
@@ -148,6 +241,20 @@ def strip_voice_markup(text, *, singsing=False):
     body.append(_body_text(text[cursor:], singsing=singsing))
     return "".join(body)
 
+
+def strip_breeze_body_cues(text):
+    """Drop Breeze-only bracket tags from the *visible* body of a Breeze turn.
+
+    The shared _BODY_CUES set deliberately does not know the 34 Breeze tags:
+    [笑] is ordinary prose for FishAudio / IndexTTS2.  A Breeze turn may still
+    write a tag outside its <pc_tts> wrapper, where it is display text, so only
+    that turn's body is cleaned with BREEZE_BODY_CUES.  Code runs stay literal,
+    exactly like the default body pass.
+    """
+    if type(text) is not str:
+        return text
+    return _map_voice_prose(
+        text, lambda run: strip_performance_controls(run, cues=BREEZE_BODY_CUES))
 
 def _matching_voice_tags(match):
     return canonical_voice_tag(match.group("open_tag")) == canonical_voice_tag(match.group("close_tag"))
@@ -190,7 +297,10 @@ def _stray_voice_tag_count(syntax, paired):
     return max(tokens - 2 * paired, 0)
 
 
-def _has_chinese_translation(text):
+_SINGLE_HAN_TRANSLATIONS = frozenset("嗯好行对是哦哈唔哎呀啦嘛呢吧啊嘿喂谢乖")
+
+
+def _has_chinese_translation(text, *, speech=""):
     visible = _strip_stray_voice_tags(text)
     visible = "".join(controlled_parts(visible)[0]).strip()
     if not visible or re.search(r"[\u3040-\u30ff\u31f0-\u31ff]", visible):
@@ -198,12 +308,54 @@ def _has_chinese_translation(text):
     han = re.findall(r"[\u4e00-\u9fff]", visible)
     if len(han) >= 4:
         return True
-    if len(han) < 2:
+    if not han:
         return False
-    markers = ("的", "了", "是", "我", "你", "这", "那", "不", "有", "吗", "呢", "吧",
-               "呀", "啊", "哦", "嘛", "想", "要", "可以", "知道", "今天", "明天", "喜欢", "辛苦")
-    short_phrases = ("你好", "您好", "再见", "谢谢", "晚安", "早安", "拜拜")
-    return any(marker in visible for marker in markers) or any(phrase in visible for phrase in short_phrases)
+    latin = re.findall(r"[A-Za-z]+", visible)
+    if len(han) >= 2:
+        markers = ("的", "了", "是", "我", "你", "这", "那", "不", "有", "吗", "呢", "吧",
+                   "呀", "啊", "哦", "嘛", "想", "要", "可以", "知道", "今天", "明天", "喜欢", "辛苦")
+        short_phrases = ("你好", "您好", "再见", "谢谢", "晚安", "早安", "拜拜")
+        if any(marker in visible for marker in markers) or any(phrase in visible for phrase in short_phrases):
+            return True
+        if not latin:
+            if not speech:
+                return True
+            spoken_visible = visible_speech(speech)
+            speech_is_foreign = bool(re.search(r"[\u3040-\u30ff\u31f0-\u31ffA-Za-z]", spoken_visible))
+            if speech_is_foreign or re.findall(r"[\u4e00-\u9fff]", spoken_visible) != han:
+                return True
+        return False
+    if latin:
+        return False
+    if speech and re.search(r"[\u3040-\u30ff\u31f0-\u31ffA-Za-z]", visible_speech(speech)):
+        return True
+    return han[0] in _SINGLE_HAN_TRANSLATIONS
+
+
+MAX_TTS_FALLBACK_PROVIDERS = 5
+
+
+def parse_tts_provider_chain(raw, *, max_items=MAX_TTS_FALLBACK_PROVIDERS):
+    """Parse a single TTS provider ID or comma/newline-separated fallback chain."""
+    if raw is None:
+        items = ()
+    elif isinstance(raw, str):
+        items = re.split(r"[,，;；\r\n]+", raw)
+    elif isinstance(raw, (list, tuple)):
+        items = [item for item in raw if isinstance(item, str)]
+    else:
+        return ()
+    seen = set()
+    ordered = []
+    for item in items:
+        pid = item.strip()
+        if not pid or pid in seen:
+            continue
+        seen.add(pid)
+        ordered.append(pid)
+        if len(ordered) >= max_items:
+            break
+    return tuple(ordered)
 
 
 @dataclass(frozen=True)
@@ -229,8 +381,10 @@ class VoiceReplyPolicy:
     primary_mention_probability: float = 0.8
     primary_mention_prompt: str = ""
     provider_id: str = ""
+    fallback_provider_ids: str = ""
     zh_provider_id: str = ""
     ja_provider_id: str = ""
+    ja_fallback_provider_ids: str = ""
     en_provider_id: str = ""
     private_zh_provider_id: str = ""
     private_ja_provider_id: str = ""
@@ -239,10 +393,20 @@ class VoiceReplyPolicy:
     group_ja_provider_id: str = ""
     group_en_provider_id: str = ""
     extra_prompt: str = ""
-    # 表演指令/风格强化：关闭、按 Provider 自动识别、IndexTTS2、FishAudio。
+    # 表演指令/风格强化：关闭、按 Provider 自动识别、IndexTTS2、FishAudio、Breeze。
     direction_mode: str = "auto"
+    # ASMR 沉浸语音适配（默认关闭：关闭时零额外提示词、零开销、零行为改变）。
+    asmr_enabled: bool = False
+    asmr_mode: str = "auto"
+    asmr_reference_id: str = ""
+    asmr_dsp_profile: str = "close_whisper"
+    asmr_ear_motion: str = "auto"
+    asmr_qq_stereo_mode: str = "voice_bubble_mono_safe"
+    asmr_room_tone: str = "off"
 
     def __post_init__(self):
+        if type(self.asmr_enabled) is not bool:
+            raise ValueError("voice reply asmr switch must be boolean")
         choices = ((self.trigger_mode, {"always", "request", "adaptive"}),
                    (self.generation_mode, {"plain", "model_tag"}),
                    (self.conversion_scope, {"full", "partial"}),
@@ -251,7 +415,12 @@ class VoiceReplyPolicy:
                    (self.position, {"after_media", "after_text", "before_text"}),
                    (self.language, {"zh", "ja", "en"}),
                    (self.foreign_text_mode, {"original", "translation", "bilingual"}),
-                   (self.direction_mode, {"off", "auto", "indextts2", "fishaudio"}))
+                   (self.direction_mode, {"off", "auto", "indextts2", "fishaudio", "breeze"}),
+                   (self.asmr_mode, {"auto", "always", "manual"}),
+                   (self.asmr_dsp_profile, {"off", "close_whisper", "binaural_ear"}),
+                   (self.asmr_ear_motion, {"auto", "gentle_sway", "center_close"}),
+                   (self.asmr_qq_stereo_mode, {"voice_bubble_mono_safe", "stereo_file"}),
+                   (self.asmr_room_tone, {"off", "night_quiet"}))
         if any(value not in options for value, options in choices):
             raise ValueError("voice reply mode is unsupported")
         for value in (self.probability, self.private_probability, self.group_probability,
@@ -267,12 +436,15 @@ class VoiceReplyPolicy:
             if type(value) is not int or not low <= value <= high:
                 raise ValueError("voice reply limit is invalid")
         for value, limit in ((self.trigger_keywords, 2000), (self.primary_mention_keywords, 2000),
-                             (self.primary_mention_prompt, 2000), (self.provider_id, 128),
-                             (self.zh_provider_id, 128), (self.ja_provider_id, 128),
-                             (self.en_provider_id, 128), (self.private_zh_provider_id, 128),
-                             (self.private_ja_provider_id, 128), (self.private_en_provider_id, 128),
-                             (self.group_zh_provider_id, 128), (self.group_ja_provider_id, 128),
-                             (self.group_en_provider_id, 128), (self.extra_prompt, 2000)):
+                             (self.primary_mention_prompt, 2000), (self.provider_id, 512),
+                             (self.fallback_provider_ids, 512),
+                             (self.zh_provider_id, 512), (self.ja_provider_id, 512),
+                             (self.ja_fallback_provider_ids, 512),
+                             (self.en_provider_id, 512), (self.private_zh_provider_id, 512),
+                             (self.private_ja_provider_id, 512), (self.private_en_provider_id, 512),
+                             (self.group_zh_provider_id, 512), (self.group_ja_provider_id, 512),
+                             (self.group_en_provider_id, 512), (self.extra_prompt, 2000),
+                             (self.asmr_reference_id, 512)):
             if not isinstance(value, str) or len(value) > limit:
                 raise ValueError("voice reply text setting is invalid")
         words = tuple(word.strip() for word in re.split(r"[,，;；\n]+", self.primary_mention_keywords)
@@ -292,32 +464,41 @@ class VoiceReplyPolicy:
     def instruction_with_rules(self, rules=""):
         if not self.uses_model_tags:
             return ""
-        prompt = rules.strip() if isinstance(rules, str) and rules.strip() else VOICE_RULES
+        if isinstance(rules, str) and rules.strip():
+            prompt = rules.strip()
+        elif self.language != "zh" and self.foreign_text_mode in {"translation", "bilingual"}:
+            prompt = VOICE_RULES_FOREIGN_TRANSLATION
+        else:
+            prompt = VOICE_RULES
         if self.conversion_scope == "partial":
-            prompt = "按本轮语境选取适合口述的自然短句放进语音标签，其余内容保留为文字；无需让语音覆盖整条回复。" + prompt
+            prompt = "无需让语音覆盖整条回复，把适合口述的短句写进语音标签。" + prompt
         elif self.trigger_mode == "request":
             prompt = "用户本轮请求语音时，用语音标签承载实际说给对方听的完整回应。" + prompt
         elif self.trigger_mode == "always":
-            prompt = "本轮采用语音回复，普通短句也将完整口语回应放进语音标签，不必等用户重复请求。" + prompt
+            prompt = "本轮采用语音回复，把完整口语回应写进语音标签。" + prompt
         else:
             prompt = "本轮按语境决定是否使用语音；适合口述的内容写入语音标签，没有合适内容时直接写普通正文。" + prompt
         if self.conversion_scope == "full" and self.trigger_mode in {"always", "request"}:
-            prompt += "同一条回复若自然分成多段，各段都保持一致的语音标签与可见文字配对；不要只给前几段加标签，却把后续仍属于本次口语回应的内容留在标签外。"
+            prompt += "后续仍属于本次口语回应时，各段都保持一致的语音标签与可见文字配对。"
         if self.delivery_mode == "voice_only" and self.conversion_scope == "full":
-            prompt += "本轮为仅语音发送：请把全部口语正文放进语音标签内，不要在标签外再附带重复文字或多余旁白（代码、链接与表格可留在标签外）。"
+            prompt += "仅语音模式把全部口语写进标签，代码、链接和表格留在标签外。"
         prompt += f"每段朗读控制在 {self.max_speech_chars} 字以内；较长内容按自然语意停顿分成多个语音标签。"
         if self.language != "zh":
             label = "日语" if self.language == "ja" else "英语"
             prompt += f"标签内用自然{label}完整表达该段意思，语气贴合当前对话。"
             if self.foreign_text_mode == "translation":
-                prompt += "每个语音标签后紧接与该段完整对应的自然中文译文，不加标题或省略关键信息；译文作为可见文字。"
+                prompt += ("每个语音标签后紧接与该段完整对应的自然中文译文，直接作为可见文字输出，"
+                           "不加括号、「翻译：」等标题或省略关键信息；严禁先写一遍中文正文再在后面附 <pc_tts> 和重复译文。")
                 if self.conversion_scope == "full" and self.trigger_mode in {"always", "request"}:
                     prompt += "中文聊天正文都对应相邻的朗读片段，不在译文后另加没有朗读的口语回应；代码和链接可单独保留。"
                 example = ("<pc_tts>おやすみ。ゆっくり休んでね。</pc_tts>晚安，好好休息呀。"
                            if self.language == "ja" else "<pc_tts>Good night. Rest well.</pc_tts>晚安，好好休息呀。")
-                prompt += "格式示例：" + example + " 示例仅说明格式，内容和语气按当前对话生成。"
+                anti_example = ("晚安，好好休息呀。<pc_tts>おやすみ。ゆっくり休んでね。</pc_tts>晚安，好好休息呀。"
+                                if self.language == "ja" else "晚安，好好休息呀。<pc_tts>Good night. Rest well.</pc_tts>晚安，好好休息呀。")
+                prompt += f"格式正例：{example} 反例（禁止）：{anti_example} 示例仅说明格式，内容和语气按当前对话生成。"
             elif self.foreign_text_mode == "bilingual":
-                prompt += "每个标签后附完整、自然的中文译文，不加标题；可见文字保留外语原文与译文。"
+                prompt += ("每个标签后紧接完整、自然的中文译文，不加括号或「翻译：」等标题；"
+                           "不要在标签前重复写一遍相同中文；可见文字保留外语原文与译文。")
             else:
                 prompt += "标签外保留自然显示文字即可，不必翻译；不要重复朗读原文。"
         else:
@@ -326,28 +507,58 @@ class VoiceReplyPolicy:
         # actual turn, so it can honour any wording of a direct request without the
         # host keeping a phrase list; the host only verifies what was written.
         default_label = {"zh": "中文", "ja": "日语", "en": "英语"}[self.language]
-        prompt += (f"本轮默认朗读语种是{default_label}；如果用户在本轮明确要求换一种语种"
-                   "（例如「用中文说」「用日语唱」），按用户要求的语种写语音标签，不要沿用默认语种；"
-                   "用户要求中文时标签内直接写中文，不再另附译文。")
+        prompt += (
+            f"本轮默认朗读语种是{default_label}；"
+            "仅当用户本轮原话明确要求改用其他语种开口（如「用中文说」「用英文念」「用日语唱」）时，"
+            "才按用户要求的语种书写语音标签并附上 lang=\"zh\"/\"en\"/\"ja\"（如 <pc_tts lang=\"zh\">…</pc_tts>）；"
+            "用户要求说中文时标签内直接写中文，不再另附译文。"
+            f"若用户只是点歌、聊起歌曲或某种外语，或随口问起刚才为何说了某种语种，一律维持默认朗读语种（{default_label}）。"
+            "遇到纯汉字日语（如“大丈夫”“無理”）等字面易混的短句，也可附上 lang=\"ja\" 等属性以便准确匹配声线。"
+        )
         # A claim is not a performance: the voice layer only reads what the model
         # wrote, so "已经给你唱完啦" with no lyrics produces a plain reading. Ask
         # for the lyrics (or an honest refusal) instead of a false claim.
         prompt += ("用户本轮明确要求唱歌时，把实际要唱的内容（歌词，至少副歌几句）写进语音标签本身，"
                    "不要只在正文里声称已经唱过；不会唱或没有把握就直说，不要假称唱过。")
+        if self.asmr_enabled:
+            if self.asmr_mode == "manual":
+                prompt += (
+                    '对方要求轻柔耳语或 ASMR 时，可在 <pc_tts> 标 mode="asmr"'
+                    ' 及可选 ear="center|left|right|pan_lr|pan_rl"、closeness="close|whisper"、pace="slow"，'
+                    '压低放慢用气声，属性不写进可见文字。'
+                )
+            else:
+                prompt += (
+                    '语境自然进入深夜轻哄或耳边低语时，可在 <pc_tts> 标 mode="asmr"'
+                    ' 及可选 ear="center|left|right|pan_lr|pan_rl"、closeness="close|whisper"、pace="slow"，'
+                    '压低放慢用气声，属性不写进可见文字。'
+                )
         if self.extra_prompt.strip():
             prompt += "\n" + self.extra_prompt.strip()
         return prompt
 
-    def provider_for_language(self, channel=None, language=None):
+    def provider_chain_for_language(self, channel=None, language=None):
         transient = getattr(self, "_provider_override", "")
         if transient:
-            return transient
-        language = language if language in ("zh", "ja", "en") else self.language
+            return parse_tts_provider_chain(transient)
+        resolved_lang = language if language in ("zh", "ja", "en") else self.language
+        parts = []
         if channel in ("private", "group"):
-            channel_override = getattr(self, f"{channel}_{language}_provider_id", "")
+            channel_override = getattr(self, f"{channel}_{resolved_lang}_provider_id", "")
             if channel_override:
-                return channel_override
-        return getattr(self, language + "_provider_id") or self.provider_id
+                parts.extend(parse_tts_provider_chain(channel_override))
+        if not parts:
+            lang_primary = getattr(self, resolved_lang + "_provider_id") or self.provider_id
+            parts.extend(parse_tts_provider_chain(lang_primary))
+        if resolved_lang == "ja" and self.ja_fallback_provider_ids:
+            parts.extend(parse_tts_provider_chain(self.ja_fallback_provider_ids))
+        if self.fallback_provider_ids:
+            parts.extend(parse_tts_provider_chain(self.fallback_provider_ids))
+        return parse_tts_provider_chain(parts)
+
+    def provider_for_language(self, channel=None, language=None):
+        chain = self.provider_chain_for_language(channel=channel, language=language)
+        return ",".join(chain)
 
     def chance(self, kind):
         override = self.group_probability if kind == "group" else self.private_probability
@@ -421,7 +632,7 @@ class _VisibleText:
         return self.length
 
 
-def _body_text(text, *, singsing=False):
+def _body_text(text, *, singsing=False, cues=None):
     """Show body text: delivery marks go, performance marks stay as written.
 
     A pause mark and a bracketed direction are delivery, so they are read out but
@@ -429,7 +640,8 @@ def _body_text(text, *, singsing=False):
     performance marks such as ``<soft>`` are left exactly as written, because
     prose may mention them and only the wrapper decides whether one is delivery.
     """
-    return _map_voice_prose(text, lambda run: _strip_stray_voice_tags(strip_performance_controls(run, singsing=singsing)))
+    return _map_voice_prose(text, lambda run: _strip_stray_voice_tags(
+        strip_performance_controls(run, singsing=singsing, cues=cues)))
 
 
 def _wording(text):
@@ -683,6 +895,146 @@ def _has_paired_mark(text):
     return bool(_paired_marks(text))
 
 
+_TRANSLATION_LABEL_RE = re.compile(
+    r"^(?:中文\s*)?(?:翻译|译文|中文|释义|translation|zh)\s*[:：]\s*",
+    re.IGNORECASE,
+)
+_WRAPPER_CLOSE = {"（": "）", "(": ")", "【": "】"}
+_TRANSLATION_PARTICLES = frozenset("的了着过吧呀啊呢嘛哦哈啦哇嗯哟喂呐呗哒咯")
+_NEGATION_CHARS = frozenset("不没别无非未莫勿")
+_QUESTION_CHARS = frozenset("?？吗")
+
+
+def _matching_wrapper_end(text, start):
+    """Return the index just past the closing bracket matching ``text[start]``, or ``-1``."""
+    if start >= len(text):
+        return -1
+    opener = text[start]
+    closer = _WRAPPER_CLOSE.get(opener)
+    if closer is None:
+        return -1
+    depth = 0
+    for idx in range(start, len(text)):
+        ch = text[idx]
+        if ch == opener:
+            depth += 1
+        elif ch == closer:
+            depth -= 1
+            if depth == 0:
+                return idx + 1
+    return -1
+
+
+def _unwrap_translation_clause(text):
+    """Strip optional outer parens and explicit translation labels (e.g. ``翻译：``)."""
+    current = text.strip()
+    for _ in range(2):
+        before = current
+        if current and _matching_wrapper_end(current, 0) == len(current):
+            current = current[1:-1].strip()
+        current = _TRANSLATION_LABEL_RE.sub("", current, count=1).strip()
+        if current == before:
+            break
+    return current
+
+
+def _alnum_cjk(text):
+    return "".join(re.findall(r"[\u4e00-\u9fffA-Za-z0-9]", unicodedata.normalize("NFKC", text))).casefold()
+
+
+def _translations_match(left, right, *, allow_paraphrase=True):
+    """Score whether ``left`` and ``right`` express the same Chinese translation.
+
+    Returns ``2`` for exact normalized match, ``1`` for conservative high-similarity
+    paraphrase (guarded by length ratio, negation polarity, and question polarity),
+    and ``0`` otherwise.
+    """
+    u_left = _unwrap_translation_clause(left)
+    u_right = _unwrap_translation_clause(right)
+    if not u_left or not u_right:
+        return 0
+    w_left = _statement_words(_wording(u_left)[0])
+    w_right = _statement_words(_wording(u_right)[0])
+    if w_left and w_left == w_right:
+        return 2
+    na, nb = _alnum_cjk(u_left), _alnum_cjk(u_right)
+    if na and na == nb:
+        return 2
+    if not allow_paraphrase:
+        return 0
+    ca = "".join(c for c in na if c not in _TRANSLATION_PARTICLES)
+    cb = "".join(c for c in nb if c not in _TRANSLATION_PARTICLES)
+    min_len, max_len = min(len(ca), len(cb)), max(len(ca), len(cb))
+    if min_len < 5 or max_len > int(min_len * 1.65) + 2:
+        return 0
+    if any(c in _NEGATION_CHARS for c in na) != any(c in _NEGATION_CHARS for c in nb):
+        return 0
+    if any(c in _QUESTION_CHARS for c in u_left) != any(c in _QUESTION_CHARS for c in u_right):
+        return 0
+    sm = SequenceMatcher(None, ca, cb).ratio()
+    sa, sb = set(ca), set(cb)
+    ch_dice = (2 * len(sa & sb)) / (len(sa) + len(sb))
+    return 1 if sm >= 0.65 and ch_dice >= 0.68 else 0
+
+
+def _leading_translation_candidates(segment_lead):
+    """Return candidate end positions of the leading translation clause in ``segment_lead``."""
+    start = len(segment_lead) - len(segment_lead.lstrip())
+    if start >= len(segment_lead):
+        return ()
+    ends = []
+    wrap_end = _matching_wrapper_end(segment_lead, start)
+    if wrap_end > start:
+        ends.append(wrap_end)
+    idx = start
+    length = len(segment_lead)
+    while idx < length:
+        ch = segment_lead[idx]
+        if ch == "\n":
+            if idx > start:
+                ends.append(idx)
+            idx += 1
+        elif ch in _SENTENCE_END:
+            idx += 1
+            while idx < length and segment_lead[idx] in _SENTENCE_END:
+                idx += 1
+            ends.append(idx)
+        else:
+            idx += 1
+    trimmed_end = len(segment_lead.rstrip())
+    if trimmed_end > start:
+        ends.append(trimmed_end)
+    unique = []
+    for end in ends:
+        if end > start and end not in unique:
+            unique.append(end)
+    return tuple(unique)
+
+
+def _wrapped_restatement_length(speech, lead_clause):
+    """Match a parenthesized or label-prefixed restatement (e.g. ``（晚安。）``) in ``lead_clause``."""
+    start = len(lead_clause) - len(lead_clause.lstrip())
+    if start >= len(lead_clause):
+        return 0
+    trimmed = lead_clause[start:]
+    inside = _statement_words(_wording(speech)[0])
+    if not inside:
+        return 0
+    candidates = []
+    wrap_end = _matching_wrapper_end(lead_clause, start)
+    if wrap_end > start:
+        candidates.append(wrap_end)
+    elif _TRANSLATION_LABEL_RE.match(trimmed):
+        candidates.extend(_leading_translation_candidates(lead_clause))
+    else:
+        return 0
+    for end in candidates:
+        unwrapped = _unwrap_translation_clause(lead_clause[start:end])
+        if unwrapped and _statement_words(_wording(unwrapped)[0]) == inside:
+            return end
+    return 0
+
+
 def _restatement(speech, following, remaining):
     """Report the prefix of ``following`` that repeats the wrapper before it.
 
@@ -702,7 +1054,9 @@ def _restatement(speech, following, remaining):
         return 0
     tokens = control_token_ranges(following)
     lead_clause = following[:tokens[0][0]].rstrip("\r\n") if tokens else following
-    return _copy_length(speech, lead_clause) or _opening_length(speech, following, remaining)
+    return (_copy_length(speech, lead_clause)
+            or _opening_length(speech, following, remaining)
+            or _wrapped_restatement_length(speech, lead_clause))
 
 
 def _is_boundary_only(text):
@@ -749,36 +1103,225 @@ def _split_plain_segments(prefix, needed):
     return segments
 
 
-def _rebind_trailing_voice_appendix(text, matches, *, singsing=False):
+def _rebind_trailing_voice_appendix(text, matches, *, singsing=False, translate=False, full_scope=False):
     """Rebind trailing ``<pc_tts>`` copies onto the matching plain segments ahead of them."""
-    if not matches:
+    if not matches or (translate and len(matches) < 2):
         return None
     prefix = text[:matches[0].start()]
     if not prefix.strip() or any(is_code for is_code, _ in markdown_code_runs(prefix)):
         return None
-    for index, match in enumerate(matches):
-        gap_end = matches[index + 1].start() if index + 1 < len(matches) else len(text)
-        if not _is_boundary_only(text[match.end():gap_end]):
-            return None
     segments = _split_plain_segments(prefix, len(matches))
     if len(segments) < len(matches):
         return None
     target_segments = segments[-len(matches):]
-    for (seg_start, seg_end), match in zip(target_segments, matches):
+    if not translate:
+        for index, match in enumerate(matches):
+            gap_end = matches[index + 1].start() if index + 1 < len(matches) else len(text)
+            if not _is_boundary_only(text[match.end():gap_end]):
+                return None
+        for (seg_start, seg_end), match in zip(target_segments, matches):
+            seg_text = prefix[seg_start:seg_end]
+            if _has_paired_mark(seg_text):
+                return None
+            speech = _voice_payload(text, match, singsing=singsing).strip()
+            inside = _statement_words(_wording(speech)[0])
+            seg_words = _statement_words(_wording(_body_text(seg_text, singsing=singsing))[0])
+            if not inside or seg_words != inside:
+                return None
+        rebuilt, cursor = [], 0
+        for (seg_start, seg_end), match in zip(target_segments, matches):
+            rebuilt.append(prefix[cursor:seg_start])
+            rebuilt.append(text[match.start():match.end()])
+            cursor = seg_end
+        return "".join(rebuilt)
+
+    # Foreign translation appendix (multi-segment): either every tag is followed by a
+    # Chinese copy of the matching preceding segment, or (in full scope) every tag is a
+    # bare foreign wrapper paired 1-to-1 with the Chinese segments ahead of it.
+    all_bare_foreign = full_scope
+    all_translated_copy = True
+    for index, ((seg_start, seg_end), match) in enumerate(zip(target_segments, matches)):
         seg_text = prefix[seg_start:seg_end]
-        if _has_paired_mark(seg_text):
+        if _has_paired_mark(seg_text) or has_non_spoken_structure(seg_text):
             return None
+        seg_clean = _body_text(seg_text, singsing=singsing)
         speech = _voice_payload(text, match, singsing=singsing).strip()
-        inside = _statement_words(_wording(speech)[0])
-        seg_words = _statement_words(_wording(_body_text(seg_text, singsing=singsing))[0])
-        if not inside or seg_words != inside:
+        if not speech:
             return None
+        gap_end = matches[index + 1].start() if index + 1 < len(matches) else len(text)
+        gap = text[match.end():gap_end]
+        if _is_boundary_only(gap):
+            all_translated_copy = False
+            if not (all_bare_foreign and detected_speech_language(speech) in {"ja", "en"}
+                    and _has_chinese_translation(seg_clean, speech=speech)):
+                all_bare_foreign = False
+        else:
+            all_bare_foreign = False
+            if any(is_code for is_code, _ in markdown_code_runs(gap)):
+                all_translated_copy = False
+                continue
+            gap_tokens = control_token_ranges(gap)
+            gap_lead = gap[:gap_tokens[0][0]] if gap_tokens else gap
+            gap_rest = gap[gap_tokens[0][0]:] if gap_tokens else ""
+            if not _is_boundary_only(gap_rest) or _has_paired_mark(gap_lead):
+                all_translated_copy = False
+                continue
+            gap_clean = _body_text(gap_lead, singsing=singsing)
+            score = _translations_match(seg_clean, gap_clean) if _has_chinese_translation(gap_clean, speech=speech) else 0
+            if score == 1:
+                seg_sents = _statement_words(_wording(_unwrap_translation_clause(seg_clean))[0])
+                gap_sents = _statement_words(_wording(_unwrap_translation_clause(gap_clean))[0])
+                if len(seg_sents) != len(gap_sents):
+                    score = 0
+            if not score:
+                all_translated_copy = False
+        if not all_translated_copy and not all_bare_foreign:
+            return None
+
     rebuilt, cursor = [], 0
     for (seg_start, seg_end), match in zip(target_segments, matches):
         rebuilt.append(prefix[cursor:seg_start])
         rebuilt.append(text[match.start():match.end()])
+        rebuilt.append(prefix[seg_start:seg_end])
         cursor = seg_end
     return "".join(rebuilt)
+
+
+def _after_last_code_run(text):
+    """Return the offset just after the last markdown code run in ``text``, or ``0``."""
+    pos, after_code = 0, 0
+    for is_code, run in markdown_code_runs(text):
+        pos += len(run)
+        if is_code:
+            after_code = pos
+    return after_code
+
+
+def _first_clause_end(text):
+    """Return where the first non-empty clause in ``text`` ends (including trailing ws)."""
+    start = len(text) - len(text.lstrip())
+    if start >= len(text):
+        return len(text)
+    idx = start
+    length = len(text)
+    while idx < length:
+        ch = text[idx]
+        if ch == "\n":
+            idx += 1
+            break
+        if ch in _SENTENCE_END:
+            idx += 1
+            while idx < length and text[idx] in _SENTENCE_END:
+                idx += 1
+            break
+        idx += 1
+    while idx < length and text[idx] in " \t\r\n":
+        idx += 1
+    return idx
+
+
+def _tail_clause_starts(tail, *, min_offset=0):
+    """Return candidate clause start offsets within ``tail[min_offset:]``."""
+    stripped = tail.rstrip()
+    if min_offset >= len(stripped):
+        return ()
+    first_non_ws = min_offset + (len(tail[min_offset:]) - len(tail[min_offset:].lstrip()))
+    if first_non_ws >= len(stripped):
+        return ()
+    candidates = [first_non_ws]
+    for index in range(first_non_ws, len(stripped)):
+        char = stripped[index]
+        if char == "\n" or char in _SENTENCE_END:
+            next_pos = index + 1
+            while next_pos < len(stripped) and stripped[next_pos] in " \t\r\n":
+                next_pos += 1
+            if next_pos < len(stripped) and next_pos not in candidates:
+                candidates.append(next_pos)
+    return tuple(candidates)
+
+
+def _match_preceding_and_following_translation(body_before, lead_prose, *, prev_was_following_translation=False):
+    """Match a preceding Chinese clause in ``body_before`` with the leading translation in ``lead_prose``.
+
+    Returns ``(body_cut, following_consumed, drop_token_at)`` or ``None``.
+    """
+    if not body_before or not lead_prose:
+        return None
+    lead_tokens = control_token_ranges(lead_prose)
+    segment_lead = lead_prose[:lead_tokens[0][0]] if lead_tokens else lead_prose
+    if not segment_lead.strip() or _has_paired_mark(segment_lead):
+        return None
+    pref_ends = _leading_translation_candidates(segment_lead)
+    if not pref_ends:
+        return None
+
+    code_floor = _after_last_code_run(body_before)
+    tokens = control_token_ranges(body_before)
+    regions = []
+    seg_start = max(code_floor, tokens[-1][1] if tokens else 0)
+    tail = body_before[seg_start:]
+    if tail.strip():
+        min_off = _first_clause_end(tail) if (prev_was_following_translation and not tokens and code_floor == 0) else 0
+        regions.append((seg_start, len(body_before), min_off, None))
+    elif tokens and tokens[-1][0] > code_floor:
+        # Handle ``中文。<pc_seg/><pc_tts>foreign</pc_tts>中文。`` where a lone
+        # segment marker sits right between the preceding copy and the tag.
+        prev_start = max(code_floor, tokens[-2][1] if len(tokens) >= 2 else 0)
+        prev_end = tokens[-1][0]
+        prev_tail = body_before[prev_start:prev_end]
+        if prev_tail.strip():
+            min_off = (_first_clause_end(prev_tail)
+                       if (prev_was_following_translation and len(tokens) == 1 and code_floor == 0) else 0)
+            regions.append((prev_start, prev_end, min_off, tokens[-1][0]))
+
+    best = None
+    for reg_start, reg_end, min_off, drop_token_at in regions:
+        region = body_before[reg_start:reg_end]
+        if _has_paired_mark(region):
+            continue
+        stripped = region.rstrip()
+        starts = _tail_clause_starts(region, min_offset=min_off)
+        for pos in reversed(starts):
+            clause = stripped[pos:]
+            if not _meaning_of(clause):
+                continue
+            for pref_end in pref_ends:
+                candidate = segment_lead[:pref_end]
+                score = _translations_match(clause, candidate)
+                if not score:
+                    continue
+                key = (score, len(_alnum_cjk(clause)), pref_end)
+                if best is None or key > best[0]:
+                    best = (key, reg_start + pos, pref_end, drop_token_at)
+    if best is None:
+        return None
+    _, body_cut, pref_end, drop_token_at = best
+    return body_cut, pref_end, drop_token_at
+
+
+def _preceding_chinese_anchor(body_before, speech, *, prev_was_following_translation=False):
+    """Locate the start offset of unclaimed Chinese prose in ``body_before`` for a bare foreign tag."""
+    if not body_before or detected_speech_language(speech) not in {"ja", "en"}:
+        return None
+    code_floor = _after_last_code_run(body_before)
+    tokens = control_token_ranges(body_before)
+    seg_start = max(code_floor, tokens[-1][1] if tokens else 0)
+    tail = body_before[seg_start:]
+    if not tail.strip() or _has_paired_mark(tail):
+        return None
+    min_off = 0
+    if prev_was_following_translation and not tokens and code_floor == 0:
+        newline = tail.find("\n")
+        if newline < 0:
+            return None
+        min_off = newline + 1
+    unclaimed = tail[min_off:]
+    if not unclaimed.strip() or has_non_spoken_structure(unclaimed):
+        return None
+    if not _has_chinese_translation(unclaimed, speech=speech):
+        return None
+    lead_ws = len(unclaimed) - len(unclaimed.lstrip())
+    return seg_start + min_off + lead_ws
 
 
 def _preceding_restatement_start(body_before, speech):
@@ -788,20 +1331,14 @@ def _preceding_restatement_start(body_before, speech):
     inside = _statement_words(_wording(speech)[0])
     if not inside:
         return None
+    code_floor = _after_last_code_run(body_before)
     tokens = control_token_ranges(body_before)
-    segment_start = tokens[-1][1] if tokens else 0
+    segment_start = max(code_floor, tokens[-1][1] if tokens else 0)
     tail = body_before[segment_start:]
     if not tail.strip() or _has_paired_mark(tail):
         return None
     stripped = tail.rstrip()
-    candidates = [0]
-    for index, char in enumerate(stripped):
-        if char == "\n" or char in _SENTENCE_END:
-            next_pos = index + 1
-            while next_pos < len(stripped) and stripped[next_pos] in " \t":
-                next_pos += 1
-            if next_pos < len(stripped):
-                candidates.append(next_pos)
+    candidates = _tail_clause_starts(tail)
     for pos in reversed(candidates):
         clause = stripped[pos:]
         if not _meaning_of(clause):
@@ -827,39 +1364,97 @@ def separate_spoken(text, policy, *, singsing=False):
     """
     if policy is None or not policy.uses_model_tags:
         return strip_voice_markup(text, singsing=singsing), ()
+    # 分段之前先剥掉整轮说明（含独占行）：有说明与没说明的分段结果必须一致。
+    text = strip_turn_instructions(text)
     translate = policy.language != "zh" and policy.foreign_text_mode == "translation"
+    bilingual = policy.language != "zh" and policy.foreign_text_mode == "bilingual"
+    full_scope = policy.conversion_scope == "full"
     matches = _voice_matches(mask_markdown_code(text))
-    if matches and not translate:
-        rebound = _rebind_trailing_voice_appendix(text, matches, singsing=singsing)
+    if matches:
+        rebound = _rebind_trailing_voice_appendix(
+            text, matches, singsing=singsing, translate=translate, full_scope=full_scope,
+        )
         if rebound is not None:
             text = rebound
             matches = _voice_matches(mask_markdown_code(text))
     visible, spoken, cursor = _VisibleText(), [], 0
+    prev_was_following_translation = False
     for index, match in enumerate(matches):
         body_before = _body_text(text[cursor:match.start()], singsing=singsing)
         raw_speech = _voice_payload(text, match, singsing=singsing)
         speech = raw_speech.strip()
+        tag_cue = extract_voice_delivery_cue(match.group("attrs"))
+        if speech and not tag_cue.is_default:
+            speech = AuthoredSpeech(speech, lang=tag_cue.lang, cue=tag_cue)
         end = matches[index + 1].start() if index + 1 < len(matches) else len(text)
         following = text[match.end():end]
         first_run = next(markdown_code_runs(following), (False, ""))
         lead_prose = first_run[1] if not first_run[0] else ""
-        is_translated = translate and _has_chinese_translation(lead_prose)
-        if speech and not is_translated:
-            cut = _preceding_restatement_start(body_before, speech)
-            if cut is not None:
-                body_before = body_before[:cut]
+        lead_tokens = control_token_ranges(lead_prose)
+        lead_segment = lead_prose[:lead_tokens[0][0]] if lead_tokens else lead_prose
+        is_translated = translate and _has_chinese_translation(lead_prose, speech=speech)
+        if is_translated:
+            dup = (_match_preceding_and_following_translation(
+                body_before, lead_prose, prev_was_following_translation=prev_was_following_translation,
+            ) if speech else None)
+            if dup is not None:
+                body_cut, consumed, drop_token_at = dup
+                if drop_token_at is not None:
+                    body_before = body_before[:drop_token_at]
+                remaining_after = following[consumed:]
+                if not remaining_after.strip() or remaining_after.startswith(("\n", "\r")):
+                    body_before = body_before.rstrip("\r\n")
+                visible_start = visible.length
+                visible.add(body_before)
+                if speech:
+                    spoken.append((visible_start + min(body_cut, max(len(body_before) - 1, 0)), speech))
+                cursor = match.end() + consumed
+                prev_was_following_translation = False
+                continue
+            visible.add(body_before)
+            if speech:
+                spoken.append((visible.length, speech))
+            cursor = match.end()
+            prev_was_following_translation = True
+            continue
+
+        if translate and full_scope and speech and _is_boundary_only(lead_segment):
+            anchor = _preceding_chinese_anchor(
+                body_before, speech, prev_was_following_translation=prev_was_following_translation,
+            )
+            if anchor is not None:
+                if not following.strip() or following.startswith(("\n", "\r")):
+                    body_before = body_before.rstrip("\r\n")
+                visible_start = visible.length
+                visible.add(body_before)
+                spoken.append((visible_start + min(anchor, max(len(body_before) - 1, 0)), speech))
+                cursor = match.end()
+                prev_was_following_translation = False
+                continue
+
+        if speech:
+            if bilingual and _has_chinese_translation(lead_prose, speech=speech):
+                dup = _match_preceding_and_following_translation(
+                    body_before, lead_prose, prev_was_following_translation=prev_was_following_translation,
+                )
+                if dup is not None:
+                    body_cut, _, _ = dup
+                    body_before = body_before[:body_cut]
+                    if not body_before.strip():
+                        body_before = ""
+            else:
+                cut = _preceding_restatement_start(body_before, speech)
+                if cut is not None:
+                    body_before = body_before[:cut]
         visible.add(body_before)
         if speech:
             spoken.append((visible.length, speech))
-        if is_translated:
-            visible.add(_body_text(following, singsing=singsing))
-        else:
-            visible.add(_visible_wrapped_speech(raw_speech))
-            # A statement said again right after its wrapper is shown once; the
-            # wrapper is the copy kept because it is the one being voiced.
-            repeated = _restatement(speech, lead_prose, text[match.end():]) if lead_prose else 0
-            visible.add(_body_text(following[repeated:], singsing=singsing))
-        cursor = end
+        visible.add(_visible_wrapped_speech(raw_speech))
+        # A statement said again right after its wrapper is shown once; the
+        # wrapper is the copy kept because it is the one being voiced.
+        repeated = _restatement(speech, lead_prose, text[match.end():]) if lead_prose else 0
+        cursor = match.end() + repeated
+        prev_was_following_translation = bool(bilingual and _has_chinese_translation(lead_prose, speech=speech))
     visible.add(_body_text(text[cursor:], singsing=singsing))
     return "".join(visible.parts), tuple(spoken)
 
@@ -979,6 +1574,14 @@ def _part_offsets(visible, parts):
     return tuple(starts)
 
 
+def _join_authored(items):
+    joined = "\n".join(items)
+    if not joined:
+        return ""
+    merged = merge_voice_delivery_cues(items)
+    return wrap_authored_speech(joined, cue=merged)
+
+
 def speech_candidates(visible, parts, spans, policy):
     """Map authored speech to the visible segments that carry it.
 
@@ -993,7 +1596,7 @@ def speech_candidates(visible, parts, spans, policy):
     for offset, speech in spans:
         index = max((i for i, start in enumerate(starts) if start <= offset), default=0)
         buckets[min(index, len(parts) - 1)].append(speech)
-    return tuple("\n".join(bucket) for bucket in buckets)
+    return tuple(_join_authored(bucket) for bucket in buckets)
 
 
 def speech_decisions(visible, parts, spans, policy, *, candidates=None):
@@ -1023,15 +1626,26 @@ def planned_speech(visible, parts, spans, policy):
     return tuple(speech for speech, _ in speech_decisions(visible, parts, spans, policy))
 
 
-def eligible(policy, *, input_text, kind, batch_id, primary_mention=False, allow_singing=False):
+def eligible(policy, *, input_text, kind, batch_id, primary_mention=False, allow_singing=False,
+             turn_intent_bundle=None):
+    bundle = coerce_turn_intent_bundle(turn_intent_bundle)
+    if (bundle is not None and bundle.is_laya_bundle
+            and bundle.has_head("media_request") and bundle.media_request == "text_only"):
+        return False
     primary_trigger = (primary_mention and policy.primary_mention_probability > 0
         and any(word in input_text.casefold() for word in policy.primary_mention_words()))
     if policy.trigger_mode == "request" and not primary_trigger:
-        keywords = policy.keywords() or ("语音", "说给我听", "念给我听", "读给我听", "voice", "tts")
-        singing_request = (allow_singing and not _NEGATED_SINGING.search(input_text)
-                           and _SINGING_REQUEST.search(input_text.strip()))
-        if not singing_request and not any(word in input_text.casefold() for word in keywords):
-            return False
+        if bundle is not None and bundle.is_laya_bundle and bundle.has_head("media_request"):
+            voice_requested = bundle.media_request == "voice"
+            singing_requested = allow_singing and bundle.media_request == "voice_sing"
+            if not (voice_requested or singing_requested):
+                return False
+        else:
+            keywords = policy.keywords() or ("语音", "说给我听", "念给我听", "读给我听", "voice", "tts")
+            singing_request = (allow_singing and not _NEGATED_SINGING.search(input_text)
+                               and _SINGING_REQUEST.search(input_text.strip()))
+            if not singing_request and not any(word in input_text.casefold() for word in keywords):
+                return False
     chance = max(policy.chance(kind), policy.primary_mention_probability) if primary_trigger else policy.chance(kind)
     return chance >= 1 or chance > 0 and int(digest(batch_id)[:12], 16) / 0xFFFFFFFFFFFF < chance
 
@@ -1052,7 +1666,8 @@ def estimate_speech_seconds(text):
     """Estimate synthesized audio duration in seconds, weighting whispers and pauses."""
     if not isinstance(text, str) or not text.strip():
         return 0.0
-    slow = bool(_SLOW_SPEECH_CUES.search(text))
+    cue = speech_delivery_cue(text)
+    slow = bool(_SLOW_SPEECH_CUES.search(text)) or cue.is_asmr or cue.pace == "slow" or cue.closeness == "whisper"
     spoken = visible_speech(text)
     cjk_count = len(_CJK_SPEECH_CHAR.findall(spoken))
     latin_words = len(_LATIN_SPEECH_WORD.findall(spoken))
@@ -1065,8 +1680,9 @@ def estimate_speech_seconds(text):
 
 def speech_chunks(text, maximum, *, max_estimated_seconds=None, _depth=0):
     """Split at spoken pauses while keeping performance directions intact."""
+    explicit_cue = speech_delivery_cue(text) if isinstance(text, str) else DEFAULT_VOICE_DELIVERY_CUE
     chunks = []
-    source = text.strip()
+    source = strip_turn_instructions(text).strip()
     remaining = visible_speech(source)
     if not source:
         return ()
@@ -1086,7 +1702,7 @@ def speech_chunks(text, maximum, *, max_estimated_seconds=None, _depth=0):
             remaining = tail.lstrip()
         if remaining:
             chunks.append(slice_speech(source, start, start + len(remaining)).strip())
-    chunks = [chunk for chunk in chunks if chunk]
+    chunks = [wrap_authored_speech(chunk, cue=explicit_cue) for chunk in chunks if chunk]
     if max_estimated_seconds is None or max_estimated_seconds <= 0 or _depth >= 4:
         return tuple(chunks)
     bounded = []

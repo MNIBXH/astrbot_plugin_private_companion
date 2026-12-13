@@ -33,8 +33,8 @@ def variation_for(owner, local_day: date, maximum_minutes: int) -> int:
 
 def bedtime_at(owner, local_day: date, timezone_id: str, local_time: time, maximum_minutes: int) -> datetime:
     offset = variation_for(owner, local_day, maximum_minutes)
-    local = datetime.combine(local_day, local_time) + timedelta(minutes=offset)
-    return local.replace(tzinfo=ZoneInfo(timezone_id)).astimezone(timezone.utc)
+    base_utc = datetime.combine(local_day, local_time, tzinfo=ZoneInfo(timezone_id)).astimezone(timezone.utc)
+    return base_utc + timedelta(minutes=offset)
 
 
 def next_bedtime_occurrence(
@@ -84,16 +84,20 @@ def sleep_due_window_expired(now: datetime, next_sleep: datetime, *, window_minu
 def project_sleep_occurrence(body_clock, context, owner, settings: dict, now: datetime) -> tuple[date, datetime]:
     """Project the active or next night sleep occurrence, shared by runtime and status reads.
 
-    Restart recovery is bounded to the configured ``sleep_window_minutes`` (strictly
-    shorter than ``sleep_due_grace_minutes``), while night-sleep coverage recognizes
-    catch-up manual night sleeps across the full grace horizon.
+    Restart and timezone-switch recovery scans back across ``sleep_due_grace_minutes``
+    (matching the grace horizon used by ``sleep_due_window_expired`` and
+    ``night_sleep_covered``) so a brief outage or timezone switch past
+    ``sleep_window_minutes`` catches up tonight's sleep instead of skipping 39+ hours.
     """
     timezone_id = settings["sleep_timezone"]
     bedtime = time.fromisoformat(settings["sleep_time"])
     variation = settings["sleep_variation_minutes"]
     window_minutes = settings["sleep_window_minutes"]
     sleep_minutes = settings["sleep_minutes"]
-    window = timedelta(minutes=window_minutes)
+    grace_minutes = sleep_due_grace_minutes(
+        window_minutes=window_minutes, sleep_minutes=sleep_minutes
+    )
+    window = timedelta(minutes=grace_minutes)
     schedule_day, due = next_bedtime_occurrence(now - window, owner, timezone_id, bedtime, variation)
     request_id = "daily-sleep-" + schedule_day.isoformat()
     covered = body_clock.night_sleep_covered(
@@ -125,15 +129,25 @@ def sleep_schedule_summary(settings: dict | None) -> dict | None:
     except ValueError:
         return None
     start_minutes = parsed.hour * 60 + parsed.minute
-    wake_minutes = (start_minutes + max(1, min(1440, sleep_minutes))) % (24 * 60)
+    duration = max(1, min(1440, sleep_minutes))
+    wake_minutes = (start_minutes + duration) % (24 * 60)
     expected_wake = f"{wake_minutes // 60:02d}:{wake_minutes % 60:02d}"
-    return {
+    summary = {
         "enabled": bool(settings.get("sleep_enabled", False)),
         "sleep_time": sleep_time,
         "timezone": sleep_timezone,
         "duration_minutes": sleep_minutes,
         "expected_wake_time": expected_wake,
     }
+    raw_variation = settings.get("sleep_variation_minutes")
+    if type(raw_variation) is int and raw_variation > 0:
+        variation = min(120, raw_variation)
+        latest_wake_minutes = (wake_minutes + variation) % (24 * 60)
+        summary["variation_minutes"] = variation
+        summary["latest_expected_wake_time"] = (
+            f"{latest_wake_minutes // 60:02d}:{latest_wake_minutes % 60:02d}"
+        )
+    return summary
 
 
 def sleep_rhythm(now: datetime, next_sleep_at: datetime | None, body_sleep: dict | None) -> dict:

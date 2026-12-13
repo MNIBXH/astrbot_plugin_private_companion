@@ -78,8 +78,8 @@ function fixture(nai = null, album = {}) {
         if (endpoint === "image-materials/album/open-folder") return {
           path: "C:\\data\\media\\generated-album\\role-a",
           opened: true,
-          synced_count: 1,
-          total_count: 1,
+          synced_count: body.sync === false ? 0 : 1,
+          total_count: body.sync === false ? null : 1,
         };
         throw new Error(`unexpected request: ${method} ${endpoint}`);
       },
@@ -205,7 +205,58 @@ test("NAI direct mode keeps unsupported edit controls disabled", async () => {
   const html = state.single.get("#outputNaiWorkspace").innerHTML;
   assert.match(html, /data-output-nai-operation="edit" disabled/);
   assert.doesNotMatch(html, /data-output-nai-operation="generate" disabled/);
+  assert.match(html, /data-output-nai-multi-char="unavailable"/);
+  assert.match(html, /多角色分槽：未就绪（仅官方协议 V4\.5\/V5 可用）/);
   state.page.unmount();
+});
+
+test("NAI multi-char status chip shows ready state for supports_multi_char or characters_supported", async () => {
+  const readyState = fixture({
+    installed: true,
+    available: true,
+    call_mode: "openai",
+    api_profile: "starbridge",
+    default_model: "nai-diffusion-4-5-full",
+    operations: ["generate", "edit"],
+    supports_multi_char: true,
+  });
+  readyState.page.mount(readyState.root);
+  await new Promise(resolve => setImmediate(resolve));
+  const readyHtml = readyState.single.get("#outputNaiWorkspace").innerHTML;
+  assert.match(readyHtml, /class="output-status-chip is-ready" data-output-nai-multi-char="ready"/);
+  assert.match(readyHtml, /多角色分槽：已就绪（V4\.5\/V5 官方协议）/);
+  readyState.page.unmount();
+
+  const compatReadyState = fixture({
+    installed: true,
+    available: true,
+    call_mode: "openai",
+    default_model: "nai-diffusion-5-full",
+    operations: ["generate", "edit"],
+    characters_supported: true,
+  });
+  compatReadyState.page.mount(compatReadyState.root);
+  await new Promise(resolve => setImmediate(resolve));
+  const compatHtml = compatReadyState.single.get("#outputNaiWorkspace").innerHTML;
+  assert.match(compatHtml, /class="output-status-chip is-ready" data-output-nai-multi-char="ready"/);
+  assert.match(compatHtml, /多角色分槽：已就绪（V4\.5\/V5 官方协议）/);
+  compatReadyState.page.unmount();
+
+  const v3State = fixture({
+    installed: true,
+    available: true,
+    call_mode: "openai",
+    default_model: "nai-diffusion-3",
+    operations: ["generate", "edit"],
+    supports_multi_char: false,
+    characters_supported: false,
+  });
+  v3State.page.mount(v3State.root);
+  await new Promise(resolve => setImmediate(resolve));
+  const v3Html = v3State.single.get("#outputNaiWorkspace").innerHTML;
+  assert.match(v3Html, /class="output-status-chip" data-output-nai-multi-char="unavailable"/);
+  assert.match(v3Html, /多角色分槽：未就绪（仅官方协议 V4\.5\/V5 可用）/);
+  v3State.page.unmount();
 });
 
 test("an uninstalled NAI plugin has no configuration controls or dead links", async () => {
@@ -313,15 +364,16 @@ test("output page renders the generated image gallery and opens a preview", asyn
   state.page.unmount();
 });
 
-test("gallery supports selection, export, delete and open-folder actions", async () => {
+test("gallery supports selection, export, hide and open-folder actions", async () => {
   const state = fixture();
   state.page.mount(state.root);
   await new Promise(resolve => setImmediate(resolve));
 
   const gallery = state.single.get("#outputAlbumWorkspace");
   assert.match(gallery.innerHTML, /导出选中/);
-  assert.match(gallery.innerHTML, /删除选中/);
+  assert.match(gallery.innerHTML, /隐藏选中/);
   assert.match(gallery.innerHTML, /打开图库目录/);
+  assert.match(gallery.innerHTML, /同步副本并打开/);
   assert.doesNotMatch(gallery.innerHTML, /打开数据目录/);
   assert.doesNotMatch(gallery.innerHTML, /data-output-native-action="album-refresh"/);
 
@@ -338,19 +390,29 @@ test("gallery supports selection, export, delete and open-folder actions", async
   assert.ok(state.requests.some(request => request.method === "POST" &&
     request.endpoint === "image-materials/album/hide"));
   assert.doesNotMatch(gallery.innerHTML, /output-album-card/);
+  assert.match(gallery.innerHTML, /图库暂无可显示的图片/);
+  assert.match(gallery.innerHTML, /已在图库隐藏 1 张图片/);
+  assert.match(gallery.innerHTML, /打开图库目录/);
+  assert.doesNotMatch(gallery.innerHTML, /同步副本并打开/);
+  assert.equal(state.single.get(".output-image-status span").textContent, "暂无可预览的图片");
 
   state.clickAction("album-open-folder");
   await new Promise(resolve => setImmediate(resolve));
-  assert.ok(state.requests.some(request => request.method === "POST" &&
-    request.endpoint === "image-materials/album/open-folder"));
-  assert.match(gallery.innerHTML, /已打开产出图库目录（已同步 1 张，共 1 张）：C:\\data\\media\\generated-album\\role-a/);
+  const open = state.requests.find(request => request.method === "POST" &&
+    request.endpoint === "image-materials/album/open-folder");
+  assert.equal(open?.body.sync, false);
+  assert.match(gallery.innerHTML, /已打开产出图库目录 C:\\data\\media\\generated-album\\role-a/);
   state.page.unmount();
 });
 
-test("album delete waits for the page dialog and refuses a stale role", async () => {
+test("album hide explains disk use, waits for confirmation and refuses a stale role", async () => {
   let answer;
   const state = fixture(null, {confirm: options => {
     assert.equal(options.danger, true);
+    assert.equal(options.title, "隐藏图库图片");
+    assert.equal(options.confirmText, "隐藏");
+    assert.match(options.message, /从当前图库隐藏选中的 1 张图片/);
+    assert.match(options.message, /磁盘空间为 0 字节/);
     return new Promise(resolve => {answer = resolve;});
   }});
   state.page.mount(state.root);
@@ -368,15 +430,73 @@ test("album delete waits for the page dialog and refuses a stale role", async ()
   state.page.unmount();
 });
 
-test("open-folder notice reports existing count without sync noise and maps album folder errors", async () => {
+test("album copy cleanup previews disk use and applies only the confirmed selection", async () => {
+  let answer;
+  const state = fixture(null, {
+    confirm: options => {
+      assert.equal(options.danger, true);
+      assert.match(options.message, /1 个与原图内容一致的本机副本（约 2.0 KB）/);
+      return new Promise(resolve => {answer = resolve;});
+    },
+    request: async (method, endpoint, body) => {
+      if (method === "GET" && endpoint === "image-materials/album") {
+        return {items: [{image_id: "img-1", thumbnail: "data:image/png;base64,AAA",
+          created_at: "2026-10-12T04:05:00Z"}], next_cursor: null};
+      }
+      assert.equal(method, "POST");
+      assert.equal(body.image_ids.join(","), "img-1");
+      if (endpoint.endsWith("/copies/preview")) {
+        return {remove_count: 1, remove_bytes: 2048, confirmation_token: "preview-1"};
+      }
+      assert.equal(endpoint, "image-materials/album/copies/cleanup");
+      assert.equal(body.confirmation_token, "preview-1");
+      return {removed_count: 1, removed_bytes: 2048, missed_count: 0};
+    },
+  });
+  state.page.mount(state.root);
+  await settleAlbum();
+  const start = async () => {
+    state.toggleAlbum("img-1");
+    state.clickAction("album-cleanup-copies");
+    await settleAlbum();
+  };
+  const cleanups = () => state.requests.filter(request => request.endpoint.endsWith("/copies/cleanup"));
+
+  await start();
+  assert.equal(cleanups().length, 0);
+  answer(false);
+  await settleAlbum();
+  assert.equal(cleanups().length, 0);
+
+  await start();
+  state.toggleAlbum("img-1", false);
+  answer(true);
+  await settleAlbum();
+  assert.equal(cleanups().length, 0);
+
+  await start();
+  answer(true);
+  await settleAlbum();
+  assert.equal(cleanups().length, 1);
+  const markup = state.single.get("#outputAlbumWorkspace").innerHTML;
+  assert.match(markup, /已回收 1 个图库副本（2.0 KB）/);
+  assert.match(markup, /output-album-card/);
+  state.page.unmount();
+});
+
+test("only explicit folder sync reports copy counts and both actions map folder errors", async () => {
   let mode = "already-synced";
   const state = fixture(null, {
-    request: async (method, endpoint) => {
+    request: async (method, endpoint, body) => {
       if (method === "GET" && endpoint === "image-materials/album") {
         return {items: [{image_id: "img-1", thumbnail: "data:image/png;base64,AAA", width: 512, height: 512,
           created_at: "2026-10-12T04:05:00Z", action: "image.generate"}], next_cursor: null};
       }
       if (method === "POST" && endpoint === "image-materials/album/open-folder") {
+        assert.equal(body.sync, ["already-synced", "headless"].includes(mode) ? undefined : false);
+        if (mode === "older-host") {
+          throw Object.assign(new Error("unexpected or missing fields"), {code: "image_material_request_invalid"});
+        }
         if (mode === "already-synced") {
           return {path: "C:\\data\\media\\generated-album\\role-a", opened: true, synced_count: 0, total_count: 3};
         }
@@ -406,13 +526,13 @@ test("open-folder notice reports existing count without sync noise and maps albu
   state.page.mount(state.root);
   await new Promise(resolve => setImmediate(resolve));
 
-  state.clickAction("album-open-folder");
+  state.clickAction("album-sync-folder");
   await new Promise(resolve => setImmediate(resolve));
   const gallery = state.single.get("#outputAlbumWorkspace");
-  assert.match(gallery.innerHTML, /已打开产出图库目录（共 3 张）：C:\\data\\media\\generated-album\\role-a/);
+  assert.match(gallery.innerHTML, /已打开产出图库目录（共 3 张可同步） C:\\data\\media\\generated-album\\role-a/);
 
   mode = "headless";
-  state.clickAction("album-open-folder");
+  state.clickAction("album-sync-folder");
   await new Promise(resolve => setImmediate(resolve));
   assert.match(gallery.innerHTML, /无桌面\/服务器环境/);
   assert.match(gallery.innerHTML, /已同步 2 张，共 5 张/);
@@ -423,12 +543,20 @@ test("open-folder notice reports existing count without sync noise and maps albu
   state.clickAction("album-open-folder");
   await new Promise(resolve => setImmediate(resolve));
   assert.match(gallery.innerHTML, /非交互桌面\/后台服务/);
+  assert.doesNotMatch(gallery.innerHTML, /图库副本已同步/);
   assert.match(gallery.innerHTML, /C:\\data\\media\\generated-album\\role-a/);
 
   mode = "error";
   state.clickAction("album-open-folder");
   await new Promise(resolve => setImmediate(resolve));
   assert.match(gallery.innerHTML, /无法打开产出图库目录，请检查运行环境权限。/);
+
+  mode = "older-host";
+  state.clickAction("album-open-folder");
+  await settleAlbum();
+  assert.match(gallery.innerHTML, /请重载陪伴插件后使用「打开图库目录」/);
+  const opens = state.requests.filter(request => request.endpoint.endsWith("/open-folder"));
+  assert.deepEqual(opens.map(request => request.body.sync), [undefined, undefined, false, false, false]);
   state.page.unmount();
 });
 
@@ -505,7 +633,7 @@ test("role gallery preserves the failed account selection after a partial hide",
   s.toggleAlbum("qq-image");s.toggleAlbum("wx-new");s.failAction("/hide");
   s.clickAction("album-hide");await settleAlbum();
   let html=s.single.get("#outputAlbumWorkspace").innerHTML;
-  assert.match(html,/wx-new/);assert.doesNotMatch(html,/qq-image/);assert.match(html,/部分删除未确认/);
+  assert.match(html,/wx-new/);assert.doesNotMatch(html,/qq-image/);assert.match(html,/部分隐藏未确认/);
   assert.match(html,/已选 <b>1<\/b> 张/);
   s.recover();s.clickAction("album-hide");await settleAlbum();
   assert.equal(s.requests.filter(r=>r.endpoint==="image-materials/album/hide").length,1);
@@ -970,4 +1098,990 @@ test("Switching album filter clears hidden selection so bulk actions cannot affe
     "bulk actions must not touch images hidden by the active filter",
   );
   s.page.unmount();
+});
+
+test("Album origin filter chips query backend origin_kind & group origin_scope_id and render badges", async () => {
+  const allItems = [
+    {
+      image_id: "img-priv-1",
+      thumbnail: "data:image/png;base64,PRIV",
+      width: 512,
+      height: 512,
+      created_at: "2026-11-28T03:00:00Z",
+      action: "image.generate",
+      origin_kind: "private",
+      origin_scope_id: "peer-1",
+    },
+    {
+      image_id: "img-grp-1",
+      thumbnail: "data:image/png;base64,GRP1",
+      width: 512,
+      height: 512,
+      created_at: "2026-11-28T02:00:00Z",
+      action: "image.generate",
+      origin_kind: "group",
+      origin_scope_id: "group-101",
+    },
+    {
+      image_id: "img-grp-2",
+      thumbnail: "data:image/png;base64,GRP2",
+      width: 512,
+      height: 512,
+      created_at: "2026-11-28T01:30:00Z",
+      action: "image.edit",
+      origin_kind: "group",
+      origin_scope_id: "group-202",
+    },
+    {
+      image_id: "img-qzone-1",
+      thumbnail: "data:image/png;base64,QZ",
+      width: 512,
+      height: 512,
+      created_at: "2026-11-28T01:00:00Z",
+      action: "qzone.life_image",
+      origin_kind: "qzone",
+      origin_scope_id: "",
+    },
+  ];
+  const s = fixture(null, {
+    targets: [
+      {scope_kind: "group", group_id: "group-101", display_name: "测试群一号"},
+      {scope_kind: "group", group_id: "group-202", display_name: "测试群二号"},
+    ],
+    request(method, endpoint, body) {
+      if (endpoint === "image-materials/album") {
+        let items = allItems;
+        if (body?.origin_kind) items = items.filter(item => item.origin_kind === body.origin_kind);
+        if (body?.origin_scope_id) items = items.filter(item => item.origin_scope_id === body.origin_scope_id);
+        return {items, next_cursor: null, total: items.length};
+      }
+      throw new Error(`unexpected ${method} ${endpoint}`);
+    },
+  });
+
+  const settle = async () => {
+    await new Promise(resolve => setImmediate(resolve));
+    await new Promise(resolve => setImmediate(resolve));
+  };
+
+  s.page.mount(s.root);
+  await settle();
+  const ws = s.single.get("#outputAlbumWorkspace");
+  assert.match(ws.innerHTML, /aria-label="按来源筛选"/);
+  assert.match(ws.innerHTML, /output-album-card-badge is-group">群聊</);
+  assert.match(ws.innerHTML, /output-album-card-badge is-qzone">QQ空间</);
+
+  // Switch to group origin -> queries origin_kind="group" and renders per-group scope chips.
+  s.clickAction("album-origin", {outputAlbumOrigin: "group"});
+  await settle();
+  const groupReq = s.requests.filter(r => r.endpoint === "image-materials/album").at(-1);
+  assert.equal(groupReq.body.origin_kind, "group");
+  assert.equal(groupReq.body.origin_scope_id, undefined);
+  assert.match(ws.innerHTML, /aria-label="按群聊筛选"/);
+  assert.match(ws.innerHTML, /测试群一号/);
+  assert.match(ws.innerHTML, /测试群二号/);
+
+  // Filter to a specific group scope -> queries origin_kind="group" & origin_scope_id="group-101".
+  s.clickAction("album-origin-scope", {outputAlbumScope: "group-101"});
+  await settle();
+  const scopeReq = s.requests.filter(r => r.endpoint === "image-materials/album").at(-1);
+  assert.equal(scopeReq.body.origin_kind, "group");
+  assert.equal(scopeReq.body.origin_scope_id, "group-101");
+  assert.match(ws.innerHTML, /共 <b>1<\/b> 张/);
+
+  // Switch to qzone -> clears origin_scope_id.
+  s.clickAction("album-origin", {outputAlbumOrigin: "qzone"});
+  await settle();
+  const qzoneReq = s.requests.filter(r => r.endpoint === "image-materials/album").at(-1);
+  assert.equal(qzoneReq.body.origin_kind, "qzone");
+  assert.equal(qzoneReq.body.origin_scope_id, undefined);
+  assert.match(ws.innerHTML, /空间配图/);
+
+  s.page.unmount();
+});
+
+test("Unified lightbox supports reference gallery lists, prev/next navigation, /references/image fetch, and edit callback", async () => {
+  const edited = [];
+  const s = fixture(null, {
+    request(method, endpoint, body) {
+      if (endpoint === "image-materials/album") return {items: [], next_cursor: null, total: 0};
+      if (endpoint === "image-materials/references/image") {
+        return {
+          asset_id: body.asset_id,
+          label: body.asset_id === "ref-1" ? "居家立绘" : "雪夜大衣",
+          filename: `${body.asset_id}.png`,
+          mime_type: "image/png",
+          width: 1024,
+          height: 1536,
+          size_bytes: 230400,
+          roles: ["identity", "outfit"],
+          usage: {base_identity: true, outfit_category: "home", scenes: ["客厅"], times: ["夜晚"]},
+          data_url: "data:image/png;base64,AAAA",
+        };
+      }
+      throw new Error(`unexpected ${method} ${endpoint}`);
+    },
+  });
+  const settle = async () => {
+    await new Promise(resolve => setImmediate(resolve));
+    await new Promise(resolve => setImmediate(resolve));
+  };
+  s.page.mount(s.root);
+  await settle();
+
+  const opened = s.page.openLightboxList([
+    {
+      _kind: "reference",
+      asset_id: "ref-1",
+      _queryId: "ref-1",
+      _imageEndpoint: "image-materials/references/image",
+      _imageQueryParam: "asset_id",
+      label: "居家立绘",
+      mime_type: "image/png",
+      width: 1024,
+      height: 1536,
+      size_bytes: 230400,
+      roles: ["identity", "outfit"],
+      usage: {base_identity: true, outfit_category: "home", scenes: ["客厅"], times: ["夜晚"]},
+      thumbnail: "data:image/jpeg;base64,T1==",
+      _onEdit: id => edited.push(id),
+    },
+    {
+      _kind: "reference",
+      asset_id: "ref-2",
+      _queryId: "ref-2",
+      _imageEndpoint: "image-materials/references/image",
+      _imageQueryParam: "asset_id",
+      label: "雪夜大衣",
+      mime_type: "image/png",
+      width: 1024,
+      height: 1536,
+      size_bytes: 204800,
+      roles: ["outfit"],
+      thumbnail: "data:image/jpeg;base64,T2==",
+      _onEdit: id => edited.push(id),
+    },
+  ], 0);
+  assert.equal(opened, true);
+  await settle();
+
+  const lb = s.single.get("#outputAlbumLightbox");
+  assert.equal(lb.hidden, false);
+  assert.match(lb.innerHTML, /居家立绘/);
+  assert.match(lb.innerHTML, /1 \/ 2/);
+  assert.match(lb.innerHTML, /基础身份/);
+  assert.match(lb.innerHTML, /高清原图/);
+  assert.match(lb.innerHTML, /配置使用方式/);
+
+  s.clickAction("album-next");
+  await settle();
+  assert.match(lb.innerHTML, /雪夜大衣/);
+  assert.match(lb.innerHTML, /2 \/ 2/);
+
+  s.clickAction("album-edit-ref");
+  assert.deepEqual(edited, ["ref-2"]);
+  assert.equal(lb.hidden, true);
+
+  s.page.unmount();
+});
+
+test("Output page redesign: top-anchored 5-tab bar, 88px hero strip, embedded workbench, quota chips, and centered floating save dock", () => {
+  const appJs = fs.readFileSync(path.resolve(__dirname, "../pages/陪伴小屋/app.js"), "utf8");
+  const outputCss = fs.readFileSync(path.resolve(__dirname, "../pages/陪伴小屋/output-page.css"), "utf8");
+  const workbenchCss = fs.readFileSync(path.resolve(__dirname, "../pages/陪伴小屋/workbench.css"), "utf8");
+  const workbenchJs = fs.readFileSync(path.resolve(__dirname, "../pages/陪伴小屋/workbench-page.js"), "utf8");
+
+  // 5-tab bar sits above .output-overview (full-width, zero layout jump)
+  const fnBody = appJs.slice(appJs.indexOf("function renderOutputOriginal()"), appJs.indexOf("function mountOutputPreviewImage()"));
+  assert.ok(fnBody.indexOf('class="output-config-tabs"') < fnBody.indexOf('class="output-overview"'),
+    "output-config-tabs must be top-anchored above .output-overview");
+  assert.match(fnBody, /output-hero-strip/);
+  assert.match(fnBody, /data-output-preview-open/);
+  assert.match(fnBody, /id="outputVisualSaveDock"/);
+
+  // .wb-card--embedded beats (0,4,0) specificity and hides orphan group header
+  assert.match(workbenchCss, /\.wb-card\.wb-card--embedded:not\(\.wb-journal\):not\(\.wb-policy\)\s+\.wb-group\{/);
+  assert.match(workbenchCss, /\.wb-card\.wb-card--embedded\s+\.wb-group-header\{display:none\}/);
+  assert.match(outputCss, /\.output-page\s+#imageOutputWorkspace\s+\[data-wb-row="max_calls_per_turn"\]\.is-span-full\{grid-column:span 1\}/);
+  assert.match(outputCss, /\.output-floating-dock\{/);
+  assert.match(outputCss, /#output-panel-visual\s+\.wb-actions\{display:none\}/);
+
+  // Quota chips (∞ 不限 / 禁止 / 自定义) & image_review collapse
+  assert.match(workbenchJs, /data-wb-quota-preset="-1"/);
+  assert.match(workbenchJs, /∞ 不限/);
+  assert.doesNotMatch(workbenchJs, /wb-quota-badge/, "must not render duplicate preset pill below quota chips");
+  assert.match(workbenchJs, /data-review-collapsed="true"/);
+
+  // Quota control stacks cleanly without colliding into label; stacked help sits on row 3; local editors pair API Key + timeout cleanly
+  assert.match(outputCss, /\.wb-field:has\(\.wb-quota-control\)\s+\.wb-field-main\{grid-template-columns:minmax\(0,1fr\)/);
+  assert.match(outputCss, /\.wb-field:has\(\.wb-quota-control\)\s+\.wb-field-main>\.wb-help\{grid-column:1;grid-row:3\}/);
+  assert.match(outputCss, /\.wb-field:has\(\.wb-number\):not\(:has\(\.wb-quota-control\)\)/);
+  assert.match(outputCss, /\.output-local-editor\s+\.output-local-grid\{grid-template-columns:/);
+  assert.match(source, /http:\/\/127\.0\.0\.1:8188/);
+  assert.match(source, /http:\/\/127\.0\.0\.1:7860/);
+});
+
+test("prompt capture clear uses CompanionConfirm instead of window.confirm and guards stale roles", async () => {
+  assert.doesNotMatch(source, /\bwindow\.confirm\s*\(/, "output-page.js must not call window.confirm in sandboxed iframe");
+  let confirmCount = 0;
+  let clearCount = 0;
+  let answer = null;
+  const s = fixture(null, {
+    confirm(options) {
+      confirmCount += 1;
+      assert.equal(options.danger, true);
+      return new Promise(resolve => { answer = resolve; });
+    },
+  });
+  const baseRequest = s.root;
+  const origReq = s.page;
+  // Intercept prompt-capture endpoints via a dedicated fixture with custom request wrapper
+  const requests = [];
+  const promptWorkspace = {innerHTML: ""};
+  const listeners = new Map();
+  let scope = "role-a";
+  let clearCalled = 0;
+  let modalAnswer = null;
+  let modalOptions = null;
+  const win = {
+    CompanionConfirm(options) {
+      modalOptions = options;
+      return new Promise(resolve => { modalAnswer = resolve; });
+    },
+    CompanionProduct: {
+      scopeKey: () => scope,
+      role: () => ({role_id: scope, model_api: "model", image_material_api: "image-materials"}),
+      targets: () => [],
+      relative: v => v,
+      async request(method, endpoint, body) {
+        requests.push({method, endpoint, body});
+        if (endpoint === "model/image/prompts") {
+          return {enabled: true, retention: 40, items: clearCalled ? [] : [{id: "0123456789abcdef01234567", captured_at: "2026-11-28T01:00:00Z", backend: "online:openai", submissions: 1}]};
+        }
+        if (endpoint === "model/image/prompts/clear") {
+          clearCalled += 1;
+          return {removed: 1};
+        }
+        if (endpoint === "model/image/output") return {settings: {backend: "auto", enabled: false, endpoints: [], comfyui: {}, sd_webui: {}, operation_routes: {generate: [], edit: []}}, nai: null, revision: "r1", host_registered: false};
+        if (endpoint === "model/image/observability") return {images: {total: 0, items: []}, content: {available: false}};
+        if (endpoint === "image-materials/album") return {items: [], next_cursor: null};
+        throw new Error(`unexpected ${method} ${endpoint}`);
+      },
+    },
+    dispatchEvent() {},
+    document: {createElement: () => ({click() {}, remove() {}}), body: {appendChild() {}}},
+  };
+  const root = {
+    isConnected: true,
+    addEventListener(type, fn) { listeners.set(type, fn); },
+    removeEventListener() {},
+    contains: () => true,
+    querySelector: sel => sel === "#outputPromptCaptureWorkspace" ? promptWorkspace : null,
+    querySelectorAll: () => [],
+  };
+  vm.runInNewContext(source, {window: win, document: win.document, crypto: {randomUUID: () => "op"}, console, AbortController, Event, setTimeout, clearTimeout, Promise, Math, Date, JSON, Object, String, Array, Map, Set, Error}, {filename: "output-page.js"});
+  win.CompanionOutputPage.mount(root);
+  await new Promise(r => setImmediate(r));
+  await new Promise(r => setImmediate(r));
+  assert.match(promptWorkspace.innerHTML, /清空当前角色记录/);
+
+  // 1) Cancelling modal must not clear.
+  listeners.get("click")({target: {closest: () => ({disabled: false, dataset: {outputNativeAction: "capture-clear"}})}});
+  assert.equal(modalOptions.danger, true);
+  modalAnswer(false);
+  await new Promise(r => setImmediate(r));
+  assert.equal(clearCalled, 0);
+
+  // 2) Switching role while modal is open must not clear.
+  listeners.get("click")({target: {closest: () => ({disabled: false, dataset: {outputNativeAction: "capture-clear"}})}});
+  scope = "role-b";
+  modalAnswer(true);
+  await new Promise(r => setImmediate(r));
+  assert.equal(clearCalled, 0);
+
+  // 3) Confirming on the active role clears via POST model/image/prompts/clear.
+  scope = "role-a";
+  win.CompanionOutputPage.mount(root);
+  await new Promise(r => setImmediate(r));
+  await new Promise(r => setImmediate(r));
+  listeners.get("click")({target: {closest: () => ({disabled: false, dataset: {outputNativeAction: "capture-clear"}})}});
+  modalAnswer(true);
+  await new Promise(r => setImmediate(r));
+  await new Promise(r => setImmediate(r));
+  assert.equal(clearCalled, 1);
+  assert.ok(requests.some(r => r.method === "POST" && r.endpoint === "model/image/prompts/clear"));
+  win.CompanionOutputPage.unmount();
+  s.page.unmount();
+});
+
+test("ComfyUI append snapshot warning and cross-backend NAI weight preview warnings render cleanly", async () => {
+  const localHost = {innerHTML: ""};
+  const captureHost = {innerHTML: ""};
+  const styleField = {value: "1.2::artist:demo_artist::, soft lighting"};
+  const fixedField = {value: "clean composition"};
+  const nodes = new Map(selectors.map(selector => [selector, [{textContent: "", hidden: false, classList: {toggle() {}}}]]));
+  const single = new Map([
+    ["#outputAlbumWorkspace", {innerHTML: "", hidden: false}],
+    ["#outputAlbumLightbox", {innerHTML: "", hidden: true}],
+    ["[data-output-preview-image]", {hidden: true, src: "", alt: "", removeAttribute() {}}],
+    [".output-image-frame", {dataset: {}}],
+    [".output-image-status span", {textContent: ""}],
+    ["[data-output-native-selector]", {innerHTML: ""}],
+    ["#outputNaiWorkspace", {innerHTML: ""}],
+    ["#outputLocalWorkspace", localHost],
+    ["#outputPromptCaptureWorkspace", captureHost],
+    ["#outputObservationWorkspace", {innerHTML: ""}],
+    ['[data-wb-field="style_prompt"]', styleField],
+    ['[data-wb-field="text2img_fixed_prompt"]', fixedField],
+  ]);
+  const listeners = new Map();
+  let activeSettings = {
+    backend: "comfyui",
+    enabled: true,
+    endpoints: [],
+    operation_routes: {generate: ["comfyui"], edit: []},
+    comfyui: {
+      base_url: "http://127.0.0.1:8188",
+      timeout_seconds: 300,
+      workflows: {
+        generate: {
+          workflow: {
+            "2": {class_type: "CLIPTextEncode", inputs: {text: "0.65::artist:stale_tag::, masterpiece"}},
+          },
+          mapping: {
+            fields: {
+              positive_prompt: {node_id: "2", input_name: "text", kind: "prompt", mode: "append"},
+            },
+            output_node: "5",
+          },
+        },
+      },
+    },
+    sd_webui: {},
+  };
+  const windowObj = {
+    CompanionConfirm: async () => true,
+    CompanionProduct: {
+      scopeKey: () => "role-a",
+      role: () => ({role_id: "role-a", model_api: "model", image_material_api: "image-materials"}),
+      targets: () => [],
+      relative: v => v,
+      async request(method, endpoint, body) {
+        if (endpoint === "model/image/output") return {settings: activeSettings, nai: null, revision: "r1", host_registered: true};
+        if (endpoint === "model/image/observability") return {images: {total: 0, items: []}, content: {available: false}};
+        if (endpoint === "model/image/review/providers") return {providers: []};
+        if (endpoint === "image-materials/album") return {items: [], next_cursor: null};
+        if (endpoint === "model/image/prompts") {
+          return {
+            enabled: true,
+            retention: 40,
+            items: [{
+              id: "aaaaaaaaaaaaaaaaaaaaaaaa",
+              captured_at: "2026-10-12T04:05:00Z",
+              operation: "generate",
+              backend: "comfyui",
+              submissions: 1,
+              warning_count: 1,
+            }],
+          };
+        }
+        if (endpoint === "model/image/prompts/detail") {
+          return {
+            id: "aaaaaaaaaaaaaaaaaaaaaaaa",
+            model_prompt: "no humans, cozy desk",
+            warnings: [{code: "nai_weight_syntax_on_non_nai_backend", message: "检测到 NovelAI 权重语法（1.2::artist:demo_artist::）"}],
+            submissions: [{backend: "comfyui", boundary: "prompt_workflow", prompts: {workflow_text_inputs: {"2": {text: "0.65::artist:stale_tag::"}}}}],
+          };
+        }
+        throw new Error(`unexpected ${method} ${endpoint}`);
+      },
+    },
+    dispatchEvent() {},
+    document: {createElement: () => ({click() {}, remove() {}}), body: {appendChild() {}}},
+  };
+  const root = {
+    isConnected: true,
+    addEventListener(t, fn) { listeners.set(t, fn); },
+    removeEventListener() {},
+    contains: () => true,
+    querySelector: sel => single.get(sel) || null,
+    querySelectorAll: sel => nodes.get(sel) || [],
+  };
+  const ctx = {window: windowObj, document: windowObj.document, crypto: {randomUUID: () => "op"}, console, AbortController, Event, setTimeout, clearTimeout, Promise, Math, Date, JSON, Object, String, Array, Map, Set, Error};
+  vm.runInNewContext(source, ctx, {filename: "output-page.js"});
+
+  const settle = async () => {
+    for (let i = 0; i < 4; i++) await new Promise(resolve => setImmediate(resolve));
+  };
+  windowObj.CompanionOutputPage.mount(root);
+  await settle();
+
+  assert.match(localHost.innerHTML, /data-output-comfyui-append-warnings/);
+  assert.match(localHost.innerHTML, /generate\.positive_prompt/);
+  assert.match(localHost.innerHTML, /0\.65::artist:stale_tag::/);
+  assert.match(captureHost.innerHTML, /data-output-nai-weight-preview-warnings/);
+  assert.match(captureHost.innerHTML, /1\.2::artist:demo_artist::/);
+  assert.match(captureHost.innerHTML, /1 条诊断提示/);
+
+  listeners.get("click")?.({target: {closest: () => ({disabled: false, dataset: {outputNativeAction: "capture-open", captureId: "aaaaaaaaaaaaaaaaaaaaaaaa"}})}});
+  await settle();
+  assert.match(captureHost.innerHTML, /data-output-capture-warnings/);
+  assert.match(captureHost.innerHTML, /检测到 NovelAI 权重语法/);
+
+  // Switching to NAI-only route clears preview warning without breaking NAI workflows.
+  activeSettings = {
+    backend: "nai",
+    enabled: true,
+    endpoints: [],
+    operation_routes: {generate: ["nai"], edit: ["nai"]},
+    comfyui: {base_url: "", workflows: {}},
+    sd_webui: {},
+  };
+  windowObj.CompanionOutputPage.unmount();
+  windowObj.CompanionOutputPage.mount(root);
+  await settle();
+  assert.doesNotMatch(captureHost.innerHTML, /data-output-nai-weight-preview-warnings/);
+  assert.doesNotMatch(localHost.innerHTML, /data-output-comfyui-append-warnings/);
+
+  windowObj.CompanionOutputPage.unmount();
+});
+
+test("Reconnect with reconnected_no_ops renders neutral notice without red error box, and ComfyUI idle_unload_seconds + slot mutual-exclusion warnings work", async () => {
+  const localHost = {innerHTML: ""};
+  const noticeClasses = new Set();
+  const noticeNode = {
+    textContent: "",
+    hidden: false,
+    dataset: {},
+    classList: {
+      toggle(name, force) { if (force) noticeClasses.add(name); else noticeClasses.delete(name); },
+    },
+  };
+  const nodes = new Map(selectors.map(selector => [
+    selector,
+    [selector === "[data-output-native-notice]" ? noticeNode : {textContent: "", hidden: false, classList: {toggle() {}}}],
+  ]));
+  const single = new Map([
+    ["#outputAlbumWorkspace", {innerHTML: "", hidden: false}],
+    ["#outputAlbumLightbox", {innerHTML: "", hidden: true}],
+    ["[data-output-preview-image]", {hidden: true, src: "", alt: "", removeAttribute() {}}],
+    [".output-image-frame", {dataset: {}}],
+    [".output-image-status span", {textContent: ""}],
+    ["[data-output-native-selector]", {innerHTML: ""}],
+    ["#outputNaiWorkspace", {innerHTML: ""}],
+    ["#outputLocalWorkspace", localHost],
+    ["#outputPromptCaptureWorkspace", {innerHTML: ""}],
+    ["#outputObservationWorkspace", {innerHTML: ""}],
+  ]);
+  const listeners = new Map();
+  const savedBodies = [];
+  const activeSettings = {
+    backend: "comfyui",
+    enabled: true,
+    endpoints: [],
+    operation_routes: {generate: ["comfyui"], edit: []},
+    comfyui: {
+      base_url: "http://127.0.0.1:8188",
+      timeout_seconds: 300,
+      idle_unload_seconds: 0,
+      workflows: {
+        generate: {
+          workflow: {"1": {class_type: "LoadImage", inputs: {image: "ref.png"}}},
+          mapping: {fields: {reference_image_1: {node_id: "1", input_name: "image", kind: "image", mode: "replace"}}, output_node: "1"},
+        },
+      },
+    },
+    sd_webui: {},
+  };
+  const windowObj = {
+    CompanionConfirm: async () => true,
+    CompanionProduct: {
+      scopeKey: () => "role-a",
+      role: () => ({role_id: "role-a", model_api: "model", image_material_api: "image-materials"}),
+      targets: () => [],
+      relative: v => v,
+      async request(method, endpoint, body) {
+        if (endpoint === "model/image/output") return {settings: activeSettings, nai: null, revision: "r1", host_registered: false};
+        if (endpoint === "model/image/output/reconnect") {
+          return {
+            reconnected: true,
+            host_registered: false,
+            status: "reconnected_no_ops",
+            message: "V2 执行器已成功重连；当前尚未配置或启用可用的生图后端，请先添加模型或启用本地后端。",
+          };
+        }
+        if (endpoint === "model/image/output/save") {
+          savedBodies.push(body);
+          return {settings: body.changes, nai: null, revision: "r2", host_registered: false};
+        }
+        if (endpoint === "model/image/observability") return {images: {total: 0, items: []}, content: {available: false}};
+        if (endpoint === "model/image/review/providers") return {providers: []};
+        if (endpoint === "image-materials/album") return {items: [], next_cursor: null};
+        if (endpoint === "model/image/prompts") return {enabled: false, retention: 40, items: []};
+        throw new Error(`unexpected ${method} ${endpoint}`);
+      },
+    },
+    dispatchEvent() {},
+    document: {createElement: () => ({click() {}, remove() {}}), body: {appendChild() {}}},
+  };
+  const root = {
+    isConnected: true,
+    addEventListener(t, fn) { listeners.set(t, fn); },
+    removeEventListener() {},
+    contains: () => true,
+    querySelector: sel => single.get(sel) || null,
+    querySelectorAll: sel => nodes.get(sel) || [],
+  };
+  const ctx = {window: windowObj, document: windowObj.document, crypto: {randomUUID: () => "op"}, console, AbortController, Event, setTimeout, clearTimeout, Promise, Math, Date, JSON, Object, String, Array, Map, Set, Error};
+  vm.runInNewContext(source, ctx, {filename: "output-page.js"});
+  const settle = async () => { for (let i = 0; i < 4; i++) await new Promise(resolve => setImmediate(resolve)); };
+
+  windowObj.CompanionOutputPage.mount(root);
+  await settle();
+
+  // 1. Reconnect returns reconnected_no_ops -> neutral banner, NO is-error class.
+  listeners.get("click")?.({target: {closest: () => ({disabled: false, dataset: {outputNativeAction: "reconnect"}})}});
+  await settle();
+  assert.match(noticeNode.textContent, /尚未配置或启用可用的生图后端/);
+  assert.equal(noticeClasses.has("is-error"), false, "reconnected_no_ops must NOT render red is-error box");
+  assert.equal(noticeClasses.has("is-neutral"), true, "reconnected_no_ops must render calm is-neutral class");
+  assert.equal(noticeNode.dataset.tone, "neutral");
+
+  // 2. ComfyUI idle_unload_seconds input + slot guide + live mismatch warning render cleanly.
+  assert.match(localHost.innerHTML, /data-output-native-field="comfyui\.idle_unload_seconds"/);
+  assert.match(localHost.innerHTML, /data-output-comfyui-slot-guide/);
+  assert.match(localHost.innerHTML, /文生图槽位（generate）与改图槽位（edit \/ mask_edit）互斥提醒/);
+  assert.match(localHost.innerHTML, /data-output-comfyui-slot-warnings/);
+  assert.match(localHost.innerHTML, /generate（文生图槽位）检测到图片或蒙版输入节点/);
+
+  // 3. Out-of-bounds idle_unload_seconds (10s) is blocked client-side before save; valid 240s saves cleanly.
+  const fieldTarget = value => ({
+    type: "number",
+    value: String(value),
+    dataset: {outputNativeField: "comfyui.idle_unload_seconds"},
+    matches: sel => sel === "[data-output-native-field]",
+    closest: () => null,
+  });
+  listeners.get("change")?.({type: "change", target: fieldTarget(10)});
+  assert.match(localHost.innerHTML, /data-output-idle-unload-error/);
+  listeners.get("click")?.({target: {closest: () => ({disabled: false, dataset: {outputNativeAction: "save"}})}});
+  await settle();
+  assert.equal(savedBodies.length, 0);
+  assert.equal(noticeClasses.has("is-error"), true);
+
+  listeners.get("change")?.({type: "change", target: fieldTarget(240)});
+  assert.doesNotMatch(localHost.innerHTML, /data-output-idle-unload-error/);
+  listeners.get("click")?.({target: {closest: () => ({disabled: false, dataset: {outputNativeAction: "save"}})}});
+  await settle();
+  assert.equal(savedBodies.length, 1);
+  assert.equal(savedBodies[0].changes.comfyui.idle_unload_seconds, 240);
+
+  windowObj.CompanionOutputPage.unmount();
+});
+
+test("Work cards and preview dialog render covers cleanly, upgrade full-res over bridge, and auto-hide on error or missing cover", async () => {
+  const thumbDataUrl = "data:image/png;base64,iVBORw0KGgo=";
+  const fullDataUrl = "data:image/png;base64,R0lGODlhAQABAAAAACw=";
+  const candThumbUrl = "data:image/jpeg;base64,/9j/4AAQSkZJRg==";
+
+  function makeImageHarness(container) {
+    const imgEvents = new Map();
+    const frame = {dataset: {coverState: "loading"}, hidden: false};
+    const cardClasses = new Set(["output-work-card", "has-cover"]);
+    const card = {classList: {remove(name) { cardClasses.delete(name); }, has: name => cardClasses.has(name)}};
+    const img = {
+      src: "",
+      complete: false,
+      naturalWidth: 0,
+      addEventListener(type, fn) { imgEvents.set(type, fn); },
+      closest(sel) {
+        if (sel.includes(".output-work-cover")) return frame;
+        if (sel === ".output-work-card") return card;
+        if (sel === "[data-output-work-cover]") return container === coverHero ? coverHero : null;
+        return null;
+      },
+    };
+    return {img, frame, card, cardClasses, trigger(type) { imgEvents.get(type)?.(); }};
+  }
+
+  let cardImgHarness = null;
+  let dialogImgHarness = null;
+  const worksHost = {
+    innerHTML: "",
+    textContent: "",
+    querySelectorAll(sel) {
+      if (sel === "img[data-output-work-cover-img]" && this.innerHTML.includes("data-output-work-cover-img")) {
+        cardImgHarness = makeImageHarness(this);
+        return [cardImgHarness.img];
+      }
+      return [];
+    },
+  };
+  const coverHero = {
+    hidden: true,
+    innerHTML: "",
+    querySelectorAll(sel) {
+      if (sel === "img[data-output-work-cover-img]" && this.innerHTML.includes("data-output-work-cover-img")) {
+        dialogImgHarness = makeImageHarness(this);
+        return [dialogImgHarness.img];
+      }
+      return [];
+    },
+  };
+  const workTitle = {textContent: ""};
+  const workActions = {innerHTML: "", querySelector: () => null};
+  const workText = {
+    textContent: "",
+    children: [],
+    replaceChildren() { this.children = []; },
+    append(el) { this.children.push(el); },
+  };
+  const dialog = {
+    open: false,
+    showModal() { this.open = true; },
+    close() { this.open = false; },
+    querySelector(sel) {
+      if (sel === "[data-output-work-cover]") return coverHero;
+      if (sel === "[data-output-work-title]") return workTitle;
+      if (sel === "[data-output-work-actions]") return workActions;
+      if (sel === "[data-output-work-text]") return workText;
+      if (sel === "[data-output-work-cover] img[data-output-work-cover-img]") return dialogImgHarness?.img || null;
+      return null;
+    },
+  };
+
+  const listeners = new Map();
+  const requests = [];
+  const nodes = new Map(selectors.map(selector => [selector, [{textContent: "", hidden: false, classList: {toggle() {}}}]] ));
+  const single = new Map([
+    ["#outputAlbumWorkspace", {innerHTML: "", hidden: false}],
+    ["#outputAlbumLightbox", {innerHTML: "", hidden: true}],
+    ["#output-panel-creation", {hidden: false}],
+    ["[data-output-works-list]", worksHost],
+    ["[data-output-work-dialog]", dialog],
+    ["[data-output-preview-image]", {hidden: true, src: "", alt: "", removeAttribute() {}}],
+    [".output-image-frame", {dataset: {}}],
+    [".output-image-status span", {textContent: ""}],
+    ["[data-output-native-selector]", {innerHTML: ""}],
+    ["#outputNaiWorkspace", {innerHTML: ""}],
+    ["#outputObservationWorkspace", {innerHTML: ""}],
+  ]);
+
+  const sampleWorks = [
+    {
+      work_id: "w-covered",
+      title: "海风书信",
+      work_type: "短篇小说",
+      state: "writing",
+      revision: 1,
+      head_version: "v-1",
+      candidate_version: "v-2",
+      created_at: "2026-12-09T10:00:00Z",
+      cover: {
+        asset_id: "work-cover-aaa",
+        version_id: "v-1",
+        available: true,
+        width: 768,
+        height: 1024,
+        thumbnail: thumbDataUrl,
+        cover_url: "/astrbot_plugin_private_companion/works/cover?work_id=w-covered&version_id=v-1&asset_id=work-cover-aaa",
+      },
+      cover_url: "/astrbot_plugin_private_companion/works/cover?work_id=w-covered&version_id=v-1&asset_id=work-cover-aaa",
+      candidate_cover: {
+        asset_id: "work-cover-bbb",
+        version_id: "v-2",
+        available: true,
+        width: 768,
+        height: 1024,
+        thumbnail: candThumbUrl,
+        cover_url: "/astrbot_plugin_private_companion/works/cover?work_id=w-covered&version_id=v-2&asset_id=work-cover-bbb",
+      },
+    },
+    {
+      work_id: "w-plain",
+      title: "无封面笔记",
+      work_type: "随笔",
+      state: "finished",
+      revision: 1,
+      head_version: "v-plain",
+      created_at: "2026-12-08T10:00:00Z",
+      cover: null,
+      cover_url: null,
+      covers: [],
+    },
+    {
+      work_id: "w-unsafe",
+      title: "不安全封面拦截",
+      work_type: "诗歌",
+      state: "finished",
+      revision: 1,
+      head_version: "v-unsafe",
+      created_at: "2026-12-07T10:00:00Z",
+      cover: {
+        asset_id: "bad-svg",
+        available: true,
+        thumbnail: "data:image/svg+xml;base64,PHN2Zz48L3N2Zz4=",
+        cover_url: "javascript:alert(1)",
+      },
+      cover_url: "javascript:alert(1)",
+    },
+  ];
+
+  const windowObj = {
+    CompanionConfirm: async () => true,
+    CompanionProduct: {
+      scopeKey: () => "role-a",
+      role: () => ({role_id: "role-a", model_api: "model", image_material_api: "image-materials"}),
+      roleTarget: () => ({target_id: "t-1", scope_kind: "private"}),
+      targets: () => [],
+      relative: v => v,
+      async request(method, endpoint, body) {
+        requests.push({method, endpoint, body});
+        if (endpoint === "works/library") return {works: sampleWorks, authoring_status: null};
+        if (endpoint === "works/preview") {
+          const isCand = body.version_id === "v-2";
+          const work = sampleWorks.find(w => w.work_id === body.work_id);
+          const cover = work?.work_id === "w-covered" ? (isCand ? work.candidate_cover : work.cover) : null;
+          return {chapters: [{title: work?.title || "", text: "正文段落"}], cover, cover_url: cover?.cover_url || null};
+        }
+        if (endpoint === "works/cover") {
+          return {asset_id: body.asset_id, data_url: fullDataUrl, mime_type: "image/png", width: 768, height: 1024};
+        }
+        if (endpoint === "model/image/output") return {settings: {backend: "auto", enabled: false, endpoints: [], comfyui: {}, sd_webui: {}, operation_routes: {generate: [], edit: []}}, nai: null, revision: "r1", host_registered: false};
+        if (endpoint === "model/image/observability") return {images: {total: 0, items: []}, content: {available: true, works_count: 3, candidate_count: 1, updated_at: "2026-12-09T10:00:00Z"}};
+        if (endpoint === "model/image/review/providers") return {providers: []};
+        if (endpoint === "image-materials/album") return {items: [], next_cursor: null};
+        if (endpoint === "model/image/prompts") return {enabled: false, retention: 40, items: []};
+        throw new Error(`unexpected ${method} ${endpoint}`);
+      },
+    },
+    dispatchEvent() {},
+    document: {
+      createElement: tag => ({tag, textContent: "", children: [], append(c) { this.children.push(c); }, click() {}, remove() {}}),
+      body: {appendChild() {}},
+    },
+  };
+  const root = {
+    isConnected: true,
+    addEventListener(t, fn) { listeners.set(t, fn); },
+    removeEventListener() {},
+    contains: () => true,
+    querySelector: sel => single.get(sel) || null,
+    querySelectorAll: sel => nodes.get(sel) || [],
+  };
+  const ctx = {window: windowObj, document: windowObj.document, crypto: {randomUUID: () => "op"}, console, AbortController, Event, setTimeout, clearTimeout, Promise, Math, Date, JSON, Object, String, Array, Map, Set, Error};
+  vm.runInNewContext(source, ctx, {filename: "output-page.js"});
+  const settle = async () => { for (let i = 0; i < 6; i++) await new Promise(resolve => setImmediate(resolve)); };
+
+  windowObj.CompanionOutputPage.mount(root);
+  await settle();
+
+  // 1. Covered card renders .has-cover + thumbnail; plain & unsafe-cover cards render clean without cover DOM.
+  assert.match(worksHost.innerHTML, /class="output-work-card has-cover"[^>]*data-work-index="0"[\s\S]*?海风书信/);
+  assert.match(worksHost.innerHTML, new RegExp(thumbDataUrl.replace(/[+/=]/g, "\\$&")));
+  assert.match(worksHost.innerHTML, /class="output-work-card"[^>]*data-work-index="1"/);
+  assert.match(worksHost.innerHTML, /class="output-work-card"[^>]*data-work-index="2"/);
+  assert.equal((worksHost.innerHTML.match(/output-work-cover"/g) || []).length, 1);
+  assert.doesNotMatch(worksHost.innerHTML, /javascript:alert/);
+  assert.doesNotMatch(worksHost.innerHTML, /svg\+xml/);
+
+  // 2. Load event marks cover ready; error event auto-hides cover frame and removes has-cover cleanly.
+  assert.ok(cardImgHarness);
+  cardImgHarness.trigger("load");
+  assert.equal(cardImgHarness.frame.dataset.coverState, "ready");
+  cardImgHarness.trigger("error");
+  assert.equal(cardImgHarness.frame.hidden, true);
+  assert.equal(cardImgHarness.cardClasses.has("has-cover"), false);
+
+  // 3. Opening covered work with candidate opens candidate cover hero + upgrades full-res via works/cover?format=json.
+  listeners.get("click")?.({target: {closest: () => ({disabled: false, dataset: {outputNativeAction: "work-preview", workIndex: "0"}})}});
+  await settle();
+  assert.equal(dialog.open, true);
+  assert.equal(coverHero.hidden, false);
+  assert.match(coverHero.innerHTML, /续写候选稿封面/);
+  assert.match(coverHero.innerHTML, /768 × 1024/);
+  const candFullReq = requests.find(r => r.endpoint === "works/cover" && r.body.format === "json" && r.body.asset_id === "work-cover-bbb");
+  assert.ok(candFullReq, "should upgrade candidate dialog cover via authenticated works/cover?format=json bridge");
+  assert.ok(dialogImgHarness.img.src === fullDataUrl || coverHero.innerHTML.includes(fullDataUrl));
+
+  // Switching to head version renders head cover badge and upgrades head cover cleanly.
+  listeners.get("click")?.({target: {closest: () => ({disabled: false, dataset: {outputNativeAction: "work-head"}})}});
+  await settle();
+  assert.equal(coverHero.hidden, false);
+  assert.match(coverHero.innerHTML, /当前版本封面/);
+  const headFullReq = requests.find(r => r.endpoint === "works/cover" && r.body.format === "json" && r.body.asset_id === "work-cover-aaa");
+  assert.ok(headFullReq, "should upgrade head dialog cover via authenticated works/cover?format=json bridge");
+
+  // 4. Switching to plain work hides cover hero cleanly with zero stale cover left over.
+  listeners.get("click")?.({target: {closest: () => ({disabled: false, dataset: {outputNativeAction: "work-preview", workIndex: "1"}})}});
+  await settle();
+  assert.equal(coverHero.hidden, true);
+  assert.equal(coverHero.innerHTML, "");
+
+  windowObj.CompanionOutputPage.unmount();
+});
+
+test("Work preview dialog blocks XSS in cover dimensions, deduplicates in-flight cover upgrades without flicker, and honors reduced motion", async () => {
+  const thumbDataUrl = "data:image/png;base64,iVBORw0KGgo=";
+  const fullDataUrl = "data:image/png;base64,R0lGODlhAQABAAAAACw=";
+
+  let coverHeroWrites = 0;
+  let coverHeroHtml = "";
+  let dialogImg = null;
+  let dialogFrame = null;
+  const coverHero = {
+    hidden: true,
+    get innerHTML() { return coverHeroHtml; },
+    set innerHTML(val) {
+      coverHeroWrites += 1;
+      coverHeroHtml = val;
+    },
+    querySelectorAll(sel) {
+      if (sel === "img[data-output-work-cover-img]" && coverHeroHtml.includes("data-output-work-cover-img")) {
+        dialogFrame = {dataset: {coverState: "loading"}, hidden: false};
+        dialogImg = {
+          src: "",
+          complete: false,
+          naturalWidth: 0,
+          addEventListener() {},
+          closest(s) { return s.includes(".output-work-cover") ? dialogFrame : null; },
+        };
+        return [dialogImg];
+      }
+      return [];
+    },
+  };
+  const workTitle = {textContent: ""};
+  const workActions = {innerHTML: "", querySelector: () => null};
+  const workText = {textContent: "", children: [], replaceChildren() { this.children = []; }, append(el) { this.children.push(el); }};
+  const dialog = {
+    open: false,
+    showModal() { this.open = true; },
+    close() { this.open = false; },
+    querySelector(sel) {
+      if (sel === "[data-output-work-cover]") return coverHero;
+      if (sel === "[data-output-work-title]") return workTitle;
+      if (sel === "[data-output-work-actions]") return workActions;
+      if (sel === "[data-output-work-text]") return workText;
+      if (sel === "[data-output-work-cover] img[data-output-work-cover-img]") return dialogImg;
+      return null;
+    },
+  };
+  const worksHost = {innerHTML: "", textContent: "", querySelectorAll: () => []};
+  const listeners = new Map();
+  const nodes = new Map(selectors.map(selector => [selector, [{textContent: "", hidden: false, classList: {toggle() {}}}]] ));
+  const single = new Map([
+    ["#outputAlbumWorkspace", {innerHTML: "", hidden: false}],
+    ["#outputAlbumLightbox", {innerHTML: "", hidden: true}],
+    ["#output-panel-creation", {hidden: false}],
+    ["[data-output-works-list]", worksHost],
+    ["[data-output-work-dialog]", dialog],
+    ["[data-output-preview-image]", {hidden: true, src: "", alt: "", removeAttribute() {}}],
+    [".output-image-frame", {dataset: {}}],
+    [".output-image-status span", {textContent: ""}],
+    ["[data-output-native-selector]", {innerHTML: ""}],
+    ["#outputNaiWorkspace", {innerHTML: ""}],
+    ["#outputObservationWorkspace", {innerHTML: ""}],
+  ]);
+
+  let resolveCoverReq = null;
+  let coverRequestCount = 0;
+  const xssWork = {
+    work_id: "w-xss",
+    title: "防注入与防重发作品",
+    work_type: "短篇",
+    state: "finished",
+    revision: 1,
+    head_version: "v-1",
+    created_at: "2026-12-09T10:00:00Z",
+    cover: {
+      asset_id: "work-cover-dedup",
+      version_id: "v-1",
+      available: true,
+      width: '<img src=x onerror="alert(1)">',
+      height: true,
+      thumbnail: thumbDataUrl,
+      cover_url: "/astrbot_plugin_private_companion/works/cover?work_id=w-xss&version_id=v-1&asset_id=work-cover-dedup",
+    },
+    cover_url: "/astrbot_plugin_private_companion/works/cover?work_id=w-xss&version_id=v-1&asset_id=work-cover-dedup",
+  };
+
+  const windowObj = {
+    CompanionConfirm: async () => true,
+    CompanionProduct: {
+      scopeKey: () => "role-a",
+      role: () => ({role_id: "role-a", model_api: "model", image_material_api: "image-materials"}),
+      roleTarget: () => ({target_id: "t-1", scope_kind: "private"}),
+      targets: () => [],
+      relative: v => v,
+      async request(method, endpoint, body) {
+        if (endpoint === "works/library") return {works: [xssWork], authoring_status: null};
+        if (endpoint === "works/preview") {
+          return {chapters: [{title: xssWork.title, text: "正文"}], cover: xssWork.cover, cover_url: xssWork.cover_url};
+        }
+        if (endpoint === "works/cover") {
+          coverRequestCount += 1;
+          return await new Promise(resolve => { resolveCoverReq = resolve; });
+        }
+        if (endpoint === "model/image/output") return {settings: {backend: "auto", enabled: false, endpoints: [], comfyui: {}, sd_webui: {}, operation_routes: {generate: [], edit: []}}, nai: null, revision: "r1", host_registered: false};
+        if (endpoint === "model/image/observability") return {images: {total: 0, items: []}, content: {available: true, works_count: 1, candidate_count: 0, updated_at: "2026-12-09T10:00:00Z"}};
+        if (endpoint === "model/image/review/providers") return {providers: []};
+        if (endpoint === "image-materials/album") return {items: [], next_cursor: null};
+        if (endpoint === "model/image/prompts") return {enabled: false, retention: 40, items: []};
+        throw new Error(`unexpected ${method} ${endpoint}`);
+      },
+    },
+    dispatchEvent() {},
+    document: {
+      createElement: tag => ({tag, textContent: "", children: [], append(c) { this.children.push(c); }, click() {}, remove() {}}),
+      body: {appendChild() {}},
+    },
+  };
+  const root = {
+    isConnected: true,
+    addEventListener(t, fn) { listeners.set(t, fn); },
+    removeEventListener() {},
+    contains: () => true,
+    querySelector: sel => single.get(sel) || null,
+    querySelectorAll: sel => nodes.get(sel) || [],
+  };
+  const ctx = {window: windowObj, document: windowObj.document, crypto: {randomUUID: () => "op"}, console, AbortController, Event, setTimeout, clearTimeout, Promise, Math, Date, JSON, Object, String, Array, Map, Set, Error, Number};
+  vm.runInNewContext(source, ctx, {filename: "output-page.js"});
+  const settle = async () => { for (let i = 0; i < 6; i++) await new Promise(resolve => setImmediate(resolve)); };
+
+  windowObj.CompanionOutputPage.mount(root);
+  await settle();
+
+  // Open work while works/cover is intentionally slower than works/preview.
+  coverHeroWrites = 0;
+  listeners.get("click")?.({target: {closest: () => ({disabled: false, dataset: {outputNativeAction: "work-preview", workIndex: "0"}})}});
+  await settle();
+
+  // 1. Malicious width / boolean height are stripped cleanly (zero XSS, no dims badge).
+  assert.doesNotMatch(coverHeroHtml, /onerror/i);
+  assert.doesNotMatch(coverHeroHtml, /<img src=x/i);
+  assert.doesNotMatch(coverHeroHtml, /output-work-cover-dims/);
+
+  // 2. works/preview returned same cover -> coverHero.innerHTML written ONLY ONCE (no flicker),
+  //    and works/cover?format=json was requested ONLY ONCE (deduplicated!).
+  assert.equal(coverHeroWrites, 1, "same cover from works/preview must not rewrite coverHost.innerHTML");
+  assert.equal(coverRequestCount, 1, "must issue exactly one works/cover?format=json request");
+
+  // Even clicking again while the first request is still in flight coalesces via workCoverPending!
+  listeners.get("click")?.({target: {closest: () => ({disabled: false, dataset: {outputNativeAction: "work-preview", workIndex: "0"}})}});
+  await settle();
+  assert.equal(coverRequestCount, 1, "in-flight workCoverPending must coalesce duplicate cover requests");
+
+  // Resolving the single in-flight request upgrades the dialog image cleanly.
+  resolveCoverReq({asset_id: "work-cover-dedup", data_url: fullDataUrl, mime_type: "image/png", width: 768, height: 1024});
+  await settle();
+  assert.equal(dialogImg.src, fullDataUrl);
+  assert.equal(dialogFrame.dataset.coverState, "ready");
+
+  // 3. Verify output-page.css disables hover cover zoom under reduced-motion and data-motion="off".
+  const outputCss = fs.readFileSync(path.join(__dirname, "..", "pages", "陪伴小屋", "output-page.css"), "utf8");
+  assert.match(outputCss, /@media \(prefers-reduced-motion:reduce\)\{[^\n]*\.output-work-list button\.has-cover:hover \.output-work-cover img\{transform:none\}/);
+  assert.match(outputCss, /:root\[data-motion="off"\] \.output-work-list button\.has-cover:hover \.output-work-cover img\{transform:none\}/);
+
+  windowObj.CompanionOutputPage.unmount();
 });

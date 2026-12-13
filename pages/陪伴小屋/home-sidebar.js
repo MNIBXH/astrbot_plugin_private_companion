@@ -7,6 +7,7 @@ window.CompanionHomeSidebar = (() => {
   const kinds = {sleep:"睡眠休息", reading:"阅读", diary:"整理日记", dream:"梦境"};
   let schedulePastExpanded = false;
   let scheduleListOpen = true;
+  let lastAutoFocusKey = null;
   const expandedDetailKeys = new Set();
   const DETAIL_CLAMP_CHARS = 44;
 
@@ -18,15 +19,53 @@ window.CompanionHomeSidebar = (() => {
       && (scroller.scrollTop + scroller.clientHeight < scroller.scrollHeight - 2) ? "true" : "false";
   }
 
-  function syncScrollFade(root) {
+  function focusCurrentAgendaRow(root, {preserveUserScroll = false, force = false} = {}) {
+    const scope = root && typeof root.querySelectorAll === "function" ? root
+      : (typeof document !== "undefined" && typeof document.querySelectorAll === "function" ? document : null);
+    if (!scope) return false;
+    let moved = false;
+    for (const scroller of scope.querySelectorAll(".home-agenda-scroll")) {
+      if (!scroller || typeof scroller.querySelector !== "function") continue;
+      const focusKey = scroller.dataset?.agendaFocusKey ?? "";
+      const keyChanged = lastAutoFocusKey === null || focusKey !== lastAutoFocusKey;
+      if (!force && (preserveUserScroll || !keyChanged)) continue;
+      const target = scroller.querySelector('.home-agenda-row[data-current="true"]')
+        || scroller.querySelector('.home-agenda-row[data-tone="planned"]');
+      const clientHeight = Number(scroller.clientHeight) || 0;
+      const scrollHeight = Number(scroller.scrollHeight) || 0;
+      const maxScroll = Math.max(0, scrollHeight - clientHeight);
+      if (target && maxScroll > 0) {
+        let targetTop = typeof target.offsetTop === "number" ? target.offsetTop : 0;
+        if (typeof target.getBoundingClientRect === "function" && typeof scroller.getBoundingClientRect === "function") {
+          const sRect = scroller.getBoundingClientRect();
+          const tRect = target.getBoundingClientRect();
+          if (Number.isFinite(sRect?.top) && Number.isFinite(tRect?.top)) {
+            targetTop = tRect.top - sRect.top + (Number(scroller.scrollTop) || 0);
+          }
+        }
+        const targetHeight = Number(target.offsetHeight) || 56;
+        const desired = Math.max(0, Math.min(maxScroll, Math.round(targetTop - Math.max(0, (clientHeight - targetHeight) * 0.35))));
+        scroller.scrollTop = desired;
+        moved = true;
+      }
+      if (clientHeight > 0 || target) lastAutoFocusKey = focusKey;
+      updateScrollFade(scroller);
+    }
+    return moved;
+  }
+
+  function syncScrollFade(root, options = {}) {
     const scope = root && typeof root.querySelectorAll === "function" ? root
       : (typeof document !== "undefined" && typeof document.querySelectorAll === "function" ? document : null);
     if (!scope) return;
     const run = () => {
+      focusCurrentAgendaRow(scope, options);
       for (const scroller of scope.querySelectorAll(".home-agenda-scroll")) updateScrollFade(scroller);
     };
     run();
-    if (typeof requestAnimationFrame === "function") requestAnimationFrame(run);
+    if (typeof requestAnimationFrame === "function") requestAnimationFrame(() => {
+      for (const scroller of scope.querySelectorAll(".home-agenda-scroll")) updateScrollFade(scroller);
+    });
   }
 
   if (typeof document !== "undefined" && typeof document.addEventListener === "function") {
@@ -67,9 +106,23 @@ window.CompanionHomeSidebar = (() => {
     window.addEventListener("resize", () => syncScrollFade());
   }
   function zoneOf({state, life}) {
-    const zone = state?.settings?.planning_timezone || life?.config?.timezone || "Asia/Shanghai";
-    try { new Intl.DateTimeFormat("zh-CN", {timeZone:zone}); return zone; }
-    catch { return "Asia/Shanghai"; }
+    const valid = value => {
+      if (typeof value !== "string" || !value.trim()) return "";
+      const cleaned = value.trim();
+      try { new Intl.DateTimeFormat("zh-CN", {timeZone:cleaned}); return cleaned; }
+      catch { return ""; }
+    };
+    const policy = state?.timezone_policy || state?.sleep_schedule || life?.sleep_schedule || null;
+    const mode = String(policy?.timezone_mode || life?.config?.timezone_mode || "").trim().toLowerCase();
+    if (mode === "follow_user") {
+      let localZone = "";
+      try { localZone = valid(Intl.DateTimeFormat().resolvedOptions().timeZone); } catch {}
+      return valid(policy?.effective_role_timezone) || valid(policy?.user_timezone) || localZone || "Asia/Shanghai";
+    }
+    return valid(policy?.effective_role_timezone)
+      || valid(state?.settings?.planning_timezone)
+      || valid(life?.config?.timezone)
+      || "Asia/Shanghai";
   }
   function format(value, zone, options) {
     if (value == null) return "";
@@ -457,7 +510,7 @@ window.CompanionHomeSidebar = (() => {
         : item.state === "proposed" ? "待确认" : start <= now ? "当前计划时段" : "计划安排";
       const tone = end <= now ? "elapsed" : item.state === "proposed" ? "proposed" : start <= now ? "current" : "planned";
       add({key:`calendar:${item.id}:${item.sequence}`, title:text(item.title) || "未命名安排", start, end,
-        detail:text(item.detail), label:`${kind} · ${phase}`, tone, order:1,
+        detail:text(item.detail), label:`${kind} · ${phase}`, tone, order:1, kind:item.kind,
         temporary: item.kind === "user_report" || item.kind === "commitment"});
     }
     for (const item of activities(life)) {
@@ -475,12 +528,31 @@ window.CompanionHomeSidebar = (() => {
         detail:text(item.checkpoint) || text(item.reflection),
         label:active ? "当前活动 · 进行中" : completed ? "已完成" : paused ? "已暂停"
           : late ? "计划时间已过 · 状态待更新" : due ? "待开始 · 计划时间" : "待开始",
-        tone:active ? "active" : completed ? "completed" : paused ? "paused" : late ? "elapsed" : "planned", order:active ? 0 : 2});
+        tone:active ? "active" : completed ? "completed" : paused ? "paused" : late ? "elapsed" : "planned",
+        order:active ? 0 : 2, activityKind:item.kind});
     }
     const sleep = sleepOf(input), plan = state?.sleep_schedule || life?.sleep_schedule;
     if (sleep?.state === "sleeping" && !activities(life).some(item=>item.kind === "sleep" && item.state === "active")) {
       add({key:"body:sleep", title:"睡眠休息", start:stamp(sleep.started_at), end:stamp(sleep.planned_wake_at),
-        label:"当前活动 · 睡眠中 · 活动确认", tone:"active", order:0});
+        label:"当前活动 · 睡眠中 · 活动确认", tone:"active", order:0, activityKind:"sleep"});
+    }
+    const activeSleeps = items.filter(item => item.order === 0 && item.activityKind === "sleep");
+    if (activeSleeps.length) {
+      for (const item of items) {
+        if (item.order !== 1 || item.kind !== "role_plan" || item.tone !== "current") continue;
+        const overlapsActiveSleep = activeSleeps.some(sleepItem => {
+          const sleepStart = sleepItem.start ?? -Infinity;
+          const sleepEnd = sleepItem.end ?? Infinity;
+          const itemStart = item.start ?? -Infinity;
+          const itemEnd = item.end ?? Infinity;
+          return itemStart < sleepEnd && sleepStart < itemEnd;
+        });
+        if (overlapsActiveSleep) {
+          item.tone = "planned";
+          item.sleepDeferred = true;
+          item.label = "角色计划 · 计划时段（睡眠中）";
+        }
+      }
     }
     const nextSleep = stamp(plan?.next_sleep_at);
     if (plan?.enabled && nextSleep != null && nextSleep >= now && sameDay(nextSleep, now, zone)) {
@@ -492,6 +564,20 @@ window.CompanionHomeSidebar = (() => {
       add({key:"routine:diary", title:"整理今日日记", start:nextDiary, end:null, label:"自动日记计划", tone:"planned", order:2});
     }
     return items.sort((a,b)=>(a.start ?? Infinity)-(b.start ?? Infinity) || a.order-b.order || a.key.localeCompare(b.key));
+  }
+  function selectCurrentItem(items) {
+    const candidates = (Array.isArray(items) ? items : []).filter(item => item && (item.order === 0 || item.tone === "current"));
+    if (!candidates.length) return null;
+    const durationOf = item => (item.start != null && item.end != null && item.end >= item.start)
+      ? (item.end - item.start) : Infinity;
+    candidates.sort((a, b) =>
+      (a.order === 0 ? 0 : 1) - (b.order === 0 ? 0 : 1)
+      || (b.start ?? -Infinity) - (a.start ?? -Infinity)
+      || durationOf(a) - durationOf(b)
+      || (b.temporary === true ? 1 : 0) - (a.temporary === true ? 1 : 0)
+      || String(b.key || "").localeCompare(String(a.key || ""))
+    );
+    return candidates[0];
   }
   function renderSchedule(input) {
     const {state, life, loading=false, unavailable=()=>"尚未读取"} = input;
@@ -553,7 +639,7 @@ window.CompanionHomeSidebar = (() => {
       }
     }
     const complete = calendarRead && lifeRead;
-    const currentItem = items.find(item => item.order === 0 || item.tone === "current");
+    const currentItem = selectCurrentItem(items);
     const endedCount = items.filter(item => item.end != null && item.end <= now).length;
     const upcomingItems = items.filter(item => item.start != null && item.start > now)
       .sort((a,b) => a.start - b.start || a.order - b.order);
@@ -564,7 +650,7 @@ window.CompanionHomeSidebar = (() => {
       : !complete
         ? {tone:"unknown",kicker:"暂时无法确认",title:state?.occurrences?.partial ? "日程未完整读取" : "日程暂不可读取"}
         : currentItem
-          ? {tone:"current",kicker:currentItem.key?.includes("sleep") ? "" : "进行中",title:currentItem.title}
+          ? {tone:"current",kicker:currentItem.activityKind === "sleep" || currentItem.key?.includes("sleep") ? "" : "进行中",title:currentItem.title}
           : !items.length
             ? {tone:"empty",kicker:"",title:"今天没有安排"}
             : endedCount === items.length
@@ -574,7 +660,7 @@ window.CompanionHomeSidebar = (() => {
                 : {tone:"gap",kicker:"",title:"当前空闲"};
     const nowMinute = minuteOfDay(now, zone) ?? 0;
     const nowPercent = Math.max(0, Math.min(100, nowMinute / dayMinutes * 100));
-    const toneOf = item => item.order === 0 || item.tone === "current" ? "current"
+    const toneOf = item => item === currentItem ? "current"
       : item.tone === "elapsed" || item.tone === "completed" ? "done"
         : item.tone === "proposed" ? "proposed" : "planned";
     const progressNodeCount = items.filter(item => item.start != null).length;
@@ -607,22 +693,23 @@ window.CompanionHomeSidebar = (() => {
             ? `<button type="button" class="home-agenda-detail-more" data-agenda-detail-key="${e(item.key)}" aria-expanded="${detailExpanded}">${detailExpanded ? "收起详情" : "展开全文"}</button>`
             : "")
         : "";
-      return `<li class="home-agenda-row" data-tone="${tone}"${isCurrent ? ' data-current="true" aria-current="time"' : ""}${temporary ? ' data-temporary="true"' : ""} style="--agenda-index:${index}">
+      return `<li class="home-agenda-row" data-tone="${tone}"${isCurrent ? ' data-current="true" aria-current="time"' : ""}${temporary ? ' data-temporary="true"' : ""}${item.sleepDeferred ? ' data-sleep-deferred="true"' : ""} style="--agenda-index:${index}">
         <div class="home-agenda-row-time"><time${item.start == null ? "" : ` datetime="${new Date(item.start).toISOString()}"`}>${e(start)}</time>${end ? `<small>${e(end)}</small>` : ""}</div>
         <span class="home-agenda-row-marker" aria-hidden="true"></span>
         <div class="home-agenda-row-copy">
           <div class="home-agenda-row-heading"><strong>${e(item.title)}</strong>${isCurrent ? `<span class="home-agenda-now-badge">进行中</span>` : ""}${temporary ? `<span class="home-agenda-temp">临时</span>` : ""}</div>
-          ${temporary ? `<small class="home-agenda-row-note">临时插入 · 不在原计划内</small>` : ""}
+          ${temporary ? `<small class="home-agenda-row-note">临时插入 · 不在原计划内</small>` : item.sleepDeferred ? `<small class="home-agenda-row-note">计划时段（睡眠中）</small>` : ""}
           ${detailMarkup}
         </div>
       </li>`;
     };
-    const sorted = [...items].sort((a, b) => (b.start ?? 0) - (a.start ?? 0)
-      || b.order - a.order || a.key.localeCompare(b.key));
-    const signature = `${status.tone}|${items.map(item=>`${item.key}:${item.tone}:${item.start ?? ""}`).join("|")}`;
+    const sorted = [...items].sort((a, b) => (a.start ?? Infinity) - (b.start ?? Infinity)
+      || a.order - b.order || a.key.localeCompare(b.key));
+    const focusKey = currentItem?.key || nextItem?.key || "";
+    const signature = `${status.tone}|${items.map(item=>`${item.key}:${item.tone}:${item.sleepDeferred ? "sleep-deferred:" : ""}${item.start ?? ""}`).join("|")}`;
     const list = items.length ? `<details class="home-agenda-list"${scheduleListOpen ? " open" : ""}>
       <summary class="home-agenda-list-head"><span>已结束 <b>${endedCount}</b> / 共 <b>${items.length}</b></span><span class="home-agenda-list-toggle"><span class="is-open">收起</span><span class="is-closed">展开</span></span></summary>
-      <div class="home-agenda-scroll" tabindex="0" aria-label="今日安排时间轴">
+      <div class="home-agenda-scroll" tabindex="0" aria-label="今日安排时间轴" data-agenda-focus-key="${e(focusKey)}">
         <ol class="home-agenda-rows" aria-label="今日安排">${sorted.map((item,index)=>scheduleRow(item,index)).join("")}</ol>
       </div>
     </details>` : "";
@@ -634,7 +721,7 @@ window.CompanionHomeSidebar = (() => {
       ${list}
       ${messages.length ? `<p class="home-side-warning" role="status">${e(messages.join("；"))}</p>` : ""}
       ${runtimeMissing ? `<button class="text-button home-side-action" data-go="manage" data-manage="host">前往账号与会话</button>` : ""}
-      <p class="home-side-caption">${planningNote ? `${e(planningNote)} · ` : ""}时间按 ${e(zone)} 显示</p>`;
+      <p class="home-side-caption">${planningNote ? `${e(planningNote)} · ` : ""}${((state?.timezone_policy || state?.sleep_schedule || life?.sleep_schedule)?.timezone_mode || life?.config?.timezone_mode) === "follow_user" ? `同频陪伴（${e(zone)}）` : `时间按 ${e(zone)} 显示`}</p>`;
   }
-  return {renderState, renderSchedule, stateAge, vital, specialState, syncScrollFade};
+  return {renderState, renderSchedule, selectCurrentItem, stateAge, vital, specialState, syncScrollFade, focusCurrentAgendaRow};
 })();

@@ -3,13 +3,16 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 import re
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from typing import Mapping
 
 from .owner import checked
-from .types import BackendResult, NativeImageError, inspect_image
+from .types import BackendResult, NativeImageError, inspect_image, normalize_characters
 
+logger = logging.getLogger(__name__)
 PLUGIN_NAME = "astrbot_plugin_nai_image"
 _NAI_HTTP_STATUS_RE = re.compile(r"\bHTTP\s+(\d{3})\b|\bhttp_(\d{3})\b", re.IGNORECASE)
 _NAI_SECRET_RE = re.compile(
@@ -46,7 +49,8 @@ class NAIImageBackend:
         result = {"installed": False, "available": False, "reason": "nai_plugin_unavailable",
                   "call_mode": "", "api_profile": "", "default_model": "",
                   "default_style": "", "default_size": "", "prompt_format": "",
-                  "artist_slot_name": "", "reference_mode": "", "operations": []}
+                  "artist_slot_name": "", "reference_mode": "",
+                  "characters_supported": False, "supports_multi_char": False, "operations": []}
         try:
             metadata = self._metadata()
             if metadata is None:
@@ -65,8 +69,11 @@ class NAIImageBackend:
             call_mode = str(status.get("call_mode", "direct"))
             declared = capability.get("operations", status.get("operations"))
             if isinstance(declared, (list, tuple)):
-                operations = [operation for operation in ("generate", "edit")
-                              if available and operation in declared]
+                declared_set = set(declared)
+                operations = [operation for operation in ("generate", "edit", "mask_edit")
+                              if available and operation in declared_set]
+                if available and "mask_edit" not in operations and "infill" in declared_set:
+                    operations.append("mask_edit")
             else:
                 # Older NAI APIs do not declare operations. Both transports can
                 # carry references; model-specific validation remains in NAI.
@@ -74,6 +81,16 @@ class NAIImageBackend:
                 if (available and call_mode in ("openai", "novelai")
                         and status.get("reference_supported") is True):
                     operations.append("edit")
+            supports_multi_char = bool(
+                available
+                and "generate" in operations
+                and (
+                    capability.get("supports_multi_char") is True
+                    or capability.get("characters_supported") is True
+                    or status.get("supports_multi_char") is True
+                    or status.get("characters_supported") is True
+                )
+            )
             result.update(available=available, reason=str(capability.get("reason", ""))[:80],
                           call_mode=call_mode,
                           api_profile=str(status.get("api_profile", ""))[:40],
@@ -84,9 +101,12 @@ class NAIImageBackend:
                                          else "natural" if status.get("prompt_format") else ""),
                           artist_slot_name=str(status.get("artist_slot_name", ""))[:80],
                           reference_mode=str(status.get("reference_mode", ""))[:40],
+                          characters_supported=supports_multi_char,
+                          supports_multi_char=supports_multi_char,
                           operations=operations)
         except Exception:
-            result.update(available=False, reason="nai_status_unavailable", operations=[])
+            result.update(available=False, reason="nai_status_unavailable",
+                          characters_supported=False, supports_multi_char=False, operations=[])
         return result
 
     @property
@@ -101,13 +121,19 @@ class NAIImageBackend:
 
     async def _execute(self, invocation, references, before_dispatch):
         api = self._api()
-        if api is None or invocation.operation not in self.operations:
+        status = self.status()
+        if api is None or invocation.operation not in status["operations"]:
             raise NativeImageError("nai_plugin_unavailable", unconfirmed=False)
-        if invocation.parameters.keys() - {"width", "height", "aspect_ratio", "denoising_strength"}:
+        if invocation.parameters.keys() - {"width", "height", "aspect_ratio", "denoising_strength", "characters"}:
+            raise NativeImageError("unsupported_image_parameter", unconfirmed=False)
+        if "characters" in invocation.parameters and invocation.operation != "generate":
             raise NativeImageError("unsupported_image_parameter", unconfirmed=False)
         prepared = invocation.envelope.get("nai_prompt") or {}
-        prompt = prepared.get("positive", invocation.prompt)
+        prompt = self._sanitize_nai_prompt(prepared.get("positive", invocation.prompt))
         negative = prepared.get("negative", invocation.negative_prompt)
+        negative_mode = prepared.get("negative_mode")
+        if negative_mode not in ("merge", "replace"):
+            negative_mode = "merge" if "negative_mode" not in prepared and not negative else "replace"
         roles = [reference.role for reference in references]
         image_intent = invocation.envelope.get("image_intent")
         if not isinstance(image_intent, dict):
@@ -128,13 +154,41 @@ class NAIImageBackend:
         allow_fallback_references = image_intent.get("allow_fallback_references")
         if type(allow_fallback_references) is not bool:
             allow_fallback_references = subject_mode == "character"
+        characters_payload = []
+        raw_characters = invocation.parameters.get("characters")
+        if raw_characters is None and invocation.operation == "generate" and isinstance(arguments, Mapping):
+            raw_characters = arguments.get("characters")
+        if raw_characters is not None:
+            normalized_characters = normalize_characters(raw_characters, allow_tuple=True)
+            if normalized_characters:
+                if not status["characters_supported"]:
+                    raise NativeImageError("unsupported_image_characters", unconfirmed=False)
+                for entry in normalized_characters:
+                    clean_cap = self._sanitize_nai_prompt(entry["prompt"])
+                    clean_cap = clean_cap.strip() if isinstance(clean_cap, str) else ""
+                    if not clean_cap:
+                        raise NativeImageError("invalid_image_characters", unconfirmed=False)
+                    characters_payload.append({
+                        "prompt": clean_cap,
+                        "x": entry["x"],
+                        "y": entry["y"],
+                    })
         request = {"prompt_text": prompt, "negative": negative,
+                   "negative_mode": negative_mode,
                    "workflow_kind": invocation.operation,
                    "session_key": invocation.scope_key, "reference_roles": roles,
                    "character_source": "companion",
                    "subject_mode": subject_mode,
                    "preserve_source_style": preserve_source_style,
                    "allow_fallback_references": allow_fallback_references}
+        if characters_payload:
+            request["characters"] = characters_payload
+        from ..image_prompt_capture import write_submission
+        captured_prompts = {"prompt_text": prompt, "negative": negative}
+        if characters_payload:
+            captured_prompts["characters"] = characters_payload
+        write_submission("nai", captured_prompts,
+                         reference_roles=roles, boundary="nai_plugin_input")
         parameters = invocation.parameters
         if "width" in parameters or "height" in parameters:
             if "width" not in parameters or "height" not in parameters:
@@ -146,11 +200,13 @@ class NAIImageBackend:
             if not 0 < parameters["denoising_strength"] <= 1:
                 raise NativeImageError("invalid_image_parameter", unconfirmed=False)
             request["strength"] = parameters["denoising_strength"]
+        from ...subprocess_kit import SafeTemporaryDirectory
+
         self.directory.mkdir(parents=True, exist_ok=True)
-        with TemporaryDirectory(prefix="nai-", dir=self.directory) as temporary:
+        with SafeTemporaryDirectory(prefix="nai-", dir=self.directory) as temporary:
             paths = []
             for index, reference in enumerate(references):
-                info = inspect_image(reference.data)
+                info = await asyncio.to_thread(inspect_image, reference.data)
                 path = Path(temporary) / f"reference-{index}.{info['media_type'].split('/')[1]}"
                 await asyncio.to_thread(path.write_bytes, reference.data)
                 paths.append(str(path))
@@ -186,9 +242,45 @@ class NAIImageBackend:
         if not path.is_file() or not 0 < path.stat().st_size <= 50 * 1024 * 1024:
             raise NativeImageError("nai_output_unavailable", diagnostics=self._diagnostic("nai_output_unavailable"))
         image = await asyncio.to_thread(path.read_bytes)
-        inspect_image(image)
+        await asyncio.to_thread(inspect_image, image)
+        result_meta = result.get("metadata") if isinstance(result.get("metadata"), dict) else {}
+        effective_negative = result_meta.get("effective_negative")
+        receipt_negative = effective_negative if isinstance(effective_negative, str) else negative
         return BackendResult(images=(image,), receipt={"backend": "nai", "plugin": PLUGIN_NAME,
-                                                       "response_received": True})
+                                                       "response_received": True,
+                                                       "negative_mode": negative_mode,
+                                                       **invocation.outfit_prompt_receipt(prompt, receipt_negative)})
+
+    @staticmethod
+    def _sanitize_nai_prompt(prompt):
+        """Guard NovelAI against accidental raw JSON blobs or oversized CJK instruction dumps."""
+        if not isinstance(prompt, str) or not prompt.strip():
+            return prompt
+        try:
+            from companion_v2.references.prompt_authoring import sanitize_polluted_nai_prompt
+            sanitized, reason = sanitize_polluted_nai_prompt(prompt)
+        except Exception:
+            # Minimal zero-dependency fallback if companion_v2 helper is unavailable.
+            raw = prompt.strip()
+            has_json = bool(re.search(r'\{\s*"[^"\r\n]{1,64}"\s*:', raw))
+            cjk_count = len(re.findall(r"[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff]", raw))
+            if not has_json and not (len(raw) > 1500 and cjk_count / max(1, len(raw)) >= 0.15):
+                return prompt
+            reason = "raw_json_blob" if has_json else "oversized_cjk_or_meta_dump"
+            stripped = re.sub(r'\{[^{}]{0,4000}\}', " ", raw)
+            tags = [
+                part.strip() for part in re.split(r"[,，\n;]+", stripped)
+                if part.strip() and len(part.strip()) <= 50
+                and not re.search(r"[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff{}\"]", part)
+            ]
+            sanitized = ", ".join(tags[:30])[:600] or "1girl, solo, casual outfit, natural lighting, clean composition, no text"
+        if reason:
+            logger.warning(
+                "[CompanionV2][nai] sanitized polluted NAI prompt reason=%s raw_chars=%d sanitized_chars=%d",
+                reason, len(prompt), len(sanitized),
+            )
+            return sanitized
+        return prompt
 
     @staticmethod
     def _sanitize_note(note):

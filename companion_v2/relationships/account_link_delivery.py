@@ -13,6 +13,7 @@ import random
 from companion_v2.delivery.models import DeliveryReceipt
 from companion_v2.execution.models import TaskContext, TaskError, encode, require, stamp
 from companion_v2.proactive.configuration import GROUP
+from companion_v2.proactive.contact_models import contact_window_input_changed
 from .account_links import PrivateAccountLinks, member_for, member_key
 
 PREFIX = "account-link-delivery:"
@@ -62,6 +63,32 @@ class PrivateAccountDelivery:
             return None
         return group if group.get("proactive", {}).get("mode", "off") != "off" else None
 
+    def planning_peers(self, context, *, at):
+        """Resolve live peers for coordination under the current proactive association."""
+        try:
+            current = member_for(context)
+            group = self._group(context)
+            if not group:
+                return ()
+            require(self.app.tasks.check_context_access(context, action=GROUP, observed_at=at))
+        except (TaskError, ValueError):
+            return ()
+
+        peers = []
+        for member in group["members"]:
+            if member == current or self.app.private_account_link_persona(member) != group["persona_id"]:
+                continue
+            try:
+                peer = self.resolve(member)
+                if member_for(peer) != member:
+                    continue
+                for action in (GROUP, "conversation.reply"):
+                    require(self.app.tasks.check_context_access(peer, action=action, observed_at=at))
+            except (TaskError, ValueError, KeyError, TypeError):
+                continue
+            peers.append(peer)
+        return tuple(peers)
+
     def _eligible(self, context, original, group, purpose, logical_key):
         current = self._group(original)
         check = self.app.private_account_link_persona
@@ -77,8 +104,10 @@ class PrivateAccountDelivery:
         preferences.require_contact(purpose)
         # Trust only the persisted source contact, never a request/UI flag.
         row = self.runtime.read_one("SELECT record_json FROM proactive_contacts WHERE contact_id=?", (logical_key,))
-        administrator_test = row is not None and json.loads(row["record_json"]).get("administrator_test") is True
-        if not administrator_test:
+        data = json.loads(row["record_json"]) if row is not None else {}
+        if contact_window_input_changed(self.runtime, context, data):
+            raise TaskError("contact_conversation_changed", "new private input superseded this contact route")
+        if data.get("administrator_test") is not True:
             self.app.proactive.budget.contacts(context, preferences, self.app.now(), exclude_contact_id=logical_key)
         if not self.available(context):
             raise TaskError("account_link_transport_unavailable", "account transport is unavailable")
@@ -243,6 +272,8 @@ class PrivateAccountDelivery:
             except TaskError as error:
                 rejections.append({"member": member_for(context), "code": error.code})
                 self._save_rejections(envelope.part_id, rejections)
+                if error.code == "contact_conversation_changed":
+                    return self._receipt(envelope, error.code)
                 continue
             extras = {"linked_private_source": envelope.context} if getattr(envelope, "images", ()) and context.scope != envelope.context.scope else {}
             actual = replace(envelope, context=context, before_dispatch=fence, **extras)
@@ -274,6 +305,6 @@ class PrivateAccountDelivery:
                 if receipt.status != "not_sent":
                     self._put(connection, CONTACT_PREFIX + request.logical_key,
                         {"group_id": group["id"], "member": member_for(context), "state": receipt.status})
-            if receipt.status != "not_sent":
+            if receipt.status != "not_sent" or receipt.failure_code == "contact_conversation_changed":
                 return normalized
         return normalized
