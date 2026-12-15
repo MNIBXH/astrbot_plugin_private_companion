@@ -38,7 +38,19 @@ from companion_v2.storage.runtime import table_exists
 from companion_v2.storage.sqlite_tuning import active_sqlite_tuning_profile, apply_sidecar_pragmas
 
 DEFAULT_TELEMETRY_TTL_DAYS = 14
+DEFAULT_LIVE_DETAIL_TRIM_DAYS = 1
+DEFAULT_MAX_LIVE_RECORD_BYTES = 8192
+DEFAULT_MAX_LIVE_CORE_ROWS = 2500
+DEFAULT_MAX_LIVE_CORE_BYTES = 32 * 1024 * 1024
+DEFAULT_MIN_HOT_CORE_HOURS = 24
+DEFAULT_SAMPLE_PENDING_TTL_DAYS = 30
+DEFAULT_LEGACY_EXPRESSION_STAGE_KEEP = 500
 ARCHIVE_FILENAME = "telemetry-archive.sqlite3"
+
+_FEEDBACK_INJECTION_PREFIX = "role.expression.feedback.injection.v1:"
+_FEEDBACK_PENDING_PREFIX = "role.expression.feedback.pending.v1:"
+_CORE_EXPRESSION_STAGE_PREFIX = "astrbot.core-expression-stage."
+_SAMPLE_REVIEW_PREFIX = "expression.sample_review.v1:"
 
 _ARCHIVE_STATEMENTS = (
     """CREATE TABLE IF NOT EXISTS archived_core_reply_observations (
@@ -136,18 +148,22 @@ class TelemetryArchiveStore:
             connection.close()
 
     def archive_core_rows(self, rows: list[dict[str, Any]], *, archived_at: str) -> set[str]:
-        """Durably persist *rows* into the archive and return the set of newly inserted turn_ids."""
+        """Durably persist the newest revision and return the turn IDs written."""
         if not rows:
             return set()
         self.ensure_initialized()
-        newly_inserted: set[str] = set()
+        written_turns: set[str] = set()
         with self.db() as db:
             for row in rows:
                 cursor = db.execute(
-                    """INSERT OR IGNORE INTO archived_core_reply_observations
+                    """INSERT INTO archived_core_reply_observations
                        (turn_id, revision, role_key, context_key, scope_kind,
                         context_json, received_at, observed_at, record_json, archived_at)
-                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                       ON CONFLICT(turn_id) DO UPDATE SET revision=excluded.revision,
+                           observed_at=excluded.observed_at, record_json=excluded.record_json,
+                           archived_at=excluded.archived_at
+                       WHERE excluded.revision > archived_core_reply_observations.revision""",
                     (
                         row["turn_id"],
                         row["revision"],
@@ -162,8 +178,8 @@ class TelemetryArchiveStore:
                     ),
                 )
                 if cursor.rowcount > 0:
-                    newly_inserted.add(row["turn_id"])
-        return newly_inserted
+                    written_turns.add(row["turn_id"])
+        return written_turns
 
     def archive_laya_payloads(self, rows: list[dict[str, Any]], *, archived_at: str) -> int:
         if not rows:
@@ -583,23 +599,113 @@ def load_core_daily_rollups(
     return parsed
 
 
+def slim_live_core_observations(
+    runtime: Any,
+    *,
+    min_bytes: int = 4096,
+    batch_size: int = 256,
+    vacuum_pages: int = 512,
+    now: datetime | None = None,
+    detail_trim_days: int | None = DEFAULT_LIVE_DETAIL_TRIM_DAYS,
+    max_record_bytes: int = DEFAULT_MAX_LIVE_RECORD_BYTES,
+) -> dict[str, int]:
+    """Safely slim oversized ``astrbot_core_reply_observations.record_json`` payloads in place.
+
+    Preserves 100% of token usage, cache diagnostics, latencies, and never touches any
+    conversation history table. For rows older than ``detail_trim_days`` or larger than
+    ``max_record_bytes``, also compacts verbose per-turn detail lists. Reclaims freed
+    SQLite pages via bounded ``incremental_vacuum(vacuum_pages)``.
+    """
+    from companion_v2.model_gateway.core_observations import slim_observation_record
+
+    stats = {"rows_scanned": 0, "rows_slimmed": 0, "bytes_reclaimed": 0, "vacuum_pages": 0}
+    if not table_exists(runtime, CORE_OBS_TABLE):
+        return stats
+    chunk = max(16, min(500, int(batch_size)))
+    threshold = max(256, int(min_bytes))
+    max_bytes = max(threshold, int(max_record_bytes)) if max_record_bytes else 0
+    detail_cutoff_iso: str | None = None
+    if detail_trim_days is not None and int(detail_trim_days) >= 0:
+        now_utc = (now or datetime.now(timezone.utc)).astimezone(timezone.utc)
+        detail_cutoff_iso = (now_utc - timedelta(days=int(detail_trim_days))).isoformat()
+    last_rowid = 0
+    while True:
+        rows = runtime.read_all(
+            f"""SELECT rowid, turn_id, revision, received_at, record_json
+                FROM {CORE_OBS_TABLE}
+                WHERE rowid > ? AND length(record_json) >= ?
+                ORDER BY rowid ASC LIMIT ?""",
+            (last_rowid, threshold, chunk),
+        )
+        if not rows:
+            break
+        updates: list[tuple[str, str, int]] = []
+        for row in rows:
+            last_rowid = int(row["rowid"])
+            stats["rows_scanned"] += 1
+            raw_json = str(row["record_json"] or "")
+            try:
+                parsed = json.loads(raw_json)
+            except (TypeError, ValueError):
+                continue
+            raw_size = len(raw_json.encode("utf-8"))
+            received_at = str(row["received_at"] or "")
+            trim_details = bool(
+                (max_bytes and raw_size >= max_bytes)
+                or (detail_cutoff_iso is not None and received_at and received_at < detail_cutoff_iso)
+            )
+            slimmed = slim_observation_record(parsed, trim_aged_details=trim_details)
+            if slimmed is parsed:
+                continue
+            encoded = encode(slimmed)
+            if len(encoded) < len(raw_json):
+                updates.append((encoded, row["turn_id"], int(row["revision"] or 0)))
+                stats["bytes_reclaimed"] += raw_size - len(encoded.encode("utf-8"))
+        if updates:
+            with runtime.transaction() as connection:
+                for encoded, turn_id, rev in updates:
+                    cur = connection.execute(
+                        f"UPDATE {CORE_OBS_TABLE} SET record_json = ? WHERE turn_id = ? AND revision = ?",
+                        (encoded, turn_id, rev),
+                    )
+                    stats["rows_slimmed"] += int(cur.rowcount or 0)
+    if stats["bytes_reclaimed"] > 0 and vacuum_pages > 0:
+        inc = getattr(runtime, "incremental_vacuum", None)
+        if callable(inc):
+            try:
+                stats["vacuum_pages"] = int(inc(pages=vacuum_pages) or 0)
+            except Exception:
+                pass
+    return stats
+
+
 def archive_cold_telemetry(
     runtime: Any,
     *,
     ttl_days: int = DEFAULT_TELEMETRY_TTL_DAYS,
     now: datetime | None = None,
     batch_size: int = 256,
+    max_live_core_rows: int = DEFAULT_MAX_LIVE_CORE_ROWS,
+    max_live_core_bytes: int = DEFAULT_MAX_LIVE_CORE_BYTES,
+    min_hot_core_hours: int = DEFAULT_MIN_HOT_CORE_HOURS,
 ) -> dict[str, Any]:
     """Archive cold core-reply telemetry and Laya decision payloads into ``telemetry-archive.sqlite3``.
 
     Safe to call repeatedly (idempotent) and bounded per transaction so low-spec
-    servers never stall on long write locks.
+    servers never stall on long write locks. Also enforces configurable live
+    row-count and byte-size high-water caps on ``astrbot_core_reply_observations``
+    so high-traffic installations cannot accumulate 100+ MB of live observation
+    blobs within the TTL window.
     """
     effective_ttl = max(1, min(3650, int(ttl_days)))
     chunk = max(16, min(500, int(batch_size)))
+    effective_max_rows = max(0, int(max_live_core_rows))
+    effective_max_bytes = max(0, int(max_live_core_bytes))
+    effective_hot_hours = max(0, min(24 * effective_ttl, int(min_hot_core_hours)))
     now_utc = (now or datetime.now(timezone.utc)).astimezone(timezone.utc)
     cutoff_dt = now_utc - timedelta(days=effective_ttl)
     cutoff_iso = cutoff_dt.isoformat()
+    hot_guard_iso = (now_utc - timedelta(hours=effective_hot_hours)).isoformat()
     archived_at = now_utc.isoformat()
 
     archive_store = TelemetryArchiveStore(runtime.data_root)
@@ -608,12 +714,133 @@ def archive_cold_telemetry(
         "cutoff_iso": cutoff_iso,
         "archive_path": str(archive_store.path),
         "core_rows_archived": 0,
+        "core_rows_cap_archived": 0,
         "core_rollup_days_updated": 0,
         "laya_payloads_archived": 0,
         "core_bytes_reclaimed_estimate": 0,
         "laya_bytes_reclaimed_estimate": 0,
     }
     updated_rollup_keys: set[tuple[str, str]] = set()
+
+    def _archive_core_batch(cold_rows: list[Any], *, from_cap: bool = False) -> int:
+        resolved_rows: list[dict[str, Any]] = []
+        for row in cold_rows:
+            resolved_ctx = resolve_context_json(runtime, row["context_json"])
+            resolved_rows.append({
+                "rowid": int(row["rowid"]),
+                "turn_id": row["turn_id"],
+                "revision": row["revision"],
+                "role_key": row["role_key"],
+                "context_key": row["context_key"],
+                "scope_kind": row["scope_kind"],
+                "context_json": resolved_ctx,
+                "received_at": row["received_at"],
+                "observed_at": row["observed_at"],
+                "record_json": row["record_json"],
+                "raw_bytes": len(str(row["record_json"] or "").encode("utf-8"))
+                + len(str(row["context_json"] or "").encode("utf-8")),
+            })
+        turn_ids = [item["turn_id"] for item in resolved_rows]
+        marks = ",".join("?" for _ in turn_ids)
+        with runtime.transaction() as connection:
+            live_revisions = {
+                row["turn_id"]: int(row["revision"] or 0)
+                for row in connection.execute(
+                    f"SELECT turn_id, revision FROM {CORE_OBS_TABLE} WHERE turn_id IN ({marks})",
+                    tuple(turn_ids),
+                ).fetchall()
+            }
+            live_items = [item for item in resolved_rows
+                          if live_revisions.get(item["turn_id"]) == item["revision"]]
+            if not live_items:
+                return 0
+            archive_store.archive_core_rows(live_items, archived_at=archived_at)
+
+            by_role_day: dict[tuple[str, str], list[dict[str, Any]]] = {}
+            max_rowid_by_role_day: dict[tuple[str, str], int] = {}
+            for item in live_items:
+                day = str(item["received_at"] or "")[:10]
+                if len(day) != 10:
+                    continue
+                try:
+                    record = json.loads(item["record_json"])
+                except (TypeError, ValueError):
+                    continue
+                if type(record) is not dict or record.get("version") != 1:
+                    continue
+                obs = {
+                    **record,
+                    "context_key": item["context_key"],
+                    "context_json": item["context_json"],
+                }
+                rd_key = (item["role_key"], day)
+                by_role_day.setdefault(rd_key, []).append(obs)
+                max_rowid_by_role_day[rd_key] = max(max_rowid_by_role_day.get(rd_key, 0), item["rowid"])
+
+            deltas = {
+                rd_key: (_build_day_rollup_delta(obs_list), len(obs_list), max_rowid_by_role_day[rd_key])
+                for rd_key, obs_list in by_role_day.items()
+            }
+
+            for (rk, day), (delta_payload, added_count, max_rid) in deltas.items():
+                existing_row = connection.execute(
+                    f"SELECT source_row_count, max_rowid, archived_row_count, rollup_json "
+                    f"FROM {ROLLUPS_TABLE} WHERE role_key = ? AND day = ?",
+                    (rk, day),
+                ).fetchone()
+                existing_payload = None
+                prev_source = 0
+                prev_max_rid = 0
+                prev_archived = 0
+                if existing_row is not None:
+                    prev_source = int(existing_row["source_row_count"] or 0)
+                    prev_max_rid = int(existing_row["max_rowid"] or 0)
+                    prev_archived = int(existing_row["archived_row_count"] or 0)
+                    try:
+                        existing_payload = json.loads(existing_row["rollup_json"])
+                    except (TypeError, ValueError):
+                        existing_payload = None
+                merged_payload = _merge_day_rollups(existing_payload, delta_payload)
+                connection.execute(
+                    f"""INSERT INTO {ROLLUPS_TABLE}
+                        (role_key, day, source_row_count, max_rowid, archived_row_count, rollup_json, updated_at)
+                        VALUES (?, ?, ?, ?, ?, ?, ?)
+                        ON CONFLICT(role_key, day) DO UPDATE SET
+                            source_row_count = excluded.source_row_count,
+                            max_rowid = excluded.max_rowid,
+                            archived_row_count = excluded.archived_row_count,
+                            rollup_json = excluded.rollup_json,
+                            updated_at = excluded.updated_at""",
+                    (
+                        rk,
+                        day,
+                        prev_source + added_count,
+                        max(prev_max_rid, max_rid),
+                        prev_archived + added_count,
+                        encode(merged_payload),
+                        archived_at,
+                    ),
+                )
+                updated_rollup_keys.add((rk, day))
+
+            live_turn_ids = [item["turn_id"] for item in live_items]
+            live_marks = ",".join("?" for _ in live_turn_ids)
+            deleted = connection.execute(
+                f"DELETE FROM {CORE_OBS_TABLE} WHERE turn_id IN ({live_marks})",
+                tuple(live_turn_ids),
+            ).rowcount
+            from companion_v2.model_gateway.core_observations import remove_turns_from_observed_catalog
+            remove_turns_from_observed_catalog(
+                connection,
+                live_turn_ids,
+                deleted_revision_sum=sum(live_revisions[tid] for tid in live_turn_ids),
+            )
+            deleted_count = int(deleted or 0)
+            stats["core_rows_archived"] += deleted_count
+            if from_cap:
+                stats["core_rows_cap_archived"] += deleted_count
+            stats["core_bytes_reclaimed_estimate"] += sum(item["raw_bytes"] for item in live_items)
+            return deleted_count
 
     # 1. Archive cold astrbot_core_reply_observations into telemetry-archive.sqlite3
     #    after rolling up pricing-independent daily summaries into core_reply_daily_rollups.
@@ -631,130 +858,51 @@ def archive_cold_telemetry(
             )
             if not cold_rows:
                 break
-
-            resolved_rows: list[dict[str, Any]] = []
-            for row in cold_rows:
-                resolved_ctx = resolve_context_json(runtime, row["context_json"])
-                resolved_rows.append({
-                    "rowid": int(row["rowid"]),
-                    "turn_id": row["turn_id"],
-                    "revision": row["revision"],
-                    "role_key": row["role_key"],
-                    "context_key": row["context_key"],
-                    "scope_kind": row["scope_kind"],
-                    "context_json": resolved_ctx,
-                    "received_at": row["received_at"],
-                    "observed_at": row["observed_at"],
-                    "record_json": row["record_json"],
-                    "raw_bytes": len(str(row["record_json"] or "").encode("utf-8"))
-                    + len(str(row["context_json"] or "").encode("utf-8")),
-                })
-
-            archive_store.archive_core_rows(resolved_rows, archived_at=archived_at)
-
-            turn_ids = [item["turn_id"] for item in resolved_rows]
-            marks = ",".join("?" for _ in turn_ids)
-
-            with runtime.transaction() as connection:
-                # Re-verify which rows still exist in the primary table inside the
-                # same atomic transaction that updates rollups and deletes them.
-                # This ensures retries after a sidecar-committed/primary-rolled-back
-                # crash never silently drop rollup stats, while concurrent callers
-                # never double-count.
-                live_revisions = {
-                    row["turn_id"]: int(row["revision"] or 0)
-                    for row in connection.execute(
-                        f"SELECT turn_id, revision FROM {CORE_OBS_TABLE} WHERE turn_id IN ({marks})",
-                        tuple(turn_ids),
-                    ).fetchall()
-                }
-                live_items = [item for item in resolved_rows if item["turn_id"] in live_revisions]
-                if not live_items:
-                    continue
-
-                by_role_day: dict[tuple[str, str], list[dict[str, Any]]] = {}
-                max_rowid_by_role_day: dict[tuple[str, str], int] = {}
-                for item in live_items:
-                    day = str(item["received_at"] or "")[:10]
-                    if len(day) != 10:
-                        continue
-                    try:
-                        record = json.loads(item["record_json"])
-                    except (TypeError, ValueError):
-                        continue
-                    if type(record) is not dict or record.get("version") != 1:
-                        continue
-                    obs = {
-                        **record,
-                        "context_key": item["context_key"],
-                        "context_json": item["context_json"],
-                    }
-                    rd_key = (item["role_key"], day)
-                    by_role_day.setdefault(rd_key, []).append(obs)
-                    max_rowid_by_role_day[rd_key] = max(max_rowid_by_role_day.get(rd_key, 0), item["rowid"])
-
-                deltas = {
-                    rd_key: (_build_day_rollup_delta(obs_list), len(obs_list), max_rowid_by_role_day[rd_key])
-                    for rd_key, obs_list in by_role_day.items()
-                }
-
-                for (rk, day), (delta_payload, added_count, max_rid) in deltas.items():
-                    existing_row = connection.execute(
-                        f"SELECT source_row_count, max_rowid, archived_row_count, rollup_json "
-                        f"FROM {ROLLUPS_TABLE} WHERE role_key = ? AND day = ?",
-                        (rk, day),
-                    ).fetchone()
-                    existing_payload = None
-                    prev_source = 0
-                    prev_max_rid = 0
-                    prev_archived = 0
-                    if existing_row is not None:
-                        prev_source = int(existing_row["source_row_count"] or 0)
-                        prev_max_rid = int(existing_row["max_rowid"] or 0)
-                        prev_archived = int(existing_row["archived_row_count"] or 0)
-                        try:
-                            existing_payload = json.loads(existing_row["rollup_json"])
-                        except (TypeError, ValueError):
-                            existing_payload = None
-                    merged_payload = _merge_day_rollups(existing_payload, delta_payload)
-                    connection.execute(
-                        f"""INSERT INTO {ROLLUPS_TABLE}
-                            (role_key, day, source_row_count, max_rowid, archived_row_count, rollup_json, updated_at)
-                            VALUES (?, ?, ?, ?, ?, ?, ?)
-                            ON CONFLICT(role_key, day) DO UPDATE SET
-                                source_row_count = excluded.source_row_count,
-                                max_rowid = excluded.max_rowid,
-                                archived_row_count = excluded.archived_row_count,
-                                rollup_json = excluded.rollup_json,
-                                updated_at = excluded.updated_at""",
-                        (
-                            rk,
-                            day,
-                            prev_source + added_count,
-                            max(prev_max_rid, max_rid),
-                            prev_archived + added_count,
-                            encode(merged_payload),
-                            archived_at,
-                        ),
-                    )
-                    updated_rollup_keys.add((rk, day))
-
-                live_turn_ids = [item["turn_id"] for item in live_items]
-                live_marks = ",".join("?" for _ in live_turn_ids)
-                deleted = connection.execute(
-                    f"DELETE FROM {CORE_OBS_TABLE} WHERE turn_id IN ({live_marks})",
-                    tuple(live_turn_ids),
-                ).rowcount
-                from companion_v2.model_gateway.core_observations import remove_turns_from_observed_catalog
-                remove_turns_from_observed_catalog(
-                    connection,
-                    live_turn_ids,
-                    deleted_revision_sum=sum(live_revisions[tid] for tid in live_turn_ids),
-                )
-                stats["core_rows_archived"] += int(deleted or 0)
-                stats["core_bytes_reclaimed_estimate"] += sum(item["raw_bytes"] for item in live_items)
+            _archive_core_batch(cold_rows, from_cap=False)
 
     stats["core_rollup_days_updated"] = len(updated_rollup_keys)
+    slim_stats = slim_live_core_observations(
+        runtime,
+        batch_size=chunk,
+        now=now_utc,
+        detail_trim_days=min(DEFAULT_LIVE_DETAIL_TRIM_DAYS, effective_ttl),
+    )
+    stats["live_core_rows_slimmed"] = slim_stats["rows_slimmed"]
+    stats["live_core_bytes_reclaimed"] = slim_stats["bytes_reclaimed"]
+
+    # 1b. Enforce high-water row and byte bounds on live astrbot_core_reply_observations
+    #     by rolling oldest rows (older than hot_guard_iso) into rollups + sidecar archive.
+    if table_exists(runtime, CORE_OBS_TABLE) and (effective_max_rows > 0 or effective_max_bytes > 0):
+        for _ in range(64):
+            usage_row = runtime.read_one(
+                f"""SELECT COUNT(*) AS row_count,
+                           COALESCE(SUM(LENGTH(CAST(record_json AS BLOB)) + LENGTH(CAST(context_json AS BLOB))), 0) AS total_bytes
+                    FROM {CORE_OBS_TABLE}""",
+                (),
+            )
+            live_count = int(usage_row["row_count"] or 0) if usage_row is not None else 0
+            live_bytes = int(usage_row["total_bytes"] or 0) if usage_row is not None else 0
+            over_rows = effective_max_rows > 0 and live_count > effective_max_rows
+            over_bytes = effective_max_bytes > 0 and live_bytes > effective_max_bytes
+            if not over_rows and not over_bytes:
+                break
+            excess_rows = max(1, live_count - effective_max_rows) if over_rows else chunk
+            take = min(chunk, excess_rows)
+            cap_rows = runtime.read_all(
+                f"""SELECT rowid, turn_id, revision, role_key, context_key, scope_kind,
+                           context_json, received_at, observed_at, record_json
+                    FROM {CORE_OBS_TABLE}
+                    WHERE received_at < ?
+                    ORDER BY received_at ASC, rowid ASC
+                    LIMIT ?""",
+                (hot_guard_iso, take),
+            )
+            if not cap_rows:
+                break
+            archived_now = _archive_core_batch(cap_rows, from_cap=True)
+            if archived_now <= 0:
+                break
+        stats["core_rollup_days_updated"] = len(updated_rollup_keys)
 
     # 2. Archive heavyweight cold laya_decision_events request_json / response_json payloads
     #    and NULL them in place so live counters, outcomes, and indexes stay intact.
@@ -797,4 +945,168 @@ def archive_cold_telemetry(
                 stats["laya_payloads_archived"] += int(updated or 0)
                 stats["laya_bytes_reclaimed_estimate"] += reclaimed_bytes
 
+    if (stats["core_rows_archived"] > 0 or stats["live_core_rows_slimmed"] > 0
+            or stats["laya_payloads_archived"] > 0):
+        try:
+            with runtime.transaction() as connection:
+                connection.execute("PRAGMA optimize")
+        except Exception:
+            pass
+
+    return stats
+
+
+def _prefix_upper_bound(prefix: str) -> str:
+    return prefix[:-1] + chr(ord(prefix[-1]) + 1)
+
+
+def _parse_utc_timestamp(raw: Any) -> datetime | None:
+    if not isinstance(raw, str):
+        return None
+    text = raw.strip()
+    if not text:
+        return None
+    if text.endswith("Z"):
+        text = text[:-1] + "+00:00"
+    try:
+        parsed = datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        return parsed.replace(tzinfo=timezone.utc)
+    return parsed.astimezone(timezone.utc)
+
+
+def _delete_metadata_keys_in_batches(runtime: Any, keys: list[str], *, batch_size: int = 256) -> int:
+    if not keys:
+        return 0
+    deleted = 0
+    step = max(16, min(500, int(batch_size)))
+    for offset in range(0, len(keys), step):
+        chunk = keys[offset : offset + step]
+        marks = ",".join("?" for _ in chunk)
+        with runtime.transaction() as connection:
+            cursor = connection.execute(
+                f"DELETE FROM runtime_metadata WHERE key IN ({marks})",
+                tuple(chunk),
+            )
+            deleted += max(0, int(cursor.rowcount or 0))
+    return deleted
+
+
+def prune_expired_runtime_metadata(
+    runtime: Any,
+    *,
+    ttl_days: int = DEFAULT_TELEMETRY_TTL_DAYS,
+    sample_pending_ttl_days: int = DEFAULT_SAMPLE_PENDING_TTL_DAYS,
+    legacy_stage_keep: int = DEFAULT_LEGACY_EXPRESSION_STAGE_KEEP,
+    now: datetime | None = None,
+    batch_size: int = 256,
+) -> dict[str, Any]:
+    """Safely prune expired ephemeral entries from ``runtime_metadata``.
+
+    Strictly limited to four verified ephemeral namespaces (all scanned via primary-key
+    prefix ranges ``key >= prefix AND key < upper``):
+
+    1. ``role.expression.feedback.injection.v1:*`` whose JSON ``staged_at`` is older
+       than ``ttl_days`` (live feedback window is 10 minutes; undelivered/aborted turns
+       can otherwise leak rows indefinitely).
+    2. ``role.expression.feedback.pending.v1:*`` whose JSON ``delivered_at`` is older
+       than ``ttl_days``.
+    3. ``astrbot.core-expression-stage.*`` whose ISO timestamp is older than ``ttl_days``,
+       plus legacy ``"true"`` markers beyond the most recent ``legacy_stage_keep`` rows.
+    4. ``expression.sample_review.v1:*`` ONLY when ``state == "pending"``, ``decided_at``
+       is ``None``, and ``seen_at`` is older than ``sample_pending_ttl_days`` (default 30d).
+
+    Permanent user decisions (``approved`` / ``rejected`` sample reviews), usage counters,
+    and ``astrbot.core-tool.native-tool-*`` album projection entries are NEVER deleted.
+    """
+    effective_ttl = max(1, min(3650, int(ttl_days)))
+    effective_sample_ttl = max(1, min(3650, int(sample_pending_ttl_days)))
+    keep_legacy = max(0, int(legacy_stage_keep))
+    now_utc = (now or datetime.now(timezone.utc)).astimezone(timezone.utc)
+    cutoff_dt = now_utc - timedelta(days=effective_ttl)
+    sample_cutoff_dt = now_utc - timedelta(days=effective_sample_ttl)
+
+    stats: dict[str, Any] = {
+        "ttl_days": effective_ttl,
+        "sample_pending_ttl_days": effective_sample_ttl,
+        "cutoff_iso": cutoff_dt.isoformat(),
+        "sample_cutoff_iso": sample_cutoff_dt.isoformat(),
+        "feedback_injection_pruned": 0,
+        "feedback_pending_pruned": 0,
+        "expression_stage_pruned": 0,
+        "sample_review_pending_pruned": 0,
+        "total_pruned": 0,
+    }
+    if not table_exists(runtime, "runtime_metadata"):
+        return stats
+
+    def _collect_json_expired(prefix: str, field: str, cutoff: datetime, *, pending_only: bool = False) -> list[str]:
+        rows = runtime.read_all(
+            "SELECT key, value FROM runtime_metadata WHERE key >= ? AND key < ?",
+            (prefix, _prefix_upper_bound(prefix)),
+        )
+        expired: list[str] = []
+        for row in rows:
+            try:
+                doc = json.loads(row["value"])
+            except (TypeError, ValueError):
+                continue
+            if type(doc) is not dict:
+                continue
+            if pending_only and (doc.get("state") != "pending" or doc.get("decided_at") is not None):
+                continue
+            ts = _parse_utc_timestamp(doc.get(field))
+            if ts is not None and ts < cutoff:
+                expired.append(str(row["key"]))
+        return expired
+
+    expired_injection = _collect_json_expired(_FEEDBACK_INJECTION_PREFIX, "staged_at", cutoff_dt)
+    stats["feedback_injection_pruned"] = _delete_metadata_keys_in_batches(
+        runtime, expired_injection, batch_size=batch_size
+    )
+
+    expired_pending = _collect_json_expired(_FEEDBACK_PENDING_PREFIX, "delivered_at", cutoff_dt)
+    stats["feedback_pending_pruned"] = _delete_metadata_keys_in_batches(
+        runtime, expired_pending, batch_size=batch_size
+    )
+
+    stage_rows = runtime.read_all(
+        "SELECT rowid, key, value FROM runtime_metadata WHERE key >= ? AND key < ?",
+        (_CORE_EXPRESSION_STAGE_PREFIX, _prefix_upper_bound(_CORE_EXPRESSION_STAGE_PREFIX)),
+    )
+    expired_stage: list[str] = []
+    legacy_stage: list[tuple[int, str]] = []
+    for row in stage_rows:
+        raw_val = str(row["value"] or "").strip()
+        if raw_val == "true":
+            legacy_stage.append((int(row["rowid"]), str(row["key"])))
+            continue
+        ts = _parse_utc_timestamp(raw_val)
+        if ts is not None and ts < cutoff_dt:
+            expired_stage.append(str(row["key"]))
+    if len(legacy_stage) > keep_legacy:
+        legacy_stage.sort(key=lambda item: item[0], reverse=True)
+        expired_stage.extend(key for _, key in legacy_stage[keep_legacy:])
+    stats["expression_stage_pruned"] = _delete_metadata_keys_in_batches(
+        runtime, expired_stage, batch_size=batch_size
+    )
+
+    expired_sample_pending = _collect_json_expired(
+        _SAMPLE_REVIEW_PREFIX,
+        "seen_at",
+        sample_cutoff_dt,
+        pending_only=True,
+    )
+    stats["sample_review_pending_pruned"] = _delete_metadata_keys_in_batches(
+        runtime, expired_sample_pending, batch_size=batch_size
+    )
+
+    stats["total_pruned"] = (
+        stats["feedback_injection_pruned"]
+        + stats["feedback_pending_pruned"]
+        + stats["expression_stage_pruned"]
+        + stats["sample_review_pending_pruned"]
+    )
     return stats

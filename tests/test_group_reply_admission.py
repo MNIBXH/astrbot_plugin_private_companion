@@ -19,6 +19,8 @@ from astrbot.core.config import DEFAULT_CONFIG
 from astrbot.core.pipeline.process_stage.stage import ProcessStage
 from companion_v2.conversation.reset import ConversationWindow, reset_window
 from astrbot_host.core_reply import CORE_REPLY_CONTEXT_EXTRA, activate_core_reply_delivery_guard
+from astrbot_host.turn_intent_router import TURN_INTENT_BUNDLE_EXTRA
+from companion_v2.decision.turn_intent_bundle import TurnIntentBundle
 from astrbot.core.agent.message import Message, ToolCall
 from astrbot.core.message.components import Plain
 from astrbot.core.message.message_event_result import MessageChain
@@ -97,6 +99,52 @@ class GroupReplyAdmissionTests(GroupFixture, unittest.IsolatedAsyncioTestCase):
         owner.write(target, fields, changes={"conversation.presentation." + key: value for key, value in changes.items()},
                     reset=(), expected_revision=owner.read(target, fields).revision, observed_at=self.clock.now())
         return context
+
+    async def test_delayed_standalone_mention_revokes_unsent_group_reply(self):
+        first = self.event("late-target-question", "这个问题有人知道怎么处理吗")
+        prepared = await self.core_turn(first)
+        other_sender = self.event("other-mention", "", sender="201")
+        other_sender.message_obj.message = [NS(type="At", qq="202")]
+        await self.plugin.observe_companion_group_early(other_sender)
+        self.assertTrue((await self.controller.authorize_core_reply(first, prepared)).is_success)
+
+        self.clock.advance(timedelta(seconds=6))
+        redirect = self.event("late-target-mention", "")
+        redirect.message_obj.message = [NS(type="At", qq="202")]
+        await self.plugin.observe_companion_group_early(redirect)
+        await self.plugin.receive_companion_message(redirect)
+        self.assertTrue(redirect.call_llm)
+        result = await self.controller.authorize_core_reply(first, prepared)
+        self.assertEqual(result.failure.code, "group_addressed_elsewhere")
+        await self.core_send(first)
+        self.assertEqual(first.sent, [])
+        saved = self.admission.recorded_core_reply(prepared["context"], prepared["event_id"])
+        self.assertEqual((saved["send_state"], saved["send_returns"]), ("denied", 0))
+
+    async def test_group_pause_wakeup_name_release_owner_and_expiry(self):
+        await self.configure(group_wakeup_bot_name="小柚")
+        pause = self.event("pause-group", "小柚，先安静一会儿")
+        await self.plugin.observe_companion_group_early(pause)
+        await self.plugin.receive_companion_message(pause)
+        self.assertTrue(pause.call_llm)
+
+        blocked = self.event("during-pause", "你听得见吗？", mention=True)
+        self.assertEqual((await self.candidate(blocked))["reason"], "group_quiet")
+        stranger = self.event("stranger-release", "可以说话了", sender="201")
+        await self.plugin.observe_companion_group_early(stranger)
+        self.assertEqual((await self.candidate(self.event("still-paused", "你听得见吗？", mention=True)))["reason"],
+                         "group_quiet")
+        released = self.event("owner-release", "回来吧")
+        await self.plugin.observe_companion_group_early(released)
+        self.assertTrue((await self.candidate(self.event("after-release", "你听得见吗？", mention=True)))["admitted"])
+
+        pause_again = self.event("pause-again", "消停会", mention=True)
+        await self.plugin.observe_companion_group_early(pause_again)
+        self.assertTrue(
+            (await self.candidate(self.event("other-group", "你好", mention=True, target="group-b")))["admitted"]
+        )
+        self.clock.advance(timedelta(minutes=10))
+        self.assertTrue((await self.candidate(self.event("after-expiry", "你好", mention=True)))["admitted"])
 
     async def test_cleanup_role_defaults_preserve_explicit_group_overrides(self):
         context = (await self.controller.observe_group_early(self.group_event(identifier="reply-role-scope"))).unwrap()
@@ -178,6 +226,10 @@ class GroupReplyAdmissionTests(GroupFixture, unittest.IsolatedAsyncioTestCase):
         self.configure_participation(context, enable_group_interjection=True, group_interject_max_daily=0,
                                      group_interject_min_interval_minutes=33)
         event = self.event("core-effective-hints", "这也太离谱了")
+        event.set_extra(
+            TURN_INTENT_BUNDLE_EXTRA,
+            TurnIntentBundle(source="laya_bundle", group_mood="playful_tease", evaluated_heads=("group_mood",)),
+        )
         prepared = await self.core_turn(event)
         self.assertIn("group_participation", prepared["context_sections"])
         payload, facts = self._participation_facts(event)
@@ -247,6 +299,10 @@ class GroupReplyAdmissionTests(GroupFixture, unittest.IsolatedAsyncioTestCase):
         self.configure_participation(context, enable_group_interjection=True, group_interject_max_daily=2,
                                      group_interject_min_interval_minutes=33)
         event = self.event("core-autonomous-1", "这也太离谱了")
+        event.set_extra(
+            TURN_INTENT_BUNDLE_EXTRA,
+            TurnIntentBundle(source="laya_bundle", group_mood="playful_tease", evaluated_heads=("group_mood",)),
+        )
         prepared = await self.core_turn(event)
         await self.choose(event, "reply", reason="这个梗自然能接上")
         await self.core_send(event, "哈哈真的离谱")
@@ -318,7 +374,14 @@ class GroupReplyAdmissionTests(GroupFixture, unittest.IsolatedAsyncioTestCase):
         owner.write(target, fields, changes={CONFIG_GROUP + ".enable_group_interjection": True}, reset=(),
                     expected_revision=owner.read(target, fields).revision, observed_at=self.clock.now())
         self.assertFalse((await self.candidate(self.event("no-opening", "晚饭吃面")))["admitted"])
-        self.assertEqual((await self.candidate(self.event("opening", "这也太离谱了")))["reason"], "interjection")
+        # Without a Laya bundle, slang text alone no longer fires a hardcoded Chinese regex.
+        self.assertFalse((await self.candidate(self.event("no-bundle-opening", "这也太离谱了")))["admitted"])
+        opening_event = self.event("opening", "这也太离谱了")
+        opening_event.set_extra(
+            TURN_INTENT_BUNDLE_EXTRA,
+            TurnIntentBundle(source="laya_bundle", group_mood="playful_tease", evaluated_heads=("group_mood",)),
+        )
+        self.assertEqual((await self.candidate(opening_event))["reason"], "interjection")
         for index in range(3):
             self.clock.advance(timedelta(seconds=1))
             self.assertFalse((await self.candidate(self.event("silent-repeat-" + str(index), "好", sender=str(210 + index))))["admitted"])
