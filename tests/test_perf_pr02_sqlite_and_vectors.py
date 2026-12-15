@@ -90,12 +90,12 @@ class AdaptivePoolAndPragmaTests(unittest.TestCase):
     def test_memory_adaptive_pragmas_cover_low_mid_high_and_ultra_hosts(self):
         cases = (
             # (mem_bytes, cpu_count, tier, pool_size, writer_cache, reader_cache, mmap_size, journal_limit)
-            (1 * 1024**3, 2, "low", 2, -8192, -8192, 0, 16 * 1024 * 1024),
-            (2 * 1024**3, 2, "low", 2, -8192, -8192, 0, 16 * 1024 * 1024),
-            (4 * 1024**3, 2, "medium", 3, -32768, -16384, 128 * 1024 * 1024, 32 * 1024 * 1024),
-            (4 * 1024**3, 4, "medium", 4, -32768, -16384, 128 * 1024 * 1024, 32 * 1024 * 1024),
-            (8 * 1024**3, 8, "high", 4, -65536, -65536, 256 * 1024 * 1024, 64 * 1024 * 1024),
-            (32 * 1024**3, 16, "ultra", 8, -131072, -65536, 1024 * 1024 * 1024, 64 * 1024 * 1024),
+            (1 * 1024**3, 2, "low", 4, -8192, -8192, 0, 16 * 1024 * 1024),
+            (2 * 1024**3, 2, "low", 4, -8192, -8192, 0, 16 * 1024 * 1024),
+            (4 * 1024**3, 2, "medium", 6, -32768, -16384, 128 * 1024 * 1024, 32 * 1024 * 1024),
+            (4 * 1024**3, 4, "medium", 6, -32768, -16384, 128 * 1024 * 1024, 32 * 1024 * 1024),
+            (8 * 1024**3, 8, "high", 8, -65536, -65536, 256 * 1024 * 1024, 64 * 1024 * 1024),
+            (32 * 1024**3, 16, "ultra", 16, -131072, -65536, 1024 * 1024 * 1024, 64 * 1024 * 1024),
         )
         for mem_bytes, cpus, tier, pool_size, writer_cache, reader_cache, mmap_size, j_limit in cases:
             with self.subTest(tier=tier, cpus=cpus), TemporaryDirectory(prefix=f"pr02-ram-{tier}-") as tmp:
@@ -142,17 +142,23 @@ class AdaptivePoolAndPragmaTests(unittest.TestCase):
                     ("rk", "2026-11-23"),
                 )
                 self.assertIn("COVERING INDEX idx_core_reply_role_watermark", plan_wm)
+                plan_ctx = _explain(
+                    runtime,
+                    "SELECT context_hash FROM conversation_contexts "
+                    "WHERE json_extract(context_json, '$.role_binding.scope.native_scope_id') = ? "
+                    "AND json_extract(context_json, '$.role_binding.scope.session_id') = ? "
+                    "AND json_extract(context_json, '$.role_binding.scope.conversation_id') = ?",
+                    ("n1", "s1", "c1"),
+                )
+                self.assertIn("COVERING INDEX idx_conversation_contexts_role_scope", plan_ctx)
                 plan_diag = _explain(
                     runtime,
-                    "SELECT record_json FROM astrbot_core_reply_observations "
-                    "WHERE role_key = ? AND scope_kind = ? "
-                    "AND json_extract(context_json, '$.role_binding.scope.native_scope_id') = ? "
-                    "AND json_extract(context_json, '$.role_binding.scope.session_id') = ? "
-                    "AND json_extract(context_json, '$.role_binding.scope.conversation_id') = ? "
+                    "SELECT turn_id, received_at FROM astrbot_core_reply_observations "
+                    "WHERE role_key = ? AND scope_kind = ? AND context_hash IN (?) "
                     "ORDER BY received_at DESC, turn_id DESC LIMIT 20",
-                    ("rk", "private", "n1", "s1", "c1"),
+                    ("rk", "private", "h1"),
                 )
-                self.assertIn("idx_core_reply_scope_lookup", plan_diag)
+                self.assertIn("COVERING INDEX idx_core_reply_role_scope_ctxhash", plan_diag)
 
                 # Verify per-table write tracker increments on repeated identical SQL statements.
                 groups = (frozenset(("runtime_metadata",)), frozenset(("sources",)))
