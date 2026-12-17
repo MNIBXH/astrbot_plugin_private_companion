@@ -41,9 +41,9 @@ VERSION = "conversation.group_participation.v1"
 SKIPPED = "group_participation_skipped"
 logger = logging.getLogger(__name__)
 INSTRUCTION = """以原人格旁听群聊，收到消息不等于有人在问你。结合话题、发言对象、已有回答和最近参与情况，判断此刻接话是否自然、有内容；他人之间的交流可以安静听着，不依赖固定关键词或回复配额。
-明确 @ 你时结合原句判断你是回答者、听众还是被谈论对象；需要你回答时正常回应；未被明确 @ 而准备接话时，先调用 group.participation.choose，mode=reply，reason 简短说明参与缘由（称呼、引用、求助、补话等），只记录原因，不向群里发判断过程。随后按需使用工具与回复。
-不适合参与时调用 choose，mode=skip，reason 可省略。本轮到此结束，不发空消息、占位或“我选择不回复”。可以同时记录已授权的互动学习或反馈，不能先做业务操作再旁听，也不能用 skip 撤销已发生的操作。这个决定只针对本轮，不建立长期拒绝规则，不在无新消息时另起对话。
-未点名、专名不明或缺少媒体内容时可以 skip；明确向你求助但材料不足时简短问清。若本轮有合适表情原图且足够表达即时态度，可先 reply 再只发图；表情不能代替问题答案。"""
+明确 @ 你时结合原句判断你是回答者、听众还是被谈论对象；决定接话时直接写出回复，不要先调用 group.participation.choose，也不向群里发判断过程；随后按需使用工具与回复。
+只有不适合参与或需要等待时才调用 choose，mode=skip，reason 可省略。本轮到此结束，不发空消息、占位或“我选择不回复”。可以同时记录已授权的互动学习或反馈，不能先做业务操作再旁听，也不能用 skip 撤销已发生的操作。这个决定只针对本轮，不建立长期拒绝规则，不在无新消息时另起对话。
+未点名、专名不明或缺少媒体内容时可以 skip；明确向你求助但材料不足时简短问清。若本轮有合适表情原图且足够表达即时态度，可直接用工具选发该图；表情不能代替问题答案。"""
 
 CONFIG_GROUP = "conversation.group_participation"
 CONFIG_OWNER = "conversation.group_participation"
@@ -81,6 +81,8 @@ CONFIG_DEFAULTS = {
     "enable_group_behavior_imitation": True,
     "enable_group_behavior_feedback": True,
     "group_behavior_guidance": "",
+    "sleep_mute_group_enabled": False,
+    "sleep_mute_group_allow_wake": "none",
 }
 CONFIG_LIMITS = {"group_topic_thread_max": (3, 40),
                  "group_interject_min_interval_minutes": (0, 1440),
@@ -94,6 +96,8 @@ CONFIG_COUNTS = tuple(key for key, value in CONFIG_DEFAULTS.items() if type(valu
 CONFIG_PROBABILITIES = tuple(key for key, value in CONFIG_DEFAULTS.items() if type(value) is float)
 CONFIG_INTERRUPT_TEXT = "group_repeat_interrupt_text"
 CONFIG_INTERRUPT_IMAGE = "group_repeat_interrupt_image_path"
+CONFIG_SLEEP_MUTE_ALLOW_WAKE = "sleep_mute_group_allow_wake"
+SLEEP_MUTE_ALLOW_WAKE_MODES = ("none", "mention", "urgent_mention")
 MAX_INTERRUPT_TEXT = 80
 MAX_INTERRUPT_IMAGE_PATH = 4096
 
@@ -135,6 +139,16 @@ def validate_interrupt_image_path(path):
     return path
 
 
+def validate_sleep_mute_allow_wake(mode):
+    """Closed wake-override enum for sleeping group-chat muting."""
+    if type(mode) is not str or mode not in SLEEP_MUTE_ALLOW_WAKE_MODES:
+        raise ConfigurationError(
+            "group_participation_configuration",
+            "sleep_mute_group_allow_wake must be one of: none, mention, urgent_mention",
+        )
+    return mode
+
+
 class GroupParticipationConfigurationOwner(SparseConfigurationOwner):
     """Window-scoped group participation settings.
 
@@ -172,6 +186,9 @@ def _check_interrupt_text(fields):
     guidance = fields.get(CONFIG_GROUP + ".group_behavior_guidance")
     if guidance is not None and (type(guidance.value) is not str or len(guidance.value) > 1200):
         raise ConfigurationError("group_participation_configuration", "behavior guidance must be at most 1200 characters")
+    allow_wake = fields.get(CONFIG_GROUP + "." + CONFIG_SLEEP_MUTE_ALLOW_WAKE)
+    if allow_wake is not None:
+        validate_sleep_mute_allow_wake(allow_wake.value)
 
 
 def group_participation_settings(runtime, context):
@@ -199,6 +216,7 @@ def group_participation_settings(runtime, context):
     validate_interrupt_image_path(settings[CONFIG_INTERRUPT_IMAGE])
     if type(settings["group_behavior_guidance"]) is not str or len(settings["group_behavior_guidance"]) > 1200:
         raise ConfigurationError("group_participation_configuration", "behavior guidance must be at most 1200 characters")
+    validate_sleep_mute_allow_wake(settings[CONFIG_SLEEP_MUTE_ALLOW_WAKE])
     return settings
 
 
@@ -245,11 +263,11 @@ class GroupParticipation:
                 and any(reason != "role_choice" for reason in admission["reasons"])):
             reasons = "、".join(REASONS[reason] for reason in admission["reasons"] if reason in REASONS)
             instruction += ("\n本轮没有明确 @，入站候选依据是：" + reasons
-                            + "。候选只表示可以考虑参与；仍须按当前语境判断，不适合就 skip，"
-                            "决定接话时先记录 mode=reply 和简短 reason。")
+                            + "。候选只表示可以考虑参与；仍须按当前语境判断，不适合就调用 choose(mode=skip)，"
+                            "决定接话时直接写出回复，不要先调用 group.participation.choose。")
             if any(reason in ("active_follow_up", "reply_follow_up") for reason in admission["reasons"]):
                 instruction += ("这是机器人上一轮互动后的非点名接话候选，发言者可能是另一位群成员；结合上一轮群聊上下文，"
-                                "若仍在回答你的追问、补充刚才未说完的信息或顺着刚才与你的话头继续交流，可自然接住（mode=reply）；"
+                                "若仍在回答你的追问、补充刚才未说完的信息或顺着刚才与你的话头继续交流，可直接自然接住回复；"
                                 "若对话已收尾或对方已转向他人，则选择 skip。时间接近和话题相关都不等于仍在向你说话，"
                                 "不要为了保持对话而逐句跟答，也不必反复回应礼貌收尾。")
         saved = json.loads(batch["contributions_json"])
@@ -304,6 +322,69 @@ class GroupParticipation:
             cooldown_seconds=air["group_air_guard_cooldown_seconds"],
         )
 
+    def evaluate_air_guard(
+        self,
+        context,
+        instruction,
+        *,
+        at,
+        settings,
+        reason: str,
+        addressed: bool,
+        event_id: str = "",
+        closeout=None,
+    ):
+        """Evaluate ``group_air_guard_mode`` via ``group_high_intensity`` reusing ``GroupSpeechLedger``."""
+        air = group_air_settings(settings)
+        mode = air.get("group_air_guard_mode", group_high_intensity.DEFAULT_GROUP_AIR_GUARD_MODE)
+        active_closeout = (
+            closeout
+            if closeout is not None
+            else self.high_intensity_state(context, instruction, at=at, settings=settings)
+        )
+        if mode == "prompt_hint":
+            return group_high_intensity.evaluate_group_air_guard(
+                mode,
+                group_high_intensity.GroupAirGuardInput(
+                    reason=reason,
+                    addressed=addressed,
+                    at=at,
+                    closeout=active_closeout,
+                    window_seconds=air["group_air_guard_window_seconds"],
+                    max_bot_replies=air["group_air_guard_max_bot_replies"],
+                    owner_key=owner_key(context),
+                    event_id=str(event_id or ""),
+                ),
+            )
+        items, turns = self.admission.native_participation_history(context, instruction, at=at)
+        bot_rounds = tuple(
+            when for turn in turns
+            if (when := parse_moment(turn.get("returned_at"))) is not None
+        )
+        member_timestamps = tuple(
+            when for item in items
+            if item.get("kind") == "member"
+            and (when := parse_moment(item.get("received_at"))) is not None
+        )
+        owner = owner_key(context)
+        ledger_record = self.speech.load(owner)
+        return group_high_intensity.evaluate_group_air_guard(
+            mode,
+            group_high_intensity.GroupAirGuardInput(
+                reason=reason,
+                addressed=addressed,
+                at=at,
+                closeout=active_closeout,
+                bot_rounds=bot_rounds,
+                recent_member_timestamps=member_timestamps,
+                ledger_record=ledger_record,
+                window_seconds=air["group_air_guard_window_seconds"],
+                max_bot_replies=air["group_air_guard_max_bot_replies"],
+                owner_key=owner,
+                event_id=str(event_id or ""),
+            ),
+        )
+
     def _build_turn(self, context, request, settings):
         """Derive every participation reference for one group turn, without writing.
 
@@ -354,7 +435,7 @@ class GroupParticipation:
                 "mentioned": any(marker in text for text in texts for marker in ADDRESS_MARKERS),
                 "day": day_key(at, self.messages.timezone_name), "act": act, "act_signature": signature}
 
-    def observe_early(self, context, *, text, speaker_id, received_at, event_id=None):
+    def observe_early(self, context, *, text, speaker_id, received_at, event_id=None, turn_intent_bundle=None):
         """Fold one authenticated group message before reply admission.
 
         V1's observation hook ran even when its later reply path chose to stay
@@ -388,7 +469,8 @@ class GroupParticipation:
                 "text": text,
             },))[0]
             observation = observe(self.records, owner=owner_key(context), settings=settings,
-                                  items=(item,), at=received_at, current_speaker=speaker_id)
+                                  items=(item,), at=received_at, current_speaker=speaker_id,
+                                  turn_intent_bundle=turn_intent_bundle)
             records = observation["records"]
             if not records:
                 return False
