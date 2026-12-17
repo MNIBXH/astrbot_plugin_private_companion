@@ -30,7 +30,12 @@ import sqlite3
 import threading
 from typing import Any
 
-from companion_v2.storage.runtime import table_exists
+from companion_v2.storage.read_cache import (
+    _TransientReadError,
+    cached_read,
+    transient_read_error,
+)
+from companion_v2.storage.runtime import StorageOpenError, table_exists
 
 ROLE_BLOB_PREFIX = "blob:"
 ROLE_BLOB_MIN_BYTES = 128
@@ -45,6 +50,7 @@ _HEX_CHARS = frozenset("0123456789abcdef")
 _ROLE_CACHE_MAX = 512
 _CONTEXT_CACHE_MAX = 2048
 _UNHASHED_PER_RUNTIME_MAX = 32
+_MATCHING_HASHES_PER_RUNTIME_MAX = 256
 _CACHE_LOCK = threading.Lock()
 _ROLE_BLOB_CACHE: OrderedDict[str, str] = OrderedDict()
 _CONTEXT_CACHE: OrderedDict[str, str] = OrderedDict()
@@ -54,6 +60,7 @@ _UNHASHED_ALLOWED_TABLES = frozenset((
     "conversation_native_observations",
     "astrbot_core_reply_observations",
 ))
+_CONTEXT_HASH_TABLES = frozenset(("conversation_contexts",))
 
 DEDUP_TABLE_STATEMENTS = (
     """CREATE TABLE IF NOT EXISTS role_instruction_blobs (
@@ -78,6 +85,69 @@ DEDUP_INDEX_STATEMENTS = (
     "ON conversation_contexts(context_key)",
     "CREATE INDEX IF NOT EXISTS idx_conversation_contexts_kind_role "
     "ON conversation_contexts(scope_kind, role_binding_key)",
+    # Covering expression indexes so ``matching_context_hashes`` seeks directly
+    # without scanning ``conversation_contexts`` or touching table pages.
+    "CREATE INDEX IF NOT EXISTS idx_conversation_contexts_role_scope "
+    "ON conversation_contexts("
+    "json_extract(context_json, '$.role_binding.scope.native_scope_id'), "
+    "json_extract(context_json, '$.role_binding.scope.session_id'), "
+    "json_extract(context_json, '$.role_binding.scope.conversation_id'), "
+    "context_hash)",
+    "CREATE INDEX IF NOT EXISTS idx_conversation_contexts_audience_scope "
+    "ON conversation_contexts("
+    "json_extract(context_json, '$.audience.scope.installation_id'), "
+    "json_extract(context_json, '$.audience.scope.platform'), "
+    "json_extract(context_json, '$.audience.scope.kind'), "
+    "json_extract(context_json, '$.audience.scope.native_scope_id'), "
+    "json_extract(context_json, '$.audience.scope.bot_id'), "
+    "json_extract(context_json, '$.audience.scope.account_id'), "
+    "json_extract(context_json, '$.audience.scope.session_id'), "
+    "context_hash)",
+    "CREATE INDEX IF NOT EXISTS idx_conversation_contexts_role_bot_inst "
+    "ON conversation_contexts("
+    "json_extract(context_json, '$.role_binding.role.subject_id'), "
+    "json_extract(context_json, '$.role_binding.scope.bot_id'), "
+    "json_extract(context_json, '$.role_binding.scope.installation_id'), "
+    "scope_kind, "
+    "json_extract(context_json, '$.actor.subject.subject_id'), "
+    "context_hash)",
+    # Covering index for ``scope_family`` private and group window resolution.
+    "CREATE INDEX IF NOT EXISTS idx_conversation_contexts_scope_family "
+    "ON conversation_contexts("
+    "json_extract(context_json, '$.role_binding.scope.installation_id'), "
+    "json_extract(context_json, '$.role_binding.scope.platform'), "
+    "json_extract(context_json, '$.role_binding.scope.bot_id'), "
+    "json_extract(context_json, '$.role_binding.scope.account_id'), "
+    "json_extract(context_json, '$.role_binding.scope.native_scope_id'), "
+    "json_extract(context_json, '$.audience.scope.kind'), "
+    "json_extract(context_json, '$.role_binding.role.subject_id'), "
+    "context_hash)",
+    # Covering index for cross-account link context and history lookups.
+    "CREATE INDEX IF NOT EXISTS idx_conversation_contexts_account_link "
+    "ON conversation_contexts("
+    "json_extract(context_json, '$.actor.subject.subject_id'), "
+    "json_extract(context_json, '$.audience.scope.platform'), "
+    "json_extract(context_json, '$.audience.scope.bot_id'), "
+    "json_extract(context_json, '$.audience.scope.account_id'), "
+    "json_extract(context_json, '$.audience.scope.native_scope_id'), "
+    "json_extract(context_json, '$.role_binding.role.subject_id'), "
+    "scope_kind, "
+    "context_hash)",
+)
+
+# Dead expression indexes whose ``json_extract(context_json, ...)`` keys evaluate
+# to NULL on every deduplicated ``{"_ctx_ref":"<sha256>"}`` row, plus the unused
+# duplicate ``conversation_native_turn_context_idx`` superseded by
+# ``conversation_native_turn_context_recent_idx``.
+DEAD_NATIVE_INDEX_NAMES = (
+    "conversation_native_input_role_idx",
+    "conversation_native_observations_private_participant_idx",
+    "conversation_native_obs_role_input_recent_idx",
+    "conversation_native_scope_idx",
+    "conversation_native_turns_scope_family_idx",
+    "conversation_native_turns_private_participant_idx",
+    "idx_core_reply_scope_lookup",
+    "conversation_native_turn_context_idx",
 )
 
 
@@ -149,12 +219,41 @@ def _has_table(runtime_or_conn: Any, table_name: str) -> bool:
     return table_exists(runtime_or_conn, table_name)
 
 
-def ensure_dedup_tables(connection: sqlite3.Connection) -> None:
+def ensure_dedup_tables(connection: sqlite3.Connection) -> bool:
     """Idempotently create dedup lookup tables and indexes on an open connection."""
+    existing_indexes = {
+        row[0]
+        for row in connection.execute(
+            "SELECT name FROM sqlite_master WHERE type = 'index' AND name IS NOT NULL"
+        )
+    }
     for statement in DEDUP_TABLE_STATEMENTS:
         connection.execute(statement)
     for statement in DEDUP_INDEX_STATEMENTS:
         connection.execute(statement)
+    after_indexes = {
+        row[0]
+        for row in connection.execute(
+            "SELECT name FROM sqlite_master WHERE type = 'index' AND name IS NOT NULL"
+        )
+    }
+    return after_indexes != existing_indexes
+
+
+def drop_dead_native_indexes(connection: sqlite3.Connection) -> tuple[str, ...]:
+    """Idempotently drop superseded all-NULL ``json_extract(context_json)`` and redundant indexes."""
+    existing = {
+        row[0]
+        for row in connection.execute(
+            "SELECT name FROM sqlite_master WHERE type = 'index' AND name IS NOT NULL"
+        )
+    }
+    dropped: list[str] = []
+    for index_name in DEAD_NATIVE_INDEX_NAMES:
+        if index_name in existing:
+            connection.execute(f"DROP INDEX IF EXISTS {index_name}")
+            dropped.append(index_name)
+    return tuple(dropped)
 
 
 # ---------------------------------------------------------------------------
@@ -303,8 +402,21 @@ def store_context_json(
     return make_context_ref(digest_hex), digest_hex
 
 
-def _batch_warm_context_cache(runtime_or_conn: Any, hashes: list[str]) -> None:
-    if not hashes or not _has_table(runtime_or_conn, "conversation_contexts"):
+def _batch_warm_context_cache(
+    runtime_or_conn: Any,
+    hashes: list[str],
+    *,
+    raise_on_transient: bool = False,
+) -> None:
+    if not hashes:
+        return
+    try:
+        if not _has_table(runtime_or_conn, "conversation_contexts"):
+            return
+    except (sqlite3.OperationalError, StorageOpenError) as error:
+        transient = transient_read_error(error)
+        if transient is not None and raise_on_transient:
+            raise transient from error
         return
     missing = [h for h in dict.fromkeys(hashes) if _cache_get(_CONTEXT_CACHE, h) is None]
     if not missing:
@@ -319,13 +431,39 @@ def _batch_warm_context_cache(runtime_or_conn: Any, hashes: list[str]) -> None:
                 f"SELECT context_hash, context_json FROM conversation_contexts WHERE context_hash IN ({marks})",
                 tuple(chunk),
             )
-        except sqlite3.OperationalError:
+        except (sqlite3.OperationalError, StorageOpenError) as error:
+            transient = transient_read_error(error)
+            if transient is not None and raise_on_transient:
+                raise transient from error
             return
         for row in rows:
             ch = row["context_hash"] if hasattr(row, "keys") else row[0]
             cj = row["context_json"] if hasattr(row, "keys") else row[1]
             if type(ch) is str and type(cj) is str:
                 _cache_put(_CONTEXT_CACHE, ch, cj, _CONTEXT_CACHE_MAX)
+
+
+def warm_context_cache(
+    runtime_or_conn: Any,
+    hashes: Any,
+    *,
+    raise_on_transient: bool = False,
+) -> None:
+    """Prefetch resolved context JSON for *hashes* into the process cache.
+
+    Default behavior stays fail-open so existing callers never observe a new
+    exception: a busy or locked reader simply leaves ``resolve_context_json`` to
+    fetch the row on demand. Cache loaders pass ``raise_on_transient=True`` so a
+    short-lived read failure cannot be mistaken for a complete warm result.
+    """
+    if not hashes:
+        return
+    try:
+        _batch_warm_context_cache(
+            runtime_or_conn, list(hashes), raise_on_transient=raise_on_transient)
+    except _TransientReadError:
+        if raise_on_transient:
+            raise
 
 
 def resolve_context_json(runtime_or_conn: Any, raw: Any) -> Any:
@@ -412,28 +550,55 @@ def matching_context_hashes(
     runtime_or_conn: Any,
     where_sql: str,
     parameters: tuple[Any, ...] = (),
+    *,
+    raise_on_transient: bool = False,
 ) -> tuple[str, ...]:
     """Return all ``context_hash`` values in ``conversation_contexts`` matching ``where_sql``.
 
-    Because ``conversation_contexts`` holds only one row per distinct window
-    context (typically dozens of rows), evaluating ``json_extract(context_json, ...)``
-    filters against it takes microseconds and avoids scanning large tables.
+    Results are served by covering expression indexes on ``conversation_contexts``
+    and revision-cached on a runtime whose write epochs are tracked, so repeated
+    scans in one tick are free while bypassing active write transactions. A
+    transient read failure never enters the cache; by default it fails open to an
+    empty tuple, while a cache loader may pass ``raise_on_transient=True`` to
+    propagate ``_TransientReadError``.
     """
-    if not _has_table(runtime_or_conn, "conversation_contexts"):
-        return ()
     try:
-        rows = _read_all(
-            runtime_or_conn,
-            f"SELECT context_hash FROM conversation_contexts WHERE {where_sql}",
-            parameters,
-        )
-    except sqlite3.OperationalError:
+        if not _has_table(runtime_or_conn, "conversation_contexts"):
+            return ()
+    except (sqlite3.OperationalError, StorageOpenError) as error:
+        transient = transient_read_error(error)
+        if transient is not None and raise_on_transient:
+            raise transient from error
         return ()
-    return tuple(
-        (row["context_hash"] if hasattr(row, "keys") else row[0])
-        for row in rows
-        if (row["context_hash"] if hasattr(row, "keys") else row[0])
-    )
+
+    params_tuple = tuple(parameters)
+
+    def load() -> tuple[str, ...]:
+        try:
+            rows = _read_all(
+                runtime_or_conn,
+                f"SELECT context_hash FROM conversation_contexts WHERE {where_sql}",
+                params_tuple,
+            )
+        except (sqlite3.OperationalError, StorageOpenError) as error:
+            transient = transient_read_error(error)
+            if transient is not None:
+                # Never cache a transient result: ``get_or_load`` only stores returns.
+                raise transient from error
+            return ()
+        return tuple(
+            (row["context_hash"] if hasattr(row, "keys") else row[0])
+            for row in rows
+            if (row["context_hash"] if hasattr(row, "keys") else row[0])
+        )
+
+    cache_key = ("native_dedup.matching_context_hashes", where_sql, params_tuple)
+    try:
+        return cached_read(runtime_or_conn, cache_key, _CONTEXT_HASH_TABLES, load)
+    except _TransientReadError:
+        if raise_on_transient:
+            raise
+        return ()
 
 
 def has_unhashed_context_rows(
@@ -441,6 +606,7 @@ def has_unhashed_context_rows(
     table: str,
     *,
     kind: str | None = None,
+    raise_on_transient: bool = False,
 ) -> bool:
     """Return whether *table* still contains legacy rows without ``context_hash``.
 
@@ -449,6 +615,10 @@ def has_unhashed_context_rows(
     skip full-table ``json_extract(context_json, ...)`` fallback scans once all
     historical rows have been deduplicated. Fails open (returns ``True``) when
     the dedup schema or ``context_hash`` column is absent.
+
+    A transient read failure (busy/locked reader, unopenable storage) also fails
+    open by default. Cache loaders pass ``raise_on_transient=True`` so such a
+    probe cannot be mistaken for a complete scan and poison the read cache.
     """
     if table not in _UNHASHED_ALLOWED_TABLES:
         raise ValueError(f"unsupported table for context_hash probe: {table}")
@@ -508,6 +678,16 @@ def has_unhashed_context_rows(
                 )
                 is not None
             )
+        elif table == "astrbot_core_reply_observations":
+            found = (
+                _read_one(
+                    runtime_or_conn,
+                    "SELECT 1 FROM astrbot_core_reply_observations "
+                    "WHERE COALESCE(context_hash, '') = '' LIMIT 1",
+                    (),
+                )
+                is not None
+            )
         else:
             found = (
                 _read_one(
@@ -523,7 +703,10 @@ def has_unhashed_context_rows(
                 )
                 is not None
             )
-    except sqlite3.OperationalError:
+    except (sqlite3.OperationalError, StorageOpenError) as error:
+        transient = transient_read_error(error)
+        if transient is not None and raise_on_transient:
+            raise transient from error
         return True
 
     if instance_cache is not None and epoch_pair is not None:
@@ -730,4 +913,7 @@ def dedup_native_storage(
                             (new_ctx, rowid),
                         )
 
+    with runtime.transaction() as connection:
+        dropped = drop_dead_native_indexes(connection)
+    stats["dead_indexes_dropped"] = len(dropped)
     return stats
