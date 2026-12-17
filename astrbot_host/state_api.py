@@ -2,21 +2,29 @@
 
 import asyncio
 import json
+import logging
+import time
 from datetime import timedelta
 
 from astrbot.api.web import request
 from companion_v2.execution.models import TaskError, require
 from companion_v2.foundation.outcome import Outcome
-from companion_v2.role_work.state.management import StateManagement
+from companion_v2.role_work.state.management import StateManagement, _STATE_STATUS_TABLES
 from companion_v2.agenda.planning_config import configured_weather_location, configured_weather_max_age
 from companion_v2.agenda.weather_reading import WeatherReading
 from companion_v2.proactive.weather_alerts import active_official_alerts
 from companion_v2.role_work.state.configuration import GROUP, target_for
+from companion_v2.storage.read_cache import CONFIGURATION_STORE_TABLES, RevisionReadCache
 from companion_v2.storage.runtime import StorageOpenError
 from .growth_api import _source
 from .management_identity import dashboard_operator
 
 PREFIX = "/astrbot_plugin_private_companion/state"
+# Status aggregates calendar, configuration, persona and presence reads under
+# one snapshot. A tiny cache plus single-flight keeps concurrent page tabs and
+# background refreshes from stacking that work and holding reader connections.
+STATE_STATUS_CACHE_SECONDS = 10.0
+logger = logging.getLogger(__name__)
 
 
 class StateWebAPI:
@@ -25,6 +33,8 @@ class StateWebAPI:
         self._weather_application = None
         self._weather_reading = None
         self._alert_cache = None
+        self._status_lock = asyncio.Lock()
+        self._status_cache = None
 
     async def _alerts(self, app, location, now):
         """Current official alerts for the role location, cached for five minutes."""
@@ -72,6 +82,26 @@ class StateWebAPI:
             raise TaskError("staging_not_initialized", "load an initialized V2 profile first")
         return session, runtime, controller.now(), username
 
+    @staticmethod
+    def _status_cache_epoch(runtime, session):
+        """Return a targeted state+config epoch token immune to unrelated chat/telemetry writes."""
+        main_cache = getattr(runtime, "_read_cache", None)
+        if not isinstance(main_cache, RevisionReadCache):
+            return getattr(runtime, "write_epoch", 0)
+        config_store = getattr(getattr(getattr(session, "application", None), "configuration", None), "store", None)
+        if config_store is None:
+            config_store = getattr(runtime, "configuration_store", None) or getattr(runtime, "_configuration_store", None)
+        if config_store is None or config_store is runtime:
+            return main_cache.epoch_token(_STATE_STATUS_TABLES | CONFIGURATION_STORE_TABLES)
+        cfg_cache = getattr(config_store, "_read_cache", None)
+        if not isinstance(cfg_cache, RevisionReadCache):
+            return getattr(runtime, "write_epoch", 0)
+        main_tok = main_cache.epoch_token(_STATE_STATUS_TABLES)
+        cfg_tok = cfg_cache.epoch_token(CONFIGURATION_STORE_TABLES)
+        if main_tok is None or cfg_tok is None:
+            return None
+        return (main_tok, cfg_tok)
+
     async def _run(self, data=None, **query):
         from .web_api import outcome_response
         controller = self.controller
@@ -80,13 +110,50 @@ class StateWebAPI:
             if data is None:
                 async with controller._control_lock:
                     session, runtime, observed_at, resolved_username = self._snapshot(username)
+                epoch_token = self._status_cache_epoch(runtime, session)
+                cache_key = (
+                    (
+                        id(runtime),
+                        getattr(runtime, "installation_id", ""),
+                        epoch_token,
+                        getattr(getattr(session, "application", None), "state", None),
+                        resolved_username,
+                        repr(sorted(query.items())),
+                        int(observed_at.timestamp() // int(STATE_STATUS_CACHE_SECONDS)),
+                    )
+                    if epoch_token is not None
+                    else None
+                )
+                cached = self._status_cache
+                if (cache_key is not None and cached is not None
+                        and cached[0] == cache_key and cached[1] > time.monotonic()):
+                    return outcome_response(cached[2])
 
                 def execute():
                     operator = dashboard_operator(runtime, resolved_username, at=observed_at)
                     manager = StateManagement(session.application, session.profile.target)
-                    return manager.status(operator, **query)
+                    status = manager.status(operator, **query)
+                    if isinstance(status, dict) and not query.get("after_id"):
+                        try:
+                            from .capability_health import read_capability_health
 
-                return outcome_response(await asyncio.to_thread(execute))
+                            status["capability_health"] = read_capability_health(controller, session, operator)
+                        except Exception as error:
+                            logger.debug("State capability overview unavailable error_type=%s", type(error).__name__)
+                    return status
+
+                # Single-flight: a second tab waits for this computation instead
+                # of opening another minutes-long read snapshot.
+                async with self._status_lock:
+                    cached = self._status_cache
+                    if (cache_key is not None and cached is not None
+                            and cached[0] == cache_key and cached[1] > time.monotonic()):
+                        return outcome_response(cached[2])
+                    result = await asyncio.to_thread(execute)
+                    if cache_key is not None and self._status_cache_epoch(runtime, session) == epoch_token:
+                        self._status_cache = (cache_key,
+                                              time.monotonic() + STATE_STATUS_CACHE_SECONDS, result)
+                    return outcome_response(result)
             async with controller._control_lock:
                 session, runtime, observed_at, resolved_username = self._snapshot(username)
 
@@ -95,7 +162,57 @@ class StateWebAPI:
                     manager = StateManagement(session.application, session.profile.target)
                     return manager.command(operator, data)
 
-                return outcome_response(await asyncio.to_thread(execute_mutation))
+                result = await asyncio.to_thread(execute_mutation)
+                self._status_cache = None
+                if getattr(result, "is_success", False) and isinstance(data, dict):
+                    action_name = str(data.get("action") or "")
+                    if action_name in ("state.write", "cycle.align", "maintain") or action_name.startswith("calendar."):
+                        from .extension_bus import extension_bus_for
+                        bus = extension_bus_for(getattr(controller, "context", None)) or extension_bus_for(controller)
+                        if bus is not None and bus.events.has_subscribers("role.state_changed"):
+                            target = getattr(getattr(session, "profile", None), "target", None)
+                            role_id = str(
+                                getattr(getattr(getattr(target, "role_binding", None), "role", None), "subject_id", "") or ""
+                            ).strip()
+                            unwrapped = result.unwrap() if callable(getattr(result, "unwrap", None)) else {}
+                            if action_name.startswith("calendar."):
+                                from companion_v2.role_work.state.snapshot_projection import build_schedule_changed_payload
+
+                                schedule_payload = await asyncio.to_thread(
+                                    build_schedule_changed_payload,
+                                    session.application,
+                                    runtime,
+                                    target,
+                                    now=observed_at,
+                                    action=action_name,
+                                    source="state_api",
+                                    extra={"schedule": unwrapped if isinstance(unwrapped, dict) else {}},
+                                )
+                                bus.emit_event_nowait("role.state_changed", schedule_payload)
+                            else:
+                                bus.emit_event_nowait("role.state_changed", {
+                                    "kind": "mood",
+                                    "action": action_name,
+                                    "source": "state_api",
+                                    "mood_changed": True,
+                                    "role_id": role_id,
+                                    "state": unwrapped if isinstance(unwrapped, dict) else {},
+                                })
+                                if action_name == "state.write":
+                                    from companion_v2.role_work.state.snapshot_projection import build_role_state_changed_payload
+
+                                    state_payload = build_role_state_changed_payload(
+                                        target,
+                                        data=data.get("data") if isinstance(data.get("data"), dict) else None,
+                                        receipt=unwrapped if isinstance(unwrapped, dict) else None,
+                                        updated_at=observed_at,
+                                        action=action_name,
+                                        source="state_api",
+                                    )
+                                    bus.emit_event_nowait("role.state_changed", state_payload)
+                from .perception_summary_cache import invalidate_perception_cache
+                invalidate_perception_cache(self.controller, "native_perception")
+                return outcome_response(result)
         except TaskError as error:
             return outcome_response(Outcome.failed(error.code, str(error)))
         except StorageOpenError:
@@ -118,6 +235,8 @@ class StateWebAPI:
 
     @staticmethod
     def _read_weather_context(session, runtime, username, observed_at):
+        from companion_v2.role_work.life.timezone_policy import resolve_role_timezone_policy
+
         app, context = session.application, session.profile.target
         operator = dashboard_operator(runtime, username, at=observed_at)
         with app.runtime.read_snapshot():
@@ -127,6 +246,9 @@ class StateWebAPI:
             settings = {name: snapshot.values[GROUP + "." + name] for name in (
                 "planning_weather_enabled", "planning_weather_location", "planning_weather_max_age_minutes",
                 "planning_timezone")}
+            tz_policy = resolve_role_timezone_policy(
+                app.runtime, context, planning_timezone=settings["planning_timezone"])
+            settings["_timezone_policy"] = tz_policy.document()
         return app, context, settings
 
     def _weather_context(self, username=None):
@@ -149,10 +271,17 @@ class StateWebAPI:
             app, context, settings = await asyncio.to_thread(
                 self._read_weather_context, session, runtime, resolved_username, observed_at)
             location = configured_weather_location(settings["planning_weather_location"])
-            timezone = settings["planning_timezone"]
+            tz_doc = settings.get("_timezone_policy") or {}
+            effective_timezone = tz_doc.get("effective_role_timezone") or settings["planning_timezone"]
+            tz_payload = {
+                "timezone": effective_timezone,
+                "timezone_mode": tz_doc.get("timezone_mode"),
+                "user_timezone": tz_doc.get("user_timezone"),
+                "configured_role_timezone": tz_doc.get("configured_role_timezone") or settings["planning_timezone"],
+            }
             if settings["planning_weather_enabled"] is not True:
                 return outcome_response(Outcome.success({"state":"disabled", "location":location.name if location else None,
-                    "timezone":timezone, "server_time":app.now().isoformat()}))
+                    **tz_payload, "server_time":app.now().isoformat()}))
             if location is None:
                 raise TaskError("planning_weather_location_required", "set the role location before reading current weather")
             async with controller._control_lock:
@@ -178,8 +307,12 @@ class StateWebAPI:
                     or configured_weather_max_age(current_settings) != configured_weather_max_age(settings)
                     or app.calendar_planning.weather_port is not port):
                 raise TaskError("weather_settings_changed", "weather settings changed during the read")
+            current_tz_doc = current_settings.get("_timezone_policy") or {}
             return outcome_response(Outcome.success({**result, "alerts": alerts,
-                "timezone": current_settings["planning_timezone"],
+                "timezone": current_tz_doc.get("effective_role_timezone") or current_settings["planning_timezone"],
+                "timezone_mode": current_tz_doc.get("timezone_mode"),
+                "user_timezone": current_tz_doc.get("user_timezone"),
+                "configured_role_timezone": current_tz_doc.get("configured_role_timezone") or current_settings["planning_timezone"],
                 "server_time": app.now().isoformat()}))
         except TaskError as error:
             return outcome_response(Outcome.failed(error.code, str(error)))

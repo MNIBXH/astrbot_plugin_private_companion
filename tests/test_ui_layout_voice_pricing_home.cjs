@@ -29,14 +29,21 @@ test("需求 4：panelHead 统一使用右侧 .shell-panel-actions，「每日�
     };
     vm.runInNewContext(panelHeadSrc, sandbox);
 
+    const headerActionsSource = /const headerActions = ([\s\S]*?);\n/.exec(appJs);
+    assert.ok(headerActionsSource, "应能定位配置分区的顶栏操作");
+    const headerActions = new vm.Script(`(${headerActionsSource[1]})`);
+    const renderHeaderActions = (id, maintenancePane = "") =>
+        headerActions.runInNewContext({ id, maintenancePane, I: sandbox.I });
+
     const maintHtml = sandbox.panelHead(
         "治理与维护",
         "账号与会话运行状态。",
         "settings-2",
         sandbox.button("回到小屋", 'data-shell-home'),
-        '<button class="button small shell-panel-secondary-action" type="button" data-maint-open-patrol><i data-lucide="clipboard-check"></i><span>每日巡视设置</span></button>',
+        renderHeaderActions("maintenance"),
     );
     assert.match(maintHtml, /<div class="shell-panel-actions">/);
+    assert.match(maintHtml, /data-maint-open-patrol/);
     assert.doesNotMatch(maintHtml, /panel-spacer/);
     assert.ok(
         maintHtml.indexOf("data-maint-open-patrol") < maintHtml.indexOf("data-shell-home"),
@@ -48,15 +55,13 @@ test("需求 4：panelHead 统一使用右侧 .shell-panel-actions，「每日�
         "说话风格与语音朗读。",
         "settings-2",
         sandbox.button("回到小屋", 'data-shell-home'),
-        '<a class="text-button reply-diagnostics-link" href="#manage/maintenance/reply-diagnostics">查看本会话回复诊断</a>',
+        renderHeaderActions("expression"),
     );
     assert.match(exprHtml, /<div class="shell-panel-actions">[\s\S]*reply-diagnostics-link[\s\S]*data-shell-home[\s\S]*<\/div>/);
 
-    assert.match(
-        appJs,
-        /id === 'maintenance' && maintenancePane !== 'patrol' && maintenancePane !== 'reply-diagnostics'[\s\S]*data-maint-open-patrol/,
-        "治理与维护仅在非巡视/非回复诊断子页时于顶栏展示「每日巡视设置」",
-    );
+    for (const pane of ["patrol", "reply-diagnostics", "delivery-audit"]) {
+        assert.doesNotMatch(renderHeaderActions("maintenance", pane), /data-maint-open-patrol/);
+    }
     assert.doesNotMatch(appJs, /maintenance-settings-entry/, "正文不再渲染独立占行的 .maintenance-settings-entry");
     assert.doesNotMatch(maintCss, /\.maintenance-settings-entry\b/, "maintenance-page.css 不应残留 .maintenance-settings-entry");
     assert.doesNotMatch(shellCss, /\.panel-spacer\b/, "shell.css 不应残留割裂的 .panel-spacer");
@@ -204,20 +209,22 @@ test("需求 14（结构与样式）：>= 1121px 双态零空白（开面板左�
         "syncStageSpace 应相对 .stage-region 计算顶距，避免 sticky 滚动时误叠加 scrollY",
     );
 
-    assert.match(homeCss, /\.home-agenda-scroll\{[^}]*flex:0 0 auto;max-height:640px;overflow-y:auto/);
+    assert.match(homeCss, /\.home-agenda-scroll\{[^}]*flex:0 0 auto;max-height:min\(640px,max\(260px,calc\(100dvh - 270px\)\)\);overflow-y:auto;overscroll-behavior:auto/);
+    assert.match(homeCss, /\.home-agenda-scroll\{[^}]*padding:calc\(var\(--sp-1\) \* \.5\) var\(--sp-2\) var\(--sp-5\) 0;scroll-padding-bottom:var\(--sp-5\)/);
+    assert.doesNotMatch(homeCss, /\.home-agenda-scroll\{[^}]*overscroll-behavior:contain/, "今日安排内层滚动区不得使用 overscroll-behavior:contain 截断外层页面滚轮联动");
     assert.match(homeCss, /\.home-agenda-scroll\[data-fade-top="true"\]\{[^}]*mask-image:linear-gradient/);
     assert.match(homeCss, /\.home-agenda-scroll\[data-fade-bottom="true"\]\{[^}]*mask-image:linear-gradient/);
     assert.match(homeCss, /\.home-agenda-row\[data-tone="current"\]\{[^}]*box-shadow:inset 3px 0 0 var\(--t-accent\)/);
     assert.match(homeCss, /\.home-agenda-row-detail\.is-clamped\{[^}]*-webkit-line-clamp:2/);
     assert.match(
         homeCss,
-        /@media\(min-width:1121px\)\{[\s\S]*?\.shell-side\s+\.home-agenda-scroll\{[^}]*flex:0 0 auto;max-height:640px/,
-        "桌面纯首页态今日安排滚动区应放宽至 640px，完整展示 5 条日程不被半截裁切",
+        /@media\(min-width:1121px\)\{[\s\S]*?\.shell-side\s+\.home-agenda-scroll\{[^}]*flex:0 0 auto;max-height:min\(640px,max\(260px,calc\(100dvh - 270px\)\)\)/,
+        "桌面纯首页态今日安排滚动区应随视口高度自适应且上限 640px，避免矮视口底部伸出屏外",
     );
     assert.match(
         homeCss,
-        /@media\(min-width:1121px\)\{[\s\S]*?body:not\(\.room-editing\)\s+#homeShell\[data-away="false"\]:has\(#shellPanel:not\(\[hidden\]\)\)\s+\.shell-side\s+\.home-agenda-scroll\{[^}]*min-height:0;[^}]*max-height:max\(320px,calc\(100dvh - 210px\)\)/s,
-        "桌面打开家具面板态下今日安排滚动区应随视口高度充分舒展（calc(100dvh - 210px)）",
+        /@media\(min-width:1121px\)\{[\s\S]*?body:not\(\.room-editing\)\s+#homeShell\[data-away="false"\]:has\(#shellPanel:not\(\[hidden\]\)\)\s+\.shell-side\s+\.home-agenda-scroll\{[^}]*min-height:0;[^}]*max-height:max\(260px,calc\(100dvh - 270px\)\)/s,
+        "桌面打开家具面板态下今日安排滚动区应留足标题与底注空间（calc(100dvh - 270px)），末条与时区说明不被视口底边裁切",
     );
     assert.doesNotMatch(
         homeCss,
@@ -373,4 +380,140 @@ test("需求 14（行为）：今日安排渲染内部滚动容器、当前时�
     syncScrollFade({querySelectorAll: () => [scroller]});
     assert.equal(scroller.dataset.fadeTop, "false");
     assert.equal(scroller.dataset.fadeBottom, "false");
+});
+
+test("需求 14 回归：长日程（19 条及以上）完整渲染且可平滑滑至最底项并清除底部渐隐", () => {
+    const homeCss = stripComments(readPage("home.css"));
+    assert.doesNotMatch(homeCss, /overscroll-behavior:\s*contain/, "home.css 中今日安排滚动容器不得截留滚轮，防止到达底端后外层页面无法继续下滑");
+
+    const listeners = {};
+    const document = {
+        addEventListener(type, fn) { listeners[type] = fn; },
+        querySelectorAll: () => [],
+    };
+    const window = {addEventListener() {}};
+    vm.runInNewContext(readPage("home-sidebar.js"), {window, document});
+    const {renderSchedule, syncScrollFade} = window.CompanionHomeSidebar;
+
+    const now = Date.parse("2026-11-29T20:48:00Z"); // 2026-11-30 04:48 Asia/Shanghai
+    const items = Array.from({length: 19}, (_, idx) => {
+        const startHour = 5 + Math.floor(idx * 0.9);
+        const startMin = (idx % 2) * 30;
+        const start = new Date(Date.UTC(2026, 10, 30, startHour - 8, startMin, 0));
+        const end = new Date(start.getTime() + 45 * 60 * 1000);
+        return {
+            id: `plan-${idx + 1}`,
+            sequence: 0,
+            kind: "role_plan",
+            state: "accepted",
+            title: `日程条目 ${idx + 1}`,
+            start: start.toISOString(),
+            end: end.toISOString(),
+            detail: idx === 0 ? "最早一条日程应当在滚到最底端时完整可见不被裁切。" : "",
+        };
+    });
+    const html = renderSchedule({
+        now,
+        state: {
+            settings: {enabled: true, planning_timezone: "Asia/Shanghai"},
+            state: {revision: 1, values: {}},
+            occurrences: {partial: false, items},
+            sleep_schedule: {enabled: false},
+        },
+        life: {activities: [], config: {diary_enabled: false}},
+    });
+
+    const rows = html.match(/class="home-agenda-row"/g) || [];
+    assert.equal(rows.length, 19, "19 条长日程应全部完整渲染，不得截断");
+    assert.match(html, /共 <b>19<\/b>/, "汇总头应准确显示共 19 条");
+    assert.match(html, /日程条目 1<\/strong>/, "最底部的最早日程条目应存在于滚动容器末尾");
+    assert.match(html, /时间按 Asia\/Shanghai 显示/, "底注时区说明应保持在滚动容器之外完整可达");
+
+    const longScroller = {
+        dataset: {},
+        scrollTop: 0,
+        clientHeight: 450,
+        scrollHeight: 2480,
+        classList: {contains: name => name === "home-agenda-scroll"},
+    };
+    syncScrollFade({querySelectorAll: () => [longScroller]});
+    assert.equal(longScroller.dataset.fadeTop, "false");
+    assert.equal(longScroller.dataset.fadeBottom, "true");
+
+    longScroller.scrollTop = longScroller.scrollHeight - longScroller.clientHeight;
+    listeners.scroll({target: longScroller});
+    assert.equal(longScroller.dataset.fadeTop, "true");
+    assert.equal(longScroller.dataset.fadeBottom, "false", "滚至最底项后底部渐隐遮罩应彻底清除，确保末条全文清晰");
+});
+
+test("今日安排严格按时间正序排列（00:23 → 23:10）并在首帧/当前项切换时自动聚焦 [进行中]，15s 刷新保留手动滚动位置", () => {
+    const listeners = {};
+    const document = {
+        addEventListener(type, fn) { listeners[type] = fn; },
+        querySelectorAll: () => [],
+    };
+    const window = {addEventListener() {}};
+    vm.runInNewContext(readPage("home-sidebar.js"), {window, document});
+    const {renderSchedule, syncScrollFade} = window.CompanionHomeSidebar;
+
+    // 2026-12-04 08:01 Asia/Shanghai = 2026-12-04T00:01:00Z
+    const now = Date.parse("2026-12-04T00:01:00Z");
+    const items = [
+        {id: "night", sequence: 0, kind: "role_plan", state: "accepted", title: "睡前放空",
+         start: "2026-12-04T15:10:00Z", end: "2026-12-04T15:40:00Z"}, // 23:10 CST
+        {id: "afternoon", sequence: 0, kind: "role_plan", state: "accepted", title: "午后练琴",
+         start: "2026-12-04T06:00:00Z", end: "2026-12-04T07:30:00Z"}, // 14:00 CST
+        {id: "morning", sequence: 0, kind: "role_plan", state: "accepted", title: "起床洗漱与暖胃早餐",
+         start: "2026-12-04T00:45:00Z", end: "2026-12-04T01:30:00Z"}, // 08:45 CST
+    ];
+    const html = renderSchedule({
+        now,
+        state: {
+            settings: {enabled: true, planning_timezone: "Asia/Shanghai"},
+            state: {revision: 1, values: {}},
+            occurrences: {partial: false, items},
+            sleep_schedule: {enabled: false},
+        },
+        life: {
+            activities: [{
+                activity_id: "sleep-1", state: "active", kind: "sleep", title: "睡眠休息",
+                started_at: "2026-12-03T16:23:00Z", due_at: "2026-12-04T00:23:00Z", // 00:23 - 08:23 CST
+            }],
+            config: {diary_enabled: false},
+        },
+    });
+    const olHtml = html.match(/<ol class="home-agenda-rows"[\s\S]*?<\/ol>/)?.[0] || "";
+    const titles = [...olHtml.matchAll(/<strong>([^<]+)<\/strong>/g)].map(m => m[1]);
+    assert.deepEqual(titles, ["睡眠休息", "起床洗漱与暖胃早餐", "午后练琴", "睡前放空"],
+        "今日安排时间轴必须按 00:00 → 24:00 时间正序排列，与顶部进度点一致");
+    assert.match(html, /data-agenda-focus-key="activity:sleep-1"/);
+
+    // 首帧自动聚焦 [data-current="true"]
+    const currentRow = {offsetTop: 420, offsetHeight: 64};
+    const scroller = {
+        dataset: {agendaFocusKey: "calendar:afternoon:0"},
+        scrollTop: 0,
+        clientHeight: 300,
+        scrollHeight: 1200,
+        classList: {contains: name => name === "home-agenda-scroll"},
+        querySelector: sel => sel === '.home-agenda-row[data-current="true"]' ? currentRow : null,
+    };
+    syncScrollFade({querySelectorAll: () => [scroller]});
+    const focusedTop = scroller.scrollTop;
+    assert.ok(focusedTop > 200 && focusedTop < 420, `首帧应将进行中条目聚焦至视口中上部，实得 scrollTop=${focusedTop}`);
+    assert.equal(scroller.dataset.fadeTop, "true");
+    assert.equal(scroller.dataset.fadeBottom, "true");
+
+    // 15s 时钟刷新（同一 focusKey）：严格保留用户手动滚动位置
+    scroller.scrollTop = 760;
+    syncScrollFade({querySelectorAll: () => [scroller]}, {preserveUserScroll: true});
+    assert.equal(scroller.scrollTop, 760, "同一活动期间 15s 刷新不得打断用户手动滚动位置");
+
+    // 活动切换（新 focusKey）：自动聚焦至新活动行（或首条 planned 回落）
+    const nextPlannedRow = {offsetTop: 180, offsetHeight: 60};
+    scroller.dataset.agendaFocusKey = "calendar:morning:0";
+    scroller.querySelector = sel => sel === '.home-agenda-row[data-tone="planned"]' ? nextPlannedRow : null;
+    syncScrollFade({querySelectorAll: () => [scroller]}, {preserveUserScroll: false});
+    assert.ok(scroller.scrollTop < 180 && scroller.scrollTop > 0,
+        `当前活动切换时应重新聚焦至下一个计划条目，实得 scrollTop=${scroller.scrollTop}`);
 });

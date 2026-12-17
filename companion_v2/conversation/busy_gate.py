@@ -31,6 +31,7 @@ from companion_v2.agenda.records import CalendarRecords
 from companion_v2.configuration.models import ApplyMode, ConfigLayer, ConfigTarget, ConfigurationError
 from companion_v2.configuration.owners import SparseConfigurationOwner
 from companion_v2.configuration.registry import FieldDefinition, ValueKind
+from companion_v2.decision.turn_intent_bundle import coerce_turn_intent_bundle, has_hard_crisis_signal
 from companion_v2.execution.models import TaskError
 from companion_v2.foundation.refs import normalize_utc
 from companion_v2.identity_policy.repository import PersistentIdentityDirectory
@@ -332,10 +333,17 @@ def _busy_interval(item, now, settings):
     raw_detail = details.get(str(matched_sequence), item.get("detail"))
     detail = _single_line(raw_detail, 1024)
     presence = _single_line(item.get("presence"), 8)
-    if not is_busy_text(f"{title} {detail} {presence}", settings):
+    planning = item.get("planning") if type(item.get("planning")) is dict else {}
+    raw = planning.get("interruptibility") or item.get("interruptibility")
+    interruptibility = str(raw or "").strip().lower().replace("-", "_")
+    if interruptibility == "free":
+        return None
+    if interruptibility not in ("busy", "do_not_disturb"):
+        interruptibility = ""
+    if not interruptibility and not is_busy_text(f"{title} {detail} {presence}", settings):
         return None
     label = " ".join(part for part in (title, presence) if part) or detail
-    return matched_start + duration, _single_line(label, 220) or "role_plan"
+    return matched_start + duration, _single_line(label, 220) or "role_plan", interruptibility
 
 
 def busy_items(items, *, now, settings):
@@ -345,7 +353,7 @@ def busy_items(items, *, now, settings):
     for item in items:
         found = _busy_interval(item, now, settings)
         if found is not None:
-            result.append(found)
+            result.append(found[:2])
     return tuple(result)
 
 
@@ -366,11 +374,13 @@ def busy_context(items, *, now, settings=None):
     if not settings.busy_reply_gate_enabled:
         return {"busy": False, "reason": "disabled", "until": None, "schedule": ""}
     now = normalize_utc(now, field="busy gate time")
-    matches = busy_items(items, now=now, settings=settings)
+    matches = [found for item in items if (found := _busy_interval(item, now, settings))]
     if not matches:
         return {"busy": False, "reason": "schedule_not_busy", "until": None, "schedule": ""}
-    until, schedule = min(matches)
-    return {"busy": True, "reason": "schedule_keyword", "until": until, "schedule": schedule}
+    until, schedule, level = min(matches, key=lambda item: (item[2] != "do_not_disturb", item[0], item[1]))
+    reason = {"busy": "schedule_interruptibility", "do_not_disturb": "schedule_do_not_disturb"}
+    return {"busy": True, "reason": reason.get(level, "schedule_keyword"), "until": until, "schedule": schedule,
+            **({"interruptibility": level} if level else {})}
 
 
 def scope_busy_context(runtime, context, *, now, settings=None, items=None):
@@ -379,7 +389,7 @@ def scope_busy_context(runtime, context, *, now, settings=None, items=None):
     return busy_context(readable_items(runtime, context, items=items), now=now, settings=settings)
 
 
-def defer_seconds(settings, *, now, busy=None, text="", items=None):
+def defer_seconds(settings, *, now, busy=None, text="", items=None, turn_intent_bundle=None):
     """A delay inside the configured interval, or 0.0 when the gate does not apply.
 
     ``next_wake`` drives the delay from ``conversation_flows.due_at``; the value
@@ -388,7 +398,7 @@ def defer_seconds(settings, *, now, busy=None, text="", items=None):
     """
     if not isinstance(settings, Settings) or not settings.busy_reply_gate_enabled:
         return 0.0
-    if bypass_reason(text, settings=settings):
+    if bypass_reason(text, settings=settings, turn_intent_bundle=turn_intent_bundle):
         return 0.0
     context = busy if busy is not None else busy_context(items or (), now=now, settings=settings)
     if not (isinstance(context, dict) and context.get("busy")):
@@ -399,7 +409,7 @@ def defer_seconds(settings, *, now, busy=None, text="", items=None):
     return float(random.uniform(minimum, maximum) if maximum > minimum else minimum)
 
 
-def deferral(runtime, context, *, text="", now, settings=None, items=None):
+def deferral(runtime, context, *, text="", now, settings=None, items=None, turn_intent_bundle=None):
     """The one accept-path entry: read this window once, then answer with a delay.
 
     The host calls this immediately before ``flow.accept`` so the delay it returns
@@ -409,21 +419,31 @@ def deferral(runtime, context, *, text="", now, settings=None, items=None):
     """
     settings = settings or SettingsReader(runtime).read(context)
     busy = busy_context(readable_items(runtime, context, items=items), now=now, settings=settings)
-    return defer_seconds(settings, now=now, busy=busy, text=text)
+    return defer_seconds(settings, now=now, busy=busy, text=text, turn_intent_bundle=turn_intent_bundle)
 
 
-def bypass_reason(text, *, settings=None):
-    """V1's urgent/command/management bypass, on the compacted inbound text."""
+def bypass_reason(text, *, settings=None, turn_intent_bundle=None):
+    """V1's urgent/command/management bypass, on the compacted inbound text.
+
+    Hard self-harm crisis overrides and explicit command/management prefixes
+    ALWAYS apply. When a Laya ``TurnIntentBundle`` evaluated ``wake_urgency``,
+    trust it authoritatively instead of substring urgent keywords.
+    """
     settings = settings or Settings.from_values(DEFAULTS)
+    if has_hard_crisis_signal(text):
+        return "hard_safety_crisis"
     compact = re.sub(r"\s+", "", str(text or ""))
     if not compact:
         return ""
-    if any(word in compact for word in settings.busy_urgent_keywords):
-        return "urgent_or_safety"
     if COMMAND_PREFIX_PATTERN.match(compact):
         return "command"
     if MANAGEMENT_PATTERN.match(compact):
         return "management_command"
+    bundle = coerce_turn_intent_bundle(turn_intent_bundle)
+    if bundle is not None and bundle.is_laya_bundle and bundle.has_head("wake_urgency"):
+        return "laya_wake_urgent" if bundle.wake_urgency == "urgent" else ""
+    if any(word in compact for word in settings.busy_urgent_keywords):
+        return "urgent_or_safety"
     return ""
 
 

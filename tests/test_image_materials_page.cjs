@@ -100,6 +100,33 @@ function harness({role = () => ({image_material_api: "image-materials"}), scope 
   return {page: context.window.CompanionImageMaterialsPage, node: makeNode(), requests, deferred, product};
 }
 
+test("当前角色的副本范围保存后预览，确认时携带该次预览凭据", async () => {
+  const {page, node, requests} = harness({response: async ({pathname, body}) => {
+    if (pathname.endsWith("/album/retention")) return ok({enabled: false, max_age_days: 0, max_images: 0});
+    if (pathname.endsWith("/retention/save")) return ok(body);
+    if (pathname.endsWith("/retention/preview")) return ok({confirmation_token: "preview-1", remove_count: 2, remove_bytes: 1024});
+    if (pathname.endsWith("/retention/cleanup")) return ok({removed_count: 2, removed_bytes: 1024});
+    if (pathname.endsWith("/album")) return ok({items: [], next_cursor: null});
+    return ok(inventory());
+  }});
+  page.mount(node);
+  await tick();
+  node.click("[data-im-retention-summary]");
+  await tick();
+  node.change("[data-im-retention-field]", {imRetentionField: "enabled"}, {checked: true});
+  node.change("[data-im-retention-field]", {imRetentionField: "max_images"}, {value: "25"});
+  node.click("[data-im-retention-save]");
+  await tick();
+  assert.equal(requests.at(-1).body.max_images, 25);
+  node.click("[data-im-orphans-preview]");
+  await tick();
+  assert.match(node.innerHTML, /可回收 2 个副本/);
+  node.click("[data-im-orphans-cleanup]");
+  await tick();
+  assert.equal(requests.at(-1).body.confirmation_token, "preview-1");
+  assert.match(node.innerHTML, /已回收 2 个副本/);
+});
+
 test("未绑定角色只显示等待绑定，不发素材请求", () => {
   const fixture = harness({role: () => null, scope: () => ""});
   fixture.page.mount(fixture.node);
@@ -321,6 +348,19 @@ test("空衣柜可以生成穿搭图并预览当天的行程和天气", async ()
   assert.match(fixture.node.innerHTML, /杭州 · 小雨 · 14°C/);
 });
 
+test("已出图但超限的穿搭任务显示本地原因", async () => {
+  const fixture = harness({response: request => {
+    if (request.pathname.endsWith("/album")) return Promise.resolve(ok({items: [], next_cursor: null}));
+    if (request.pathname.endsWith("/daily-outfit/photo")) {
+      return Promise.resolve(ok({...emptyOutfit, state: "failed", code: "host_image_limit"}));
+    }
+    return Promise.resolve(ok(inventory()));
+  }});
+  fixture.page.mount(fixture.node);
+  await tick();
+  assert.match(fixture.node.innerHTML, /生图后端已出图，但图片超出本地接收上限/);
+});
+
 test("相册分页、参考登记、撤回、衣柜和每日穿搭均沿用当前角色路由", async () => {
   const posted = [];
   let albumPage = 0;
@@ -485,4 +525,90 @@ test("衣柜默认隐藏已撤回衣物，点击切换按钮后单独分组展�
 
   fixture.node.click("[data-im-toggle-withdrawn-wardrobe]");
   assert.doesNotMatch(fixture.node.innerHTML, /旧版校服/);
+});
+
+test("参考图库展示可读尺寸并点击放大调用统一列表灯箱", async () => {
+  let capturedList = null;
+  let capturedIndex = -1;
+  const refs = [
+    {
+      asset_id: "asset-v1", label: "居家开衫", roles: ["identity", "outfit"], state: "active",
+      mime_type: "image/png", size_bytes: 229376, width: 1024, height: 1536, revision: 1,
+      thumbnail: "data:image/jpeg;base64,ZmFrZTE=",
+      usage: {base_identity: true, outfit_category: "home", outfit_lock: "reference", preferred_scene: "", scenes: ["客厅"], times: ["夜晚"], excluded_scenes: [], excluded_times: []},
+    },
+    {
+      asset_id: "asset-v2", label: "冬日风衣", roles: ["outfit"], state: "active",
+      mime_type: "image/jpeg", size_bytes: 153600, width: 1024, height: 1536, revision: 1,
+      thumbnail: "data:image/jpeg;base64,ZmFrZTI=",
+    },
+  ];
+  const bridge = {
+    apiGet(pathname) {
+      if (pathname.endsWith("/album")) return Promise.resolve(ok({items: [], next_cursor: null}));
+      if (pathname.endsWith("/daily-outfit/photo")) return Promise.resolve(ok(emptyOutfit));
+      return Promise.resolve(ok(inventory({enabled: true, references: refs})));
+    },
+    apiPost: () => Promise.resolve(ok({})),
+  };
+  const context = {
+    window: {
+      CompanionProduct: {
+        scopeKey: () => "scope-a",
+        role: () => ({image_material_api: "image-materials"}),
+        relative: value => value,
+        bridgeNow: () => bridge,
+      },
+      CompanionOutputPage: {
+        openLightboxList(items, startIndex) { capturedList = items; capturedIndex = startIndex; return true; },
+      },
+      crypto: {randomUUID: () => "uuid-ref-lb"},
+    },
+    console, AbortController, setTimeout, clearTimeout, Promise, Math, Date, Error,
+    Object, String, Array, Set, JSON, Number,
+  };
+  vm.runInNewContext(SOURCE, context, {filename: "image-materials-page.js"});
+  const node = makeNode();
+  context.window.CompanionImageMaterialsPage.mount(node);
+  await tick();
+
+  assert.match(node.innerHTML, /PNG · 1024 × 1536 · 224 KB/);
+  assert.doesNotMatch(node.innerHTML, /229376 B/);
+  assert.match(node.innerHTML, /data-im-open-ref="asset-v1"/);
+
+  node.click("[data-im-open-ref]", {imOpenRef: "asset-v2"});
+  assert.equal(capturedIndex, 1);
+  assert.equal(capturedList.length, 2);
+  assert.equal(capturedList[1]._kind, "reference");
+  assert.equal(capturedList[1]._imageEndpoint, "image-materials/references/image");
+  assert.equal(capturedList[1]._imageQueryParam, "asset_id");
+  assert.equal(capturedList[1]._queryId, "asset-v2");
+  assert.equal(typeof capturedList[1]._onEdit, "function");
+});
+
+test("产出相册缩略图卡片将 ISO 时间戳格式化为紧凑 MM/DD HH:mm 并保留原值 tooltip（P2-2）", async () => {
+  const iso = "2026-12-12T20:10:00+08:00";
+  const parsed = new Date(iso);
+  const pad = n => String(n).padStart(2, "0");
+  const expected = `${pad(parsed.getMonth() + 1)}/${pad(parsed.getDate())} ${pad(parsed.getHours())}:${pad(parsed.getMinutes())}`;
+  const items = [
+    {image_id: "img-iso-1", created_at: iso, action: "generate", width: 1216, height: 832, thumbnail: "data:image/jpeg;base64,ZmFrZQ=="},
+    {image_id: "img-raw-2", created_at: "非标准时间", action: "", width: 832, height: 1216, thumbnail: "data:image/jpeg;base64,ZmFrZQ=="},
+    {image_id: "img-empty-3", created_at: "", action: "", width: 832, height: 1216, thumbnail: "data:image/jpeg;base64,ZmFrZQ=="},
+  ];
+  const fixture = harness({response: request => Promise.resolve(ok(
+    request.pathname.endsWith("/album") ? {items, next_cursor: null} : inventory({enabled: true}),
+  ))});
+  fixture.page.mount(fixture.node);
+  await tick();
+
+  // Thumbnail card displays compact MM/DD HH:mm (not raw ISO string inside <small> body), while keeping title tooltip
+  assert.match(fixture.node.innerHTML, new RegExp(`<small title="2026-12-12T20:10:00\\+08:00">${expected.replace("/", "\\/")} · generate</small>`));
+  assert.doesNotMatch(fixture.node.innerHTML, />2026-12-12T20:10:00\+08:00/);
+  assert.match(fixture.node.innerHTML, /<small title="非标准时间">非标准时间<\/small>/);
+  assert.match(fixture.node.innerHTML, /<small>时间未记录<\/small>/);
+
+  // Selected preview editor also formats ISO timestamp cleanly
+  fixture.node.click("[data-im-select]", {imSelect: "img-iso-1"});
+  assert.match(fixture.node.innerHTML, new RegExp(`<span title="2026-12-12T20:10:00\\+08:00">${expected.replace("/", "\\/")}</span>`));
 });

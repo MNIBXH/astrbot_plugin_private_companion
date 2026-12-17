@@ -1,30 +1,54 @@
 """Apply configured TTS to authorized AstrBot core replies."""
 
+from dataclasses import dataclass, replace
+import inspect
 import re
 import asyncio
 from collections.abc import Mapping
+from typing import Any
 
 from astrbot.api import logger
 from astrbot.core.message.components import At, AtAll, Plain, Record, Reply
 from astrbot.core.message.message_event_result import MessageChain
 
+from companion_v2.conversation.multimodal_gate import (
+    evaluate_voice_delivery_gate,
+    evaluate_voice_turn_gate,
+    resolve_gate_engine,
+)
 from companion_v2.conversation.text_processing import markdown_code_runs, unwrap_text_emit_calls
+from companion_v2.conversation.asmr_adapters import AsmrRuntimeConfig
 from companion_v2.conversation.voice_reply import (
+    HEAD_START_FIRST_CHUNK_CHARS,
+    HEAD_START_THRESHOLD_CHARS,
+    VoiceIntentTier,
     VoiceReplyPolicy,
     authored_singing,
+    classify_voice_intent_tier,
     detected_speech_language,
     is_pure_spoken_prose,
+    progressive_speech_chunks,
     separate_spoken,
     speech_candidates,
     speech_chunks,
     speech_covers_visible,
+    speech_delivery_cue,
     strip_voice_markup,
     tts_wait_budget,
+    voice_policy_for_turn,
     voice_wrapper_pairing,
+    wrap_authored_speech,
 )
 from .core_reply import CORE_REPLY_CONTEXT_EXTRA
 from .core_reply_presentation import core_reply_presentation
-from companion_v2.conversation.voice_markup import slice_speech, strip_singing_provider_cue, visible_speech
+from companion_v2.conversation.voice_markup import (
+    MAX_PC_INSTRUCTION_CHARS,
+    extract_pc_instructions,
+    merge_voice_delivery_cues,
+    slice_speech,
+    strip_singing_provider_cue,
+    visible_speech,
+)
 from .voice import VoiceAudioTooLargeError, singsing_config_origin
 
 
@@ -32,6 +56,9 @@ from companion_v2.storage.tuning_config import active_tts_max_concurrency
 
 MAX_CONCURRENT_TTS = 3
 MAX_CHUNK_ESTIMATED_SECONDS = 75.0
+# Turns are synthesized segment by segment; the turn-wide <pc_instr> note is
+# lifted once and cached on the reply context under this key.
+TURN_INSTRUCTIONS_KEY = "_voice_turn_instructions"
 
 
 def _max_concurrent_tts(policy=None) -> int:
@@ -52,6 +79,316 @@ _SINGSING_INSTRUCTION = (
 )
 
 
+_LANGUAGE_LABELS = {"zh": "中文", "ja": "日语", "en": "英语"}
+_PRIMARY_MENTION_NOTE = "主要用户的已认证账号在本轮原生消息中被提及，且正文命中定向语音词。"
+
+
+def static_voice_reply_policy(prepared):
+    """Window-level voice policy for the cached system prompt.
+
+    Keying the static voice protocol on ``configured_voice_reply_policy`` keeps
+    ``sys_hash`` invariant across voice-eligible and cooldown/untriggered turns.
+    Falls back to ``voice_reply_policy`` when a caller only supplies the active
+    policy.
+    """
+    if not isinstance(prepared, Mapping):
+        return None
+    configured = prepared.get("configured_voice_reply_policy")
+    if configured is not None:
+        return configured
+    return prepared.get("voice_reply_policy")
+
+
+def static_voice_provider_instruction(prepared):
+    """Window-level TTS performance guidance paired with ``static_voice_reply_policy``."""
+    if not isinstance(prepared, Mapping):
+        return ""
+    if "configured_voice_provider_instruction" in prepared:
+        return str(prepared.get("configured_voice_provider_instruction") or "")
+    return str(prepared.get("voice_provider_instruction") or "")
+
+
+def static_voice_singsing_enabled(prepared):
+    """Window-level singing capability paired with ``static_voice_reply_policy``."""
+    if not isinstance(prepared, Mapping):
+        return False
+    if "configured_voice_singsing_enabled" in prepared:
+        return bool(prepared.get("configured_voice_singsing_enabled"))
+    return bool(prepared.get("voice_singsing_enabled"))
+
+
+def _prepared_user_text(prepared):
+    if not isinstance(prepared, Mapping):
+        return ""
+    native_input = prepared.get("native_input")
+    text = getattr(native_input, "text", None)
+    if isinstance(text, str) and text.strip():
+        return text
+    raw = prepared.get("text")
+    return raw if isinstance(raw, str) else ""
+
+
+def apply_multimodal_voice_gate(prepared):
+    """Apply Laya ``reply_form`` and Tier 1 suppressors to per-turn ``voice_reply_policy``.
+
+    Keeps ``configured_voice_reply_policy`` untouched so the cached system prompt
+    remains byte-identical across turns. Explicit user voice requests are never blocked.
+    """
+    if not isinstance(prepared, dict):
+        return None
+    laya_decision = prepared.get("laya_decision")
+    turn_bundle = prepared.get("laya_turn_bundle") or prepared.get("turn_intent_bundle")
+    engine = resolve_gate_engine(prepared=prepared, field="voice_gate_engine")
+    marker = (
+        id(laya_decision) if isinstance(laya_decision, Mapping) else None,
+        id(turn_bundle) if turn_bundle is not None else None,
+        engine,
+    )
+    if prepared.get("_voice_multimodal_gate_marker") == marker:
+        return prepared.get("voice_multimodal_gate")
+    static_policy = static_voice_reply_policy(prepared)
+    active_policy = prepared.get("voice_reply_policy")
+    if not isinstance(static_policy, VoiceReplyPolicy) and not isinstance(active_policy, VoiceReplyPolicy):
+        return None
+    user_text = _prepared_user_text(prepared)
+    explicit_flag = bool(prepared.get("voice_explicit_request"))
+    primary_mention = bool(prepared.get("voice_primary_mention"))
+    random_flip = bool(prepared.get("voice_random_flip"))
+    channel = str(prepared.get("channel") or "").strip().lower()
+    if channel not in {"private", "group"}:
+        context = prepared.get("context")
+        scope = getattr(context, "scope", None)
+        scope_kind = getattr(scope, "kind", None)
+        channel = "group" if getattr(scope_kind, "value", scope_kind) == "group" else "private"
+    policy_for_check = active_policy if isinstance(active_policy, VoiceReplyPolicy) else static_policy
+    gate = evaluate_voice_turn_gate(
+        user_text=user_text,
+        policy=policy_for_check,
+        primary_mention=primary_mention or explicit_flag,
+        laya_decision=laya_decision if isinstance(laya_decision, Mapping) else None,
+        turn_intent_bundle=turn_bundle,
+        engine=engine,
+        random_flip=random_flip,
+        channel=channel,
+    )
+    prepared["_voice_multimodal_gate_marker"] = marker
+    prepared["voice_multimodal_gate"] = gate.to_dict()
+    if not gate.allow and isinstance(active_policy, VoiceReplyPolicy):
+        if "configured_voice_reply_policy" not in prepared:
+            prepared["configured_voice_reply_policy"] = active_policy
+        prepared["voice_reply_policy"] = None
+        logger.info(
+            "[CompanionV2][media] stage=gate event_ref=%s media=voice state=suppressed reason=%s tier=%s reply_form=%s",
+            prepared.get("event_ref", "unknown"), gate.reason, gate.tier, gate.reply_form or "-",
+        )
+    elif (gate.allow and gate.tier == "laya_reply_form"
+          and gate.reply_form in {"voice", "text_voice"}
+          and isinstance(static_policy, VoiceReplyPolicy)
+          and static_policy.trigger_mode != "request"
+          and static_policy.chance(channel) > 0):
+        activated = active_policy if isinstance(active_policy, VoiceReplyPolicy) else voice_policy_for_turn(static_policy, user_text)
+        if gate.reply_form == "text_voice" and activated.delivery_mode == "voice_only":
+            activated = replace(activated, delivery_mode="voice_and_text")
+        prepared["voice_reply_policy"] = activated
+        logger.info(
+            "[CompanionV2][media] stage=gate event_ref=%s media=voice state=activated reason=%s reply_form=%s",
+            prepared.get("event_ref", "unknown"), gate.reason, gate.reply_form,
+        )
+    return prepared["voice_multimodal_gate"]
+
+
+def _active_multitarget_slots_for_voice(event) -> tuple[dict, ...]:
+    if event is None:
+        return ()
+    getter = getattr(event, "get_extra", None)
+    if not callable(getter):
+        return ()
+    try:
+        from .core_reply_followup_guard import GROUP_MULTITARGET_EXTRA
+        bundle = getter(GROUP_MULTITARGET_EXTRA)
+    except Exception:
+        return ()
+    if not isinstance(bundle, Mapping):
+        return ()
+    raw_slots = bundle.get("slots")
+    if not isinstance(raw_slots, (list, tuple)):
+        return ()
+    return tuple(slot for slot in raw_slots if isinstance(slot, dict) and not slot.get("recalled"))
+
+
+def reconcile_multitarget_voice_policy(event, prepared):
+    """Evaluate per-slot voice turn gates so one slot's conflict never silences peer slots."""
+    if event is None or not isinstance(prepared, dict):
+        return ()
+    active_slots = _active_multitarget_slots_for_voice(event)
+    if len(active_slots) < 2:
+        return ()
+    static_policy = static_voice_reply_policy(prepared)
+    active_policy = prepared.get("voice_reply_policy")
+    base_policy = (
+        static_policy
+        if isinstance(static_policy, VoiceReplyPolicy)
+        else (active_policy if isinstance(active_policy, VoiceReplyPolicy) else None)
+    )
+    if not isinstance(base_policy, VoiceReplyPolicy):
+        return ()
+    engine = resolve_gate_engine(prepared=prepared, field="voice_gate_engine")
+    channel = str(prepared.get("channel") or "group").strip().lower()
+    if channel not in {"private", "group"}:
+        channel = "group"
+    random_flip = bool(prepared.get("voice_random_flip"))
+    allowed_policies: list[VoiceReplyPolicy] = []
+    for idx, slot in enumerate(active_slots):
+        slot_text = str(slot.get("text") or "").strip()
+        slot_bundle = slot.get("laya_turn_bundle")
+        slot_laya = slot.get("laya_decision")
+        if idx == 0:
+            if not slot_text:
+                slot_text = _prepared_user_text(prepared)
+            if slot_bundle is None:
+                slot_bundle = prepared.get("laya_turn_bundle") or prepared.get("turn_intent_bundle")
+            if slot_laya is None:
+                slot_laya = prepared.get("laya_decision")
+        slot_explicit = bool(slot.get("voice_explicit_request")) or (
+            idx == 0 and bool(prepared.get("voice_explicit_request"))
+        )
+        slot_primary = bool(slot.get("voice_primary_mention")) or (
+            idx == 0 and bool(prepared.get("voice_primary_mention"))
+        )
+        slot_policy = slot.get("voice_reply_policy")
+        policy_for_slot = slot_policy if isinstance(slot_policy, VoiceReplyPolicy) else base_policy
+        gate = evaluate_voice_turn_gate(
+            user_text=slot_text,
+            policy=policy_for_slot,
+            primary_mention=slot_primary or slot_explicit,
+            laya_decision=slot_laya if isinstance(slot_laya, Mapping) else None,
+            turn_intent_bundle=slot_bundle,
+            engine=engine,
+            random_flip=random_flip,
+            channel=channel,
+        )
+        slot_eligible = bool(gate.allow)
+        if slot_eligible and not isinstance(slot_policy, VoiceReplyPolicy):
+            if policy_for_slot.trigger_mode == "request":
+                slot_eligible = gate.tier == "explicit_override"
+            elif policy_for_slot.chance(channel) <= 0 and gate.tier != "explicit_override":
+                slot_eligible = False
+        slot["voice_gate"] = gate.to_dict()
+        slot["voice_allowed"] = slot_eligible
+        if slot_eligible:
+            allowed_policies.append(policy_for_slot)
+
+    if allowed_policies:
+        if not isinstance(prepared.get("voice_reply_policy"), VoiceReplyPolicy):
+            if "configured_voice_reply_policy" not in prepared:
+                prepared["configured_voice_reply_policy"] = base_policy
+            prepared["voice_reply_policy"] = allowed_policies[0]
+            logger.info(
+                "[CompanionV2][media] stage=gate event_ref=%s media=voice state=multitarget_isolated allowed_slots=%s",
+                prepared.get("event_ref", "unknown"),
+                ",".join(str(s.get("slot") or "") for s in active_slots if s.get("voice_allowed")),
+            )
+    elif isinstance(prepared.get("voice_reply_policy"), VoiceReplyPolicy):
+        if "configured_voice_reply_policy" not in prepared:
+            prepared["configured_voice_reply_policy"] = base_policy
+        prepared["voice_reply_policy"] = None
+    return active_slots
+
+
+def voice_turn_note(prepared, *, event=None):
+    """Per-turn voice eligibility and overrides carried in the uncached user tail."""
+    apply_multimodal_voice_gate(prepared)
+    active_mt_slots = reconcile_multitarget_voice_policy(event, prepared) if event is not None else ()
+    static_policy = static_voice_reply_policy(prepared)
+    if not isinstance(static_policy, VoiceReplyPolicy):
+        return ""
+    active_policy = prepared.get("voice_reply_policy") if isinstance(prepared, Mapping) else None
+    if not isinstance(active_policy, VoiceReplyPolicy):
+        return ("本轮不使用语音回复：不要输出 <pc_tts> 或任何语音标签，"
+                "按普通可见文字回复，不要向用户解释这条规则。")
+    notes = []
+    if active_policy.uses_model_tags:
+        if active_policy.trigger_mode == "always":
+            notes.append("本轮语音可用：请按系统语音规则输出语音标签。")
+        elif active_policy.trigger_mode == "request":
+            notes.append("本轮已命中语音请求：请按系统语音规则输出语音标签。")
+        else:
+            notes.append("本轮语音可用：可按语境自主决定是否输出语音标签。")
+    if len(active_mt_slots) >= 2:
+        allowed_ids = [f"slot{s.get('slot')}" for s in active_mt_slots if s.get("voice_allowed")]
+        blocked_ids = [f"slot{s.get('slot')}" for s in active_mt_slots if not s.get("voice_allowed")]
+        if allowed_ids and blocked_ids:
+            notes.append(
+                f"多目标槽位语音隔离：{'、'.join(blocked_ids)} 仅用文字回复不要输出语音标签；"
+                f"{'、'.join(allowed_ids)} 可按语音规则正常使用语音标签。"
+            )
+    if active_policy.language != static_policy.language:
+        label = _LANGUAGE_LABELS.get(active_policy.language, active_policy.language)
+        detail = f"本轮用户指定语种为{label}：语音标签内请改用自然{label}表达。"
+        if active_policy.language == "zh":
+            detail += "用户要求中文时标签内直接写中文，不再另附译文。"
+        notes.append(detail)
+    if active_policy.delivery_mode != static_policy.delivery_mode and active_policy.delivery_mode == "voice_only":
+        notes.append("本轮为仅语音发送：请把全部口语正文放进语音标签内，标签外不重复普通文字。")
+    if bool(isinstance(prepared, Mapping) and prepared.get("voice_primary_mention")):
+        notes.append(_PRIMARY_MENTION_NOTE)
+        mention_extra = static_policy.primary_mention_prompt.strip()
+        if mention_extra:
+            notes.append(mention_extra)
+    else:
+        active_extra = active_policy.extra_prompt.strip()
+        static_extra = static_policy.extra_prompt.strip()
+        if active_extra and active_extra != static_extra:
+            notes.append(active_extra)
+    if static_voice_singsing_enabled(prepared):
+        if bool(isinstance(prepared, Mapping) and prepared.get("voice_singsing_enabled")):
+            notes.append('本轮支持按语境使用唱歌样式（style="sing"）。')
+        else:
+            notes.append('本轮不使用唱歌样式（不要使用 style="sing"）。')
+    if active_policy.asmr_enabled and active_policy.asmr_mode == "always":
+        if active_policy.uses_model_tags:
+            notes.append(
+                '本轮处于沉浸 ASMR 模式：请在 <pc_tts> 标签上标注 mode="asmr"'
+                '（可按语境附 ear="center|left|right|pan_lr|pan_rl"、closeness="close|whisper"、pace="slow"），'
+                '以轻柔贴耳的自然气声表达。'
+            )
+        else:
+            notes.append("本轮处于沉浸 ASMR 模式：请以轻柔贴耳、语速舒缓的自然低语口吻表达。")
+    return "\n".join(notes)
+
+
+# Breeze 硬格式 reminder：只重复输出形状（先一行说明、再下一行语音块），
+# 不写任何表演内容，也不做插件侧推导。它只能进本轮用户尾注，不能进 system prompt。
+_BREEZE_FORMAT_REMINDER = (
+    "本轮语音：先在最前面写一行 <pc_instr>…</pc_instr>（表演说明，不朗读、不显示），"
+    "紧接下一行再按本轮语音规则写 <pc_tts>…</pc_tts>。"
+)
+
+
+def _breeze_direction_present(prepared, direction):
+    """Whether this turn's provider guidance really is the Breeze direction block."""
+    if not direction.strip():
+        return False
+    return bool(isinstance(prepared, Mapping) and prepared.get("voice_provider_is_breeze"))
+
+
+def breeze_format_reminder(prepared):
+    """Per-turn hard-format reminder for Breeze model-tag turns only.
+
+    Rides the per-turn user tail (_turn_notes["voice"]) so sys_hash stays
+    invariant; other engines, plain turns and disabled directions get nothing.
+    """
+    if not isinstance(prepared, Mapping):
+        return ""
+    policy = prepared.get("voice_reply_policy")
+    if not isinstance(policy, VoiceReplyPolicy) or not policy.uses_model_tags:
+        return ""
+    direction = str(prepared.get("voice_provider_instruction") or "")
+    if not _breeze_direction_present(prepared, direction):
+        return ""
+    return _BREEZE_FORMAT_REMINDER
+
+
 def voice_prompt_instruction(policy, provider_instruction="", rules_override="", *, singsing=False):
     if not isinstance(policy, VoiceReplyPolicy):
         return ""
@@ -63,6 +400,19 @@ def voice_prompt_instruction(policy, provider_instruction="", rules_override="",
                            if singsing and policy.uses_model_tags and policy.direction_mode != "off" else "")
     return "\n".join(part for part in (capability_instruction(policy), rules, provider_instruction,
                                       singing_instruction) if part)
+
+
+def _cleanup_voice_policy(prepared):
+    """Return active voice policy, or configured model-tag policy for non-voice turn cleanup."""
+    if not isinstance(prepared, Mapping):
+        return None
+    active = prepared.get("voice_reply_policy")
+    if isinstance(active, VoiceReplyPolicy):
+        return active
+    configured = prepared.get("configured_voice_reply_policy")
+    if isinstance(configured, VoiceReplyPolicy) and configured.uses_model_tags:
+        return configured
+    return None
 
 
 def observe_core_voice_response(event, response, *, final=True):
@@ -77,36 +427,108 @@ def observe_core_voice_response(event, response, *, final=True):
     core["_voice_observed_response"] = response
     prepared = core.get("prepared")
     policy = prepared.get("voice_reply_policy") if isinstance(prepared, Mapping) else None
-    singsing = bool(isinstance(prepared, Mapping) and prepared.get("voice_singsing_enabled"))
+    cleanup_policy = _cleanup_voice_policy(prepared)
+    singsing = bool(isinstance(prepared, Mapping) and (
+        prepared.get("voice_singsing_enabled") or prepared.get("configured_voice_singsing_enabled")
+    ))
     result_chain = getattr(response, "result_chain", None)
     chain = getattr(result_chain, "chain", None)
     if isinstance(chain, list):
         text = _plain_text(result_chain)
-        visible, spans, cleaned = _clean_plain_runs(result_chain, policy, unwrap_calls=False, singsing=singsing)
+        visible, spans, cleaned = _clean_plain_runs(result_chain, cleanup_policy, unwrap_calls=False, singsing=singsing)
         if visible != text:
             chain[:] = cleaned.chain
     else:
         text = getattr(response, "completion_text", "") or ""
-        visible, spans = separate_spoken(text, policy, singsing=singsing)
+        visible, spans = separate_spoken(text, cleanup_policy, singsing=singsing)
         if visible != text:
             response.completion_text = visible
+    if isinstance(policy, VoiceReplyPolicy):
+        # The chain above is now the visible text: the note is already gone from
+        # it, so harvest the raw reply before _turn_instructions reads the chain.
+        _remember_turn_instructions(core, text)
+    if not isinstance(policy, VoiceReplyPolicy):
+        spans = ()
     core["_voice_checked_code_reply"] = visible if any(is_code for is_code, _ in markdown_code_runs(visible)) else ""
     repaired = core.pop("_voice_repaired_response", None)
+    deferred_repair = core.get("_voice_deferred_repair")
+    is_deferred_repair = isinstance(deferred_repair, dict) and deferred_repair.get("response") is response
+    existing_authored = core.get("_voice_authored")
     if repaired is not None and repaired["response"] is response:
-        core["_voice_authored"] = repaired["plan"]
-        spans = repaired["plan"]["spans"]
+        plan = dict(repaired["plan"])
+        if isinstance(existing_authored, dict) and existing_authored.get("singing"):
+            plan["singing"] = True
+        elif final and singsing and authored_singing(text):
+            plan["singing"] = True
+        core["_voice_authored"] = plan
+        spans = plan["spans"]
+    elif isinstance(existing_authored, dict) and existing_authored.get("_incremental_stream"):
+        # Incremental stream delivery already tracks live cursor offsets against
+        # emitted bubbles; keep its cursor/used state while recording singing.
+        if final and singsing and authored_singing(text):
+            existing_authored["singing"] = True
     elif spans:
         core["_voice_authored"] = {"visible": visible, "spans": spans, "cursor": 0, "used": set(),
             "singing": bool(final and singsing and authored_singing(text))}
-    else:
+    elif not is_deferred_repair:
         core.pop("_voice_authored", None)
     if isinstance(policy, VoiceReplyPolicy):
-        core["_voice_response_diagnostics"] = {"mode": policy.trigger_mode, "spoken_spans": len(spans),
-            "reason": "authored" if spans else "plain_generation" if policy.generation_mode == "plain"
-            and policy.trigger_mode != "adaptive" else "no_authored_speech"}
+        reason = (
+            "authored"
+            if spans
+            else "deferred_authoring"
+            if is_deferred_repair
+            else "plain_generation"
+            if policy.generation_mode == "plain" and policy.trigger_mode != "adaptive"
+            else "no_authored_speech"
+        )
+        core["_voice_response_diagnostics"] = {
+            "mode": policy.trigger_mode,
+            "spoken_spans": len(spans),
+            "reason": reason,
+        }
         logger.info("[CompanionV2][media] stage=response event_ref=%s media=voice mode=%s spans=%s reason=%s",
                     prepared.get("event_ref", "unknown"), policy.trigger_mode, len(spans),
                     core["_voice_response_diagnostics"]["reason"])
+
+
+def clean_core_voice_response_text(event, response):
+    """Run post-voice exact-dedup safety net while keeping authored voice span offsets aligned."""
+    if (response is None or getattr(response, "role", None) != "assistant"
+            or getattr(response, "is_chunk", False)):
+        return 0
+    from .core_reply_cleanup import clean_reply_text
+
+    text = getattr(response, "completion_text", "") or ""
+    cleaned, removed = clean_reply_text(text)
+    if not removed:
+        return 0
+    response.completion_text = cleaned
+    for part in getattr(getattr(response, "result_chain", None), "chain", ()) or ():
+        if type(getattr(part, "text", None)) is str:
+            part.text, _ = clean_reply_text(part.text)
+    core = event.get_extra(CORE_REPLY_CONTEXT_EXTRA)
+    authored = core.get("_voice_authored") if isinstance(core, dict) else None
+    if isinstance(authored, dict) and authored.get("visible") == text:
+        old_len = len(text)
+        new_len = len(cleaned)
+        remapped, seen = [], set()
+        for offset, speech in authored.get("spans", ()):
+            if new_len <= 0:
+                continue
+            if offset >= new_len:
+                delta = old_len - new_len
+                mapped = offset - delta if delta > 0 and offset >= delta else 0
+                mapped = max(0, min(mapped, new_len - 1))
+            else:
+                mapped = offset
+            key = (mapped, speech)
+            if key not in seen:
+                seen.add(key)
+                remapped.append((mapped, speech))
+        authored["visible"] = cleaned
+        authored["spans"] = tuple(remapped)
+    return removed
 
 
 def capture_core_voice_message(event, message):
@@ -114,12 +536,27 @@ def capture_core_voice_message(event, message):
     core = event.get_extra(CORE_REPLY_CONTEXT_EXTRA)
     prepared = core.get("prepared") if isinstance(core, dict) else None
     policy = prepared.get("voice_reply_policy") if isinstance(prepared, Mapping) else None
+    cleanup_policy = _cleanup_voice_policy(prepared)
     source = _plain_text(message)
-    if not isinstance(policy, VoiceReplyPolicy) or _already_checked_code(core, source):
+    if isinstance(core, dict):
+        # 原生消息里的说明同样要在清理/分段前抓住：整轮第一条写入缓存并广播到每段。
+        _remember_turn_instructions(core, source)
+    if not isinstance(cleanup_policy, VoiceReplyPolicy) or _already_checked_code(core, source):
         return message
-    visible, spans, cleaned = _clean_plain_runs(message, policy, singsing=bool(prepared.get("voice_singsing_enabled")))
-    if spans:
-        core["_voice_authored"] = {"visible": visible, "spans": spans, "cursor": 0, "used": set()}
+    singsing = bool(isinstance(prepared, Mapping) and (
+        prepared.get("voice_singsing_enabled") or prepared.get("configured_voice_singsing_enabled")
+    ))
+    visible, spans, cleaned = _clean_plain_runs(message, cleanup_policy, singsing=singsing)
+    if spans and isinstance(policy, VoiceReplyPolicy):
+        existing_authored = core.get("_voice_authored") if isinstance(core, dict) else None
+        singing_flag = bool(
+            (isinstance(existing_authored, dict) and existing_authored.get("singing"))
+            or (singsing and authored_singing(source))
+        )
+        core["_voice_authored"] = {
+            "visible": visible, "spans": spans, "cursor": 0, "used": set(),
+            "singing": singing_flag,
+        }
         return cleaned
     if visible == source:
         return message
@@ -209,14 +646,20 @@ def _captured_speech(core, visible):
     selected = []
     for index, (position, speech) in enumerate(authored["spans"]):
         displayed = visible_speech(speech)
+        cue = speech_delivery_cue(speech)
         if authored["visible"].startswith(displayed, position):
             left, right = max(start, position), min(end, position + len(displayed))
             if right > left:
-                selected.append(slice_speech(speech, left - position, right - position))
+                piece = slice_speech(speech, left - position, right - position)
+                piece = wrap_authored_speech(piece, cue=cue)
+                selected.append(piece)
         elif index not in authored["used"] and start <= position < end:
             selected.append(speech)
             authored["used"].add(index)
-    return "\n".join(selected)
+    joined = "\n".join(selected)
+    if not joined:
+        return ""
+    return wrap_authored_speech(joined, cue=merge_voice_delivery_cues(selected))
 
 
 def _plain_text(message):
@@ -224,6 +667,115 @@ def _plain_text(message):
     if isinstance(chain, (list, tuple)):
         return "".join(component.text for component in chain if isinstance(component, Plain))
     return message if isinstance(message, str) else ""
+
+
+def _cached_turn_instructions(core):
+    """Return the turn-wide note already cached on this reply context."""
+    if not isinstance(core, dict):
+        return ""
+    value = core.get(TURN_INSTRUCTIONS_KEY)
+    return value if isinstance(value, str) and value.strip() else ""
+
+
+def _turn_note_from_text(text):
+    """Lift the turn-wide `<pc_instr>…</pc_instr>` note out of one raw reply text.
+
+    整轮只取第一条；没有就是空元组。
+    """
+    notes = extract_pc_instructions(text)
+    return (notes[0],) if notes else ()
+
+
+def _remember_turn_instructions(core, text):
+    """Harvest the raw reply's note before observe rewrites the chain.
+
+    `observe_core_voice_response` replaces the result chain with the *visible*
+    text, which no longer carries the note; `_turn_instructions` reads that
+    same chain later, so the raw text has to be cached here first.  Only the
+    note written *outside* the turn's speech wrapper counts (see
+    `extract_pc_instructions`); the first one wins: one instruction per turn,
+    broadcast to every segment.
+    """
+    if not isinstance(core, dict) or _cached_turn_instructions(core):
+        return
+    notes = _turn_note_from_text(text)
+    note = notes[0] if notes else ""
+    if note:
+        core[TURN_INSTRUCTIONS_KEY] = note
+
+
+def remember_core_voice_instructions(event, text):
+    """Harvest the raw reply's note at the earliest provider boundary.
+
+    A later delivery-chain filter (including a third-party plugin) may strip
+    <pc_instr> before observe_core_voice_response sees it; caching the raw model
+    text here keeps the note available for every segment. First note wins, an
+    existing cache is never overwritten, and a broken reply is never raised.
+    Returns the cached note (empty when there is nothing to cache).
+    """
+    if not isinstance(text, str) or not text:
+        return ""
+    try:
+        get_extra = getattr(event, "get_extra", None)
+        core = get_extra(CORE_REPLY_CONTEXT_EXTRA) if callable(get_extra) else None
+        _remember_turn_instructions(core, text)
+        return _cached_turn_instructions(core)
+    except Exception:
+        return ""
+
+
+def _stored_turn_instructions(event):
+    """Return the turn-wide note already cached on this reply context."""
+    get_extra = getattr(event, "get_extra", None)
+    if not callable(get_extra):
+        return ""
+    try:
+        core = get_extra(CORE_REPLY_CONTEXT_EXTRA)
+    except Exception:
+        return ""
+    return _cached_turn_instructions(core)
+
+
+def _turn_instructions(event, message):
+    """Lift this turn's performance note once and share it with every segment.
+
+    The note is normally harvested from the raw reply and cached by
+    `observe_core_voice_response` before the chain is rewritten; that cached
+    copy wins.  Raw text still carrying the note is the fallback.
+
+    The note sits outside the turn's only speech span (before it, on its own
+    line), but every segment should be performed the same way; the first call
+    caches the note on the reply context so the other segments reuse it.
+    """
+    cached = _stored_turn_instructions(event)
+    if cached:
+        return cached
+    parts = []
+    get_result = getattr(event, "get_result", None)
+    result = get_result() if callable(get_result) else None
+    chain = getattr(result, "chain", None) if result is not None else None
+    if isinstance(chain, (list, tuple)):
+        parts.extend(component.text for component in chain if isinstance(component, Plain))
+    parts.append(_plain_text(message))
+    # The note is one per turn, written once inside the turn's only speech span:
+    # the first one found wins outright (it is never concatenated).
+    note = ""
+    for text in parts:
+        notes = extract_pc_instructions(text)
+        note = notes[0] if notes else ""
+        if note:
+            break
+    if not note:
+        return ""
+    get_extra = getattr(event, "get_extra", None)
+    if callable(get_extra):
+        try:
+            core = get_extra(CORE_REPLY_CONTEXT_EXTRA)
+        except Exception:
+            core = None
+        if isinstance(core, dict):
+            core[TURN_INSTRUCTIONS_KEY] = note
+    return note
 
 
 def _already_checked_code(core, source):
@@ -347,7 +899,7 @@ def _voice_only_plain_fallback_speech(core, prepared, visible, policy, *, checke
     if isinstance(prepared, Mapping):
         original = getattr(prepared.get("native_input"), "text", "") or prepared.get("text", "")
         from .core_reply_voice_authoring import is_text_only_request
-        if is_text_only_request(original):
+        if is_text_only_request(original, turn_intent_bundle=prepared.get("laya_turn_bundle")):
             return ""
     detected = detected_speech_language(visible)
     if policy.language != "zh" and detected and detected != policy.language:
@@ -373,7 +925,12 @@ def _extract_segment_speech(core, message, policy, *, singsing, whole=False, pre
     voice_source = getattr(message, "_companion_v2_voice_source", source if checked_code else visible)
     captured_speech = _captured_speech(core, voice_source) if not spans else ""
     candidates = speech_candidates(visible, (visible,), spans, policy)
-    segment_speech = captured_speech or (candidates[0].strip() if candidates else "")
+    first_candidate = candidates[0] if candidates else ""
+    first_stripped = first_candidate.strip() if first_candidate else ""
+    first_cue = speech_delivery_cue(first_candidate)
+    if first_stripped:
+        first_stripped = wrap_authored_speech(first_stripped, cue=first_cue)
+    segment_speech = captured_speech or first_stripped
     fallback_plain = False
     if not segment_speech:
         fallback = _voice_only_plain_fallback_speech(
@@ -394,6 +951,28 @@ def _extract_segment_speech(core, message, policy, *, singsing, whole=False, pre
     }
 
 
+def _build_stereo_file_component(file_value: str, audio_data: Mapping, chunk: str):
+    """Build an AstrBot ``File`` component for QQ stereo ASMR audio, falling back to ``Record``."""
+    try:
+        import base64
+        from pathlib import Path
+        from uuid import uuid4
+        from astrbot.core.message.components import File
+        from astrbot.core.utils.astrbot_path import get_astrbot_temp_path
+
+        raw_name = str(audio_data.get("name") or "asmr_binaural.mp3").strip()
+        safe_name = re.sub(r"[^A-Za-z0-9._-]+", "_", raw_name) or "asmr_binaural.mp3"
+        suffix = Path(safe_name).suffix or ".mp3"
+        payload = base64.b64decode(file_value[len("base64://"):])
+        temp_dir = Path(get_astrbot_temp_path())
+        temp_dir.mkdir(parents=True, exist_ok=True)
+        out_path = temp_dir / f"companion_asmr_{uuid4().hex[:12]}{suffix}"
+        out_path.write_bytes(payload)
+        return File(name=safe_name, file=str(out_path))
+    except Exception:
+        return Record(file=file_value, text=chunk)
+
+
 async def _render_chunk(
     event,
     context,
@@ -406,23 +985,51 @@ async def _render_chunk(
     segment_index,
     segment_count,
     whole,
+    chunk_index: int | None = None,
+    chunk_count: int = 1,
 ):
     language = detected_speech_language(chunk) or policy.language
     render_options = {
         "provider_id": policy.provider_for_language(kind, language=language),
         "timeout_seconds": policy.timeout_seconds,
     }
+    turn_instructions = _stored_turn_instructions(event)
+    if turn_instructions:
+        render_options["instructions"] = turn_instructions
     model_override = getattr(policy, "_model_override", "")
     voice_override = getattr(policy, "_voice_override", "")
     if model_override:
         render_options["model_override"] = model_override
     if voice_override:
         render_options["voice_override"] = voice_override
+        if getattr(policy, "_voice_override_explicit", False) and _callable_accepts_kwarg(renderer, "explicit_voice_override"):
+            render_options["explicit_voice_override"] = True
+    if chunk_index is not None and _callable_accepts_kwarg(renderer, "chunk_index"):
+        render_options["chunk_index"] = chunk_index
+    if chunk_count > 1 and _callable_accepts_kwarg(renderer, "chunk_count"):
+        render_options["chunk_count"] = chunk_count
+    idle_timeout = getattr(policy, "stream_read_idle_timeout_seconds", None)
+    if (
+        isinstance(idle_timeout, (int, float))
+        and _callable_accepts_kwarg(renderer, "stream_read_idle_timeout_seconds")
+    ):
+        render_options["stream_read_idle_timeout_seconds"] = idle_timeout
     if singing:
         render_options["singing"] = True
         umo = getattr(event, "unified_msg_origin", "")
         if umo:
             render_options.update(singing_umo=umo, singing_config_umo=singsing_config_origin(event))
+    elif getattr(policy, "asmr_enabled", False) and _callable_accepts_kwarg(renderer, "asmr_config"):
+        platform_getter = getattr(event, "get_platform_name", None)
+        platform_name = ""
+        if callable(platform_getter):
+            try:
+                platform_name = str(platform_getter() or "")
+            except Exception:
+                platform_name = ""
+        if not platform_name:
+            platform_name = str(getattr(getattr(context, "scope", None), "platform", "") or "")
+        render_options["asmr_config"] = AsmrRuntimeConfig.from_policy(policy, platform=platform_name)
     render = renderer(context, chunk, **render_options)
     budget = tts_wait_budget(
         policy,
@@ -434,11 +1041,15 @@ async def _render_chunk(
         audio = await asyncio.wait_for(render, timeout=budget)
     else:
         audio = await render
-    audio_data = audio.get("data") if isinstance(audio, dict) and audio.get("type") == "record" else None
+    audio_type = audio.get("type") if isinstance(audio, dict) else None
+    audio_data = audio.get("data") if isinstance(audio, dict) and audio_type in {"record", "file"} else None
     file_value = audio_data.get("file") if isinstance(audio_data, dict) else None
     if not isinstance(file_value, str) or not file_value.startswith("base64://"):
         raise ValueError("tts_audio_unavailable")
-    record = Record(file=file_value, text=chunk)
+    if audio_type == "file":
+        record = _build_stereo_file_component(file_value, audio_data, chunk)
+    else:
+        record = Record(file=file_value, text=chunk)
     object.__setattr__(record, "_companion_v2_spoken_text", visible_speech(chunk).strip())
     if singing:
         object.__setattr__(record, "_companion_v2_optional_singing", True)
@@ -459,6 +1070,9 @@ async def _render_chunk_with_retry(
     whole,
     semaphore=None,
     allow_transient_retry=False,
+    chunk_index: int | None = None,
+    chunk_count: int = 1,
+    retry_backoff_seconds: float = 0.5,
 ):
     """Render one chunk, bisecting once on oversize/timeout or retrying transient multi-chunk errors."""
     async def run_once(piece):
@@ -468,11 +1082,13 @@ async def _render_chunk_with_retry(
                     event, context, piece, policy,
                     kind=kind, singing=singing, renderer=renderer,
                     segment_index=segment_index, segment_count=segment_count, whole=whole,
+                    chunk_index=chunk_index, chunk_count=chunk_count,
                 )
         return await _render_chunk(
             event, context, piece, policy,
             kind=kind, singing=singing, renderer=renderer,
             segment_index=segment_index, segment_count=segment_count, whole=whole,
+            chunk_index=chunk_index, chunk_count=chunk_count,
         )
 
     try:
@@ -493,9 +1109,771 @@ async def _render_chunk_with_retry(
         if (allow_transient_retry
                 and not isinstance(first_error, VoiceAudioTooLargeError)
                 and not (isinstance(first_error, ValueError) and str(first_error) == "tts_audio_unavailable")):
+            backoff = max(0.0, float(retry_backoff_seconds))
+            if backoff > 0:
+                await asyncio.sleep(backoff)
             record, language = await run_once(chunk)
             return [record], language
         raise
+
+
+async def iter_synthesized_chunks_ordered(
+    event,
+    context,
+    chunks,
+    policy,
+    *,
+    kind,
+    singing,
+    renderer,
+    segment_index,
+    segment_count,
+    whole,
+    authorize=None,
+    semaphore=None,
+    report=None,
+):
+    """Synthesize chunks concurrently and yield ``(idx, total, records, language)`` strictly in order.
+
+    Unlike an all-or-nothing ``asyncio.gather`` barrier, chunk ``0`` yields as soon as it
+    finishes while chunks ``1..N-1`` keep synthesizing concurrently under the semaphore.
+    If chunk ``1`` finishes before chunk ``0``, it waits in its task until chunk ``0`` yields
+    so listeners never hear out-of-order audio.
+    """
+    if authorize is not None:
+        await authorize()
+    total_chunks = len(chunks)
+    if total_chunks == 0:
+        if isinstance(report, dict):
+            report.update(total=0, succeeded=0, failed=0, errors=[])
+        return
+
+    sem = semaphore if semaphore is not None else asyncio.Semaphore(_max_concurrent_tts(policy))
+    allow_retry = total_chunks > 1
+    tasks = [
+        asyncio.create_task(
+            _render_chunk_with_retry(
+                event, context, chunk, policy,
+                kind=kind, singing=singing, renderer=renderer,
+                segment_index=segment_index, segment_count=segment_count, whole=whole,
+                semaphore=sem, allow_transient_retry=allow_retry,
+                chunk_index=idx, chunk_count=total_chunks,
+            )
+        )
+        for idx, chunk in enumerate(chunks)
+    ]
+    succeeded = 0
+    errors: list[BaseException] = []
+    try:
+        for idx, task in enumerate(tasks):
+            try:
+                chunk_records, language = await task
+            except asyncio.CancelledError:
+                raise
+            except Exception as error:
+                errors.append(error)
+                logger.warning(
+                    "[CompanionV2] 渐进式流式语音分块合成失败 chunk=%d/%d error_type=%s",
+                    idx + 1, total_chunks, type(error).__name__,
+                )
+                continue
+            if chunk_records:
+                succeeded += 1
+                yield idx, total_chunks, chunk_records, language
+            else:
+                errors.append(ValueError("tts_audio_empty"))
+    finally:
+        unfinished = [t for t in tasks if not t.done()]
+        for task in unfinished:
+            task.cancel()
+        if unfinished:
+            await asyncio.gather(*unfinished, return_exceptions=True)
+        for task in tasks:
+            if task.done() and not task.cancelled():
+                try:
+                    task.exception()
+                except Exception:
+                    pass
+        if isinstance(report, dict):
+            report.update(
+                total=total_chunks,
+                succeeded=succeeded,
+                failed=len(errors),
+                errors=[type(error).__name__ for error in errors],
+            )
+        if errors and succeeded > 0:
+            logger.warning(
+                "[CompanionV2] 多块流式语音部分失败，已按序交付成功分块 succeeded=%d/%d failed=%d errors=%s",
+                succeeded, total_chunks, len(errors),
+                ",".join(type(error).__name__ for error in errors),
+            )
+
+
+def resolve_voice_intent_tier(
+    prepared,
+    *,
+    speech: str = "",
+    spans=(),
+    singing: bool = False,
+    slot_context: Mapping[str, Any] | None = None,
+) -> VoiceIntentTier:
+    """Resolve two-tier EXPLICIT vs AMBIENT voice intent strictly from structured signals."""
+    prepared_map = prepared if isinstance(prepared, Mapping) else {}
+    turn_bundle = prepared_map.get("laya_turn_bundle") or prepared_map.get("turn_intent_bundle")
+    policy = prepared_map.get("voice_reply_policy") or static_voice_reply_policy(prepared_map)
+    return classify_voice_intent_tier(
+        turn_intent_bundle=turn_bundle,
+        explicit_request=bool(prepared_map.get("voice_explicit_request")),
+        primary_mention=bool(prepared_map.get("voice_primary_mention")),
+        singing=bool(singing),
+        speech=speech,
+        spans=spans,
+        policy=policy,
+        slot_context=dict(slot_context) if isinstance(slot_context, Mapping) else None,
+    )
+
+
+VOICE_DRIFT_BRIDGE_SYSTEM_PROMPT = (
+    "你在群聊里刚录好一条语音，但群里已经刷过几条新消息。"
+    "因为语音气泡本身不能直接挂引用回复，你要先引用刚才那条消息、随手敲一句极短的中文聊天引子，紧接着把语音发出去。\n"
+    "要求：\n"
+    "1. 只输出这一句引子本身，严格控制在 3 到 12 个汉字以内（可含自然句末标点，不换行）。\n"
+    "2. 必须是角色本人在群里随手打字的第一人称口吻，彻底贴合人设摘要的冷暖、脾气与说话习惯（高冷就简练克制，温柔就轻软自然，嘴硬就略带傲娇）；人设摘要为空时保持平实自然。\n"
+    "3. tier=explicit 表示群友刚才主动想听你发语音、念台词、唱歌或耳语，可顺势示意录好了、拿去听；"
+    "tier=ambient 表示没人点单、只是你自己顺手把刚聊的内容念了一段，像真人随口补条语音那样自然带过。\n"
+    "4. 即使语音片段本身是日语或其他外语，这句群聊文字引子也用自然中文（除非人设明确规定日常打字只用外语）。\n"
+    "5. 严禁出现引号、书名号、括号动作描写、星号旁白、颜文字堆砌，严禁使用“刚才那段话的语音”“语音已生成”“补发语音如下”这类第三人称播报或客服腔，也不要复读整段语音原文。"
+)
+
+VOICE_DRIFT_BRIDGE_USER_TEMPLATE = (
+    "tier: {tier}\n"
+    "人设语气摘要: {persona_brief}\n"
+    "即将发出的语音片段: {spoken_excerpt}"
+)
+
+VOICE_DRIFT_BRIDGE_MINIMAL_EXPLICIT = "刚录好，听吧。"
+VOICE_DRIFT_BRIDGE_MINIMAL_AMBIENT = "顺手录了一段。"
+VOICE_DRIFT_BRIDGE_LLM_TIMEOUT_SECONDS = 2.5
+_VOICE_DRIFT_STAGE_MARKERS = frozenset("[]()（）*<>")
+_VOICE_DRIFT_LIGHT_TASK_KINDS = (
+    "conversation.expression",
+    "proactive.cadence",
+    "state.review",
+    "conversation.reply",
+)
+
+
+def sanitize_voice_drift_bridge_line(raw: Any) -> str:
+    """Validate an auxiliary-LLM drift bridge line with pure structural checks (zero wordlist)."""
+    if not isinstance(raw, str):
+        return ""
+    if "\n" in raw or "\r" in raw:
+        return ""
+    cleaned = raw.strip().strip("\"'“”‘’「」『』").strip()
+    cleaned = " ".join(cleaned.split())
+    if not cleaned:
+        return ""
+    if any(ch in _VOICE_DRIFT_STAGE_MARKERS for ch in cleaned):
+        return ""
+    if len(cleaned) < 2 or len(cleaned) > 16:
+        return ""
+    return cleaned
+
+
+def _extract_voice_drift_persona_brief(
+    prepared: Mapping[str, Any] | None = None,
+    application: Any = None,
+) -> str:
+    """Extract a short persona tone brief (<=240 chars) without touching main session KV cache."""
+    if isinstance(prepared, Mapping):
+        for key in ("voice_drift_persona_brief", "persona_brief", "role_persona_brief"):
+            val = prepared.get(key)
+            if isinstance(val, str) and val.strip():
+                return " ".join(val.split()).strip()[:240]
+        parts: list[str] = []
+        role_name = str(prepared.get("role_display_name") or prepared.get("role_name") or "").strip()
+        if role_name:
+            parts.append(f"角色：{role_name}")
+        style_hint = str(prepared.get("style_prompt") or "").strip()
+        if style_hint:
+            parts.append(style_hint)
+        if parts:
+            return "；".join(parts)[:240]
+    context = prepared.get("context") if isinstance(prepared, Mapping) else None
+    role_obj = getattr(getattr(context, "role_binding", None), "role", None)
+    role_label = str(getattr(role_obj, "display_name", "") or getattr(role_obj, "subject_id", "") or "").strip()
+    if role_label and application is not None:
+        personas = getattr(getattr(application, "settings", None), "personas", None)
+        if isinstance(personas, Mapping):
+            persona_cfg = personas.get(role_label)
+            if isinstance(persona_cfg, Mapping):
+                summary = str(persona_cfg.get("summary") or persona_cfg.get("style_prompt") or "").strip()
+                if summary:
+                    return " ".join(summary.split())[:240]
+    return f"角色：{role_label}"[:240] if role_label else ""
+
+
+def _resolve_voice_drift_aux_provider(application: Any, context: Any = None):
+    """Best-effort resolve a lightweight auxiliary LLM provider from the V2 Task Model Router."""
+    if application is None:
+        return None
+    host_context = (
+        getattr(application, "host_context", None)
+        or getattr(application, "context", None)
+        or getattr(getattr(application, "controller", None), "context", None)
+    )
+    get_provider = getattr(host_context, "get_provider_by_id", None) if host_context is not None else None
+    if not callable(get_provider):
+        return None
+    router = getattr(application, "router", None) or getattr(getattr(application, "gateway", None), "router", None)
+    configuration = getattr(application, "configuration", None) or getattr(router, "configuration", None)
+    candidate_ids: list[str] = []
+    if router is not None and configuration is not None and context is not None:
+        try:
+            from companion_v2.configuration.models import ConfigLayer, ConfigTarget
+            target = ConfigTarget(
+                context.scope.installation_id,
+                ConfigLayer.WINDOW,
+                context.role_binding.role,
+                context.scope,
+            )
+        except Exception:
+            target = None
+        profiles = getattr(router, "profiles", None) or {}
+        if target is not None:
+            for kind in _VOICE_DRIFT_LIGHT_TASK_KINDS:
+                profile = profiles.get(kind)
+                if profile is None:
+                    continue
+                try:
+                    outcome = configuration.read(context.actor, target=target, group_id=profile.group)
+                    snapshot = outcome.unwrap() if getattr(outcome, "is_success", False) else None
+                    if snapshot is not None:
+                        for suffix in (".provider", ".fallback"):
+                            field = snapshot.fields.get(profile.group + suffix)
+                            pid = str(getattr(field, "value", "") or "").strip()
+                            if pid and pid not in candidate_ids:
+                                candidate_ids.append(pid)
+                except Exception:
+                    pass
+                default_pid = str(getattr(profile, "default_provider", "") or "").strip()
+                if default_pid and default_pid not in candidate_ids:
+                    candidate_ids.append(default_pid)
+    for provider_id in candidate_ids:
+        try:
+            provider = get_provider(provider_id)
+        except Exception:
+            provider = None
+        if provider is not None and callable(getattr(provider, "text_chat", None)):
+            return provider
+    get_using = getattr(host_context, "get_using_provider", None)
+    if callable(get_using):
+        try:
+            provider = get_using()
+            if provider is not None and callable(getattr(provider, "text_chat", None)):
+                return provider
+        except Exception:
+            pass
+    return None
+
+
+def _extract_llm_response_text(result: Any) -> str:
+    if isinstance(result, str):
+        return result
+    for attr in ("completion_text", "text", "content"):
+        val = getattr(result, attr, None)
+        if isinstance(val, str) and val.strip():
+            return val
+    if isinstance(result, Mapping):
+        for key in ("completion_text", "text", "content"):
+            val = result.get(key)
+            if isinstance(val, str) and val.strip():
+                return val
+    return ""
+
+
+def build_group_drift_bridge_text(
+    tier: VoiceIntentTier,
+    *,
+    prepared: Mapping[str, Any] | None = None,
+    slot_context: Mapping[str, Any] | None = None,
+) -> str:
+    """Build one ultra-short natural minimal anchor line before clip 1 (Mode B / fallback)."""
+    del slot_context
+    if isinstance(prepared, Mapping):
+        custom = prepared.get("voice_drift_bridge_text")
+        if isinstance(custom, str) and custom.strip():
+            return custom.strip()[:48]
+    if tier is VoiceIntentTier.EXPLICIT:
+        return VOICE_DRIFT_BRIDGE_MINIMAL_EXPLICIT
+    return VOICE_DRIFT_BRIDGE_MINIMAL_AMBIENT
+
+
+_VOICE_BRIDGE_OFF_EFFORT_VALUES = frozenset({"none", "off", "0", "false", "disabled"})
+_VOICE_BRIDGE_THINKING_MODEL_RE = re.compile(
+    r"(?:^|[/_\-\s:])(?:"
+    r"o1|o3|o4|r1|qwq|thinking|reasoner|deepseek-r1|deepseek-v4|"
+    r"gemini-2\.5|gemini-3|gemini-4|"
+    r"gpt-5|gpt-6|"
+    r"qwen3|glm-(?:4\.[5-9]|5|z)|mimo-v2"
+    r")(?:$|[/_\-\s:.])"
+    r"|-(?:thinking|reasoning|high)\b",
+    re.IGNORECASE,
+)
+
+
+def _voice_bridge_provider_config(provider: Any) -> Mapping[str, Any]:
+    for attr in ("provider_config", "config"):
+        cfg = getattr(provider, attr, None)
+        if isinstance(cfg, Mapping):
+            return cfg
+    native = getattr(provider, "_native", None) or getattr(provider, "native", None)
+    if native is not None:
+        cfg = getattr(native, "provider_config", None)
+        if isinstance(cfg, Mapping):
+            return cfg
+    return {}
+
+
+def _voice_bridge_positive_int(value: Any) -> int | None:
+    if isinstance(value, bool) or value is None:
+        return None
+    try:
+        parsed = int(value)
+    except (TypeError, ValueError):
+        return None
+    return parsed if parsed > 0 else None
+
+
+def _is_voice_bridge_thinking_provider(provider: Any) -> bool:
+    """Return True when *provider* is a thinking-capable model with reasoning active."""
+    if provider is None:
+        return False
+    cfg = _voice_bridge_provider_config(provider)
+    if cfg.get("ollama_disable_thinking") is True:
+        return False
+
+    effort = str(cfg.get("reasoning_effort") or "").strip().lower()
+    if effort:
+        return effort not in _VOICE_BRIDGE_OFF_EFFORT_VALUES
+
+    gm_thinking = cfg.get("gm_thinking_config")
+    if isinstance(gm_thinking, Mapping):
+        level = str(gm_thinking.get("thinking_level") or gm_thinking.get("level") or "").strip().lower()
+        if level:
+            return level not in _VOICE_BRIDGE_OFF_EFFORT_VALUES
+        for key in ("thinking_budget", "budget"):
+            if key in gm_thinking and gm_thinking[key] not in (None, ""):
+                budget = _voice_bridge_positive_int(gm_thinking[key])
+                return budget is not None
+
+    anth_thinking = cfg.get("anth_thinking_config")
+    if isinstance(anth_thinking, Mapping):
+        anth_type = str(anth_thinking.get("type") or "").strip().lower()
+        if anth_type in ("enabled", "adaptive"):
+            return True
+        if anth_type == "disabled":
+            return False
+        if _voice_bridge_positive_int(anth_thinking.get("budget_tokens")) is not None:
+            return True
+
+    extra = cfg.get("custom_extra_body")
+    if isinstance(extra, Mapping):
+        extra_effort = str(extra.get("reasoning_effort") or "").strip().lower()
+        if extra_effort:
+            return extra_effort not in _VOICE_BRIDGE_OFF_EFFORT_VALUES
+        if extra.get("enable_thinking") is True:
+            return True
+        if extra.get("enable_thinking") is False:
+            return False
+        if _voice_bridge_positive_int(extra.get("thinking_budget")) is not None:
+            return True
+        thinking_cfg = extra.get("thinking")
+        if isinstance(thinking_cfg, Mapping):
+            t_type = str(thinking_cfg.get("type") or "").strip().lower()
+            if t_type in ("enabled", "adaptive"):
+                return True
+            if t_type == "disabled":
+                return False
+            if _voice_bridge_positive_int(thinking_cfg.get("budget_tokens")) is not None:
+                return True
+
+    model_candidates: list[str] = [
+        str(getattr(provider, "model", "") or "").strip(),
+        str(getattr(provider, "model_name", "") or "").strip(),
+        str(cfg.get("model") or "").strip(),
+        str(cfg.get("id") or "").strip(),
+    ]
+    get_model = getattr(provider, "get_model", None)
+    if callable(get_model):
+        try:
+            resolved = get_model()
+            if isinstance(resolved, str) and resolved.strip():
+                model_candidates.append(resolved.strip())
+        except Exception:
+            pass
+    for name in model_candidates:
+        if name and _VOICE_BRIDGE_THINKING_MODEL_RE.search(name):
+            return True
+
+    try:
+        from companion_v2.model_gateway.aux_dispatch import is_thinking_model_provider
+
+        if is_thinking_model_provider(provider):
+            return True
+    except Exception:
+        pass
+    return False
+
+
+def _resolve_voice_drift_bridge_max_tokens(provider: Any, base_max_tokens: int = 24) -> int | None:
+    """Return ``None`` (omit cap) for thinking-capable providers to prevent mid-thought starvation."""
+    if _is_voice_bridge_thinking_provider(provider):
+        return None
+    return max(1, int(base_max_tokens))
+
+
+async def resolve_group_drift_bridge_text(
+    tier: VoiceIntentTier,
+    *,
+    policy: VoiceReplyPolicy | None = None,
+    prepared: Mapping[str, Any] | None = None,
+    application: Any = None,
+    speech: str = "",
+    slot_context: Mapping[str, Any] | None = None,
+    timeout_seconds: float = VOICE_DRIFT_BRIDGE_LLM_TIMEOUT_SECONDS,
+) -> tuple[str, str]:
+    """Resolve Mode A (persona_llm) / Mode B (minimal) / Mode C (off) group voice drift bridge.
+
+    Returns ``(bridge_text, source)`` where ``source`` is one of ``"off"``, ``"custom"``,
+    ``"minimal"``, ``"persona_llm"``, or ``"minimal_fallback"``. Never raises.
+    """
+    mode = str(getattr(policy, "drift_bridge_mode", "persona_llm") or "persona_llm").strip().lower()
+    if mode == "off":
+        return "", "off"
+    if isinstance(prepared, Mapping):
+        custom = prepared.get("voice_drift_bridge_text")
+        if isinstance(custom, str) and custom.strip():
+            return custom.strip()[:48], "custom"
+    minimal = build_group_drift_bridge_text(tier, prepared=prepared, slot_context=slot_context)
+    if mode == "minimal":
+        return minimal, "minimal"
+
+    persona_brief = _extract_voice_drift_persona_brief(prepared, application)
+    spoken_excerpt = " ".join(visible_speech(speech or "").split()).strip()[:80]
+    user_prompt = VOICE_DRIFT_BRIDGE_USER_TEMPLATE.format(
+        tier=tier.value,
+        persona_brief=persona_brief or "（未提供，保持自然平实）",
+        spoken_excerpt=spoken_excerpt or "（一段刚录好的语音）",
+    )
+
+    aux_callable = None
+    if isinstance(prepared, Mapping) and callable(prepared.get("voice_drift_bridge_llm")):
+        aux_callable = prepared["voice_drift_bridge_llm"]
+    elif application is not None and callable(getattr(application, "voice_drift_bridge_llm", None)):
+        aux_callable = getattr(application, "voice_drift_bridge_llm")
+
+    budget = max(0.2, float(timeout_seconds or VOICE_DRIFT_BRIDGE_LLM_TIMEOUT_SECONDS))
+    try:
+        raw_out = None
+        if aux_callable is not None:
+            call = aux_callable(
+                system_prompt=VOICE_DRIFT_BRIDGE_SYSTEM_PROMPT,
+                user_prompt=user_prompt,
+                tier=tier.value,
+                persona_brief=persona_brief,
+                spoken_excerpt=spoken_excerpt,
+            )
+            raw_out = await asyncio.wait_for(call, timeout=budget) if inspect.isawaitable(call) else call
+        else:
+            context = prepared.get("context") if isinstance(prepared, Mapping) else None
+            provider = _resolve_voice_drift_aux_provider(application, context)
+            if provider is not None:
+                text_chat = getattr(provider, "text_chat", None)
+                if callable(text_chat):
+                    call_kwargs: dict[str, Any] = {
+                        "prompt": user_prompt,
+                        "system_prompt": VOICE_DRIFT_BRIDGE_SYSTEM_PROMPT,
+                    }
+                    try:
+                        sig = inspect.signature(text_chat)
+                        if "temperature" in sig.parameters:
+                            call_kwargs["temperature"] = 0.45
+                        if "max_tokens" in sig.parameters:
+                            resolved_max_tokens = _resolve_voice_drift_bridge_max_tokens(provider, 24)
+                            if resolved_max_tokens is not None:
+                                call_kwargs["max_tokens"] = resolved_max_tokens
+                    except (TypeError, ValueError):
+                        pass
+                    raw_out = await asyncio.wait_for(text_chat(**call_kwargs), timeout=budget)
+        candidate = sanitize_voice_drift_bridge_line(_extract_llm_response_text(raw_out))
+        if candidate:
+            return candidate, "persona_llm"
+    except asyncio.CancelledError:
+        raise
+    except Exception as error:
+        logger.debug(
+            "[CompanionV2] 群聊语音人设桥接轻量调用降级至极简短句 error_type=%s",
+            type(error).__name__,
+        )
+    return minimal, "minimal_fallback"
+
+
+def build_voice_failure_feedback_text(
+    tier: VoiceIntentTier,
+    *,
+    partial: bool = False,
+    prepared: Mapping[str, Any] | None = None,
+) -> str:
+    """Build natural in-character feedback for explicit voice/ASMR TTS errors (never for ambient)."""
+    if tier is not VoiceIntentTier.EXPLICIT:
+        return ""
+    if isinstance(prepared, Mapping):
+        key = "voice_partial_failure_feedback_text" if partial else "voice_failure_feedback_text"
+        custom = prepared.get(key)
+        if isinstance(custom, str) and custom.strip():
+            return custom.strip()[:120]
+    if partial:
+        return "后半段语音刚卡了一下没发出来，还想听的话跟我说一声，我再补上。"
+    return "刚录的那段语音卡住没发出去，再喊我一声我重录给你。"
+
+
+@dataclass
+class DeferredVoiceStreamPlan:
+    policy: VoiceReplyPolicy
+    context: Any
+    kind: str | None
+    speech: str
+    chunks: tuple[str, ...]
+    singing: bool
+    tier: VoiceIntentTier
+    note: dict[str, Any]
+    claim: Any
+    delivery: Any
+    core: dict[str, Any] | None
+    renderer: Any
+    authorize: Any
+
+
+async def prepare_deferred_whole_voice_stream(
+    event,
+    prepared,
+    *,
+    visible_text: str,
+    spans=(),
+    singing: bool = False,
+    renderer,
+    delivery,
+    authorize,
+    skip_cooldown_claim: bool = False,
+    repair_fn=None,
+    slot_context: Mapping[str, Any] | None = None,
+) -> DeferredVoiceStreamPlan | None:
+    """Prepare a progressive whole-reply voice stream with head-start Chunk 1 chunking."""
+    policy = prepared.get("voice_reply_policy") if hasattr(prepared, "get") else None
+    get_extra = getattr(event, "get_extra", None)
+    core = get_extra(CORE_REPLY_CONTEXT_EXTRA) if callable(get_extra) else None
+    if not isinstance(policy, VoiceReplyPolicy) or not callable(renderer) or not callable(get_extra):
+        return None
+    diagnostics = core.setdefault("_voice_reply_diagnostics", []) if isinstance(core, dict) else []
+    singsing = bool(prepared.get("voice_singsing_enabled"))
+    note = {
+        "segment": 1,
+        "language": policy.language,
+        "state": "not_started",
+        "deferred_whole": True,
+        "progressive": True,
+    }
+    if isinstance(slot_context, Mapping) and slot_context.get("slot"):
+        note["slot"] = str(slot_context.get("slot"))
+    diagnostics.append(note)
+
+    if isinstance(slot_context, Mapping):
+        if slot_context.get("recalled"):
+            note["state"] = "slot_recalled"
+            return None
+        if slot_context.get("slot_voice_allowed") is False or slot_context.get("voice_allowed") is False:
+            slot_gate = slot_context.get("slot_voice_gate") or slot_context.get("voice_gate") or {}
+            note["state"] = "multimodal_gate_suppressed"
+            note["gate_reason"] = str(slot_gate.get("reason") or "slot_voice_suppressed")
+            note["gate_tier"] = str(slot_gate.get("tier") or "tier1_rule")
+            return None
+
+    if callable(repair_fn) and (not spans or _spans_have_wrong_language(spans, policy)):
+        try:
+            await authorize()
+            repaired_spans = await repair_fn()
+            if repaired_spans:
+                spans = tuple(repaired_spans)
+        except asyncio.CancelledError:
+            raise
+        except Exception as error:
+            note["repair_error_type"] = type(error).__name__
+            logger.warning(
+                "[CompanionV2] 核心回复异步整轮语音补全失败 event_ref=%s error_type=%s",
+                prepared.get("event_ref", "unknown"),
+                type(error).__name__,
+            )
+
+    speech = _join_deferred_whole_speech(visible_text, spans, policy, singsing=singsing)
+    effective_singing = bool(singing and singsing)
+    tier = resolve_voice_intent_tier(
+        prepared,
+        speech=speech,
+        spans=spans,
+        singing=effective_singing,
+        slot_context=slot_context,
+    )
+    note["intent_tier"] = tier.value
+    if not speech:
+        note["state"] = "no_authored_speech"
+        return None
+
+    delivery_gate = _evaluate_prepared_voice_delivery_gate(
+        prepared,
+        reply_text=visible_text,
+        policy=policy,
+        singing=effective_singing,
+        authored_spans=bool(spans),
+        slot_context=slot_context,
+    )
+    # Explicit voice / ASMR requests are never silently dropped by ambient delivery heuristics
+    # (only an explicit text_only request may override).
+    if not delivery_gate.allow and not (
+        tier is VoiceIntentTier.EXPLICIT and delivery_gate.reason != "explicit_text_only"
+    ):
+        note["state"] = "multimodal_gate_suppressed"
+        note["gate_reason"] = delivery_gate.reason
+        note["gate_tier"] = delivery_gate.tier
+        return None
+
+    chunks = progressive_speech_chunks(
+        speech,
+        policy.max_speech_chars,
+        max_estimated_seconds=MAX_CHUNK_ESTIMATED_SECONDS,
+        head_start_threshold=HEAD_START_THRESHOLD_CHARS,
+        first_chunk_max=HEAD_START_FIRST_CHUNK_CHARS,
+    )
+    if not chunks:
+        note["state"] = "no_authored_speech"
+        return None
+    note["chars"], note["chunks"] = len(speech), len(chunks)
+
+    context = prepared.get("context")
+    event_id = prepared.get("event_id") or prepared.get("turn_id") or "core-reply"
+    claim = None
+    claim_route = getattr(delivery, "claim_core_route", None)
+    kind = getattr(getattr(getattr(context, "scope", None), "kind", None), "value", None)
+    cooldown = policy.cooldown(kind) if kind is not None else policy.cooldown_seconds
+    has_cooldown_claim = (
+        tier is not VoiceIntentTier.EXPLICIT
+        and (not skip_cooldown_claim)
+        and callable(claim_route)
+        and bool(cooldown)
+    )
+    if has_cooldown_claim:
+        claim = claim_route(context, event_id, cooldown)
+        if claim is None:
+            note["state"] = "cooldown"
+            return None
+
+    return DeferredVoiceStreamPlan(
+        policy=policy,
+        context=context,
+        kind=kind,
+        speech=speech,
+        chunks=chunks,
+        singing=effective_singing,
+        tier=tier,
+        note=note,
+        claim=claim,
+        delivery=delivery,
+        core=core if isinstance(core, dict) else None,
+        renderer=renderer,
+        authorize=authorize,
+    )
+
+
+async def stream_deferred_whole_voice(
+    event,
+    prepared,
+    plan: DeferredVoiceStreamPlan,
+    *,
+    report: dict[str, Any] | None = None,
+):
+    """Yield ordered per-chunk ``MessageChain`` payloads from ``plan`` as each chunk finishes."""
+    chunk_report = report if isinstance(report, dict) else {}
+    yielded_any = False
+    try:
+        await plan.authorize()
+        if isinstance(plan.core, dict) and plan.claim is not None:
+            plan.core["_voice_reply_pending_claim"] = (plan.delivery, plan.claim)
+        async for idx, total, chunk_records, language in iter_synthesized_chunks_ordered(
+            event,
+            plan.context,
+            plan.chunks,
+            plan.policy,
+            kind=plan.kind,
+            singing=plan.singing,
+            renderer=plan.renderer,
+            segment_index=0,
+            segment_count=1,
+            whole=True,
+            authorize=None,
+            semaphore=None,
+            report=chunk_report,
+        ):
+            plan.note["language"] = language
+            yielded_any = True
+            yield idx, total, MessageChain(chain=list(chunk_records)), language
+    except asyncio.CancelledError:
+        if not yielded_any and plan.claim is not None:
+            plan.delivery.release(plan.claim, plan.claim["part_id"])
+            if isinstance(plan.core, dict):
+                plan.core.pop("_voice_reply_pending_claim", None)
+        raise
+    except Exception as error:
+        chunk_report["error"] = type(error).__name__
+        chunk_report["failed"] = max(1, int(chunk_report.get("failed", 0)))
+        plan.note["state"] = "synthesis_failed"
+        plan.note["error_type"] = type(error).__name__
+        logger.warning(
+            "[CompanionV2] 核心回复渐进式整轮 TTS 异常 event_ref=%s error_type=%s",
+            prepared.get("event_ref", "unknown") if isinstance(prepared, Mapping) else "unknown",
+            type(error).__name__,
+        )
+        if not yielded_any and plan.claim is not None:
+            plan.delivery.release(plan.claim, plan.claim["part_id"])
+            if isinstance(plan.core, dict):
+                plan.core.pop("_voice_reply_pending_claim", None)
+        return
+
+    failed_chunks = int(chunk_report.get("failed", 0))
+    if failed_chunks:
+        plan.note["failed_chunks"] = failed_chunks
+    if not yielded_any:
+        plan.note["state"] = "synthesis_failed"
+        logger.warning(
+            "[CompanionV2] 核心回复渐进式整轮 TTS 未产出有效语音 event_ref=%s failed_chunks=%s",
+            prepared.get("event_ref", "unknown") if isinstance(prepared, Mapping) else "unknown",
+            failed_chunks,
+        )
+        if plan.claim is not None:
+            plan.delivery.release(plan.claim, plan.claim["part_id"])
+            if isinstance(plan.core, dict):
+                plan.core.pop("_voice_reply_pending_claim", None)
+        return
+
+    plan.note["state"] = "ready"
+    logger.info(
+        "[CompanionV2] 核心回复渐进式整轮 TTS 交付完成 event_ref=%s language=%s chars=%s chunks=%s failed=%s tier=%s",
+        prepared.get("event_ref", "unknown") if isinstance(prepared, Mapping) else "unknown",
+        plan.note.get("language") or plan.policy.language,
+        len(plan.speech),
+        chunk_report.get("succeeded", 0),
+        failed_chunks,
+        plan.tier.value,
+    )
 
 
 async def _synthesize_chunks(
@@ -522,13 +1900,14 @@ async def _synthesize_chunks(
             event, context, chunks[0], policy,
             kind=kind, singing=singing, renderer=renderer,
             segment_index=segment_index, segment_count=segment_count, whole=whole,
-            semaphore=semaphore,
+            semaphore=semaphore, chunk_index=0, chunk_count=1,
         )
         if isinstance(report, dict):
             report.update(total=1, succeeded=1, failed=0, errors=[])
         return records, language
 
     sem = semaphore if semaphore is not None else asyncio.Semaphore(_max_concurrent_tts(policy))
+    total_chunks = len(chunks)
     tasks = [
         asyncio.create_task(
             _render_chunk_with_retry(
@@ -536,9 +1915,10 @@ async def _synthesize_chunks(
                 kind=kind, singing=singing, renderer=renderer,
                 segment_index=segment_index, segment_count=segment_count, whole=whole,
                 semaphore=sem, allow_transient_retry=True,
+                chunk_index=idx, chunk_count=total_chunks,
             )
         )
-        for chunk in chunks
+        for idx, chunk in enumerate(chunks)
     ]
     try:
         outcomes = await asyncio.gather(*tasks, return_exceptions=True)
@@ -570,7 +1950,9 @@ async def _synthesize_chunks(
             errors=[type(error).__name__ for error in errors],
         )
     if not records:
-        raise errors[0]
+        if errors:
+            raise errors[0]
+        return [], last_language
     if errors:
         logger.warning(
             "[CompanionV2] 多块语音合成部分失败，已交付成功分块 succeeded=%d/%d failed=%d errors=%s",
@@ -580,12 +1962,27 @@ async def _synthesize_chunks(
     return records, last_language
 
 
-def init_core_voice_segment_prefetch(core, prepared, parts):
+def init_core_voice_segment_prefetch(core, prepared, parts, *, event=None, native_parts=False):
     """Prepare bounded concurrent TTS pre-synthesis state for multi-segment replies."""
     if not isinstance(core, dict) or not isinstance(prepared, Mapping) or len(parts) <= 1:
         return None
     policy = prepared.get("voice_reply_policy")
-    if not isinstance(policy, VoiceReplyPolicy) or policy.segment_mode != "each":
+    if not isinstance(policy, VoiceReplyPolicy):
+        return None
+    if policy.segment_mode == "whole":
+        if core.get("_voice_async_whole_deferred"):
+            return None
+        platform = getattr(event, "get_platform_name", None)
+        get_result = getattr(event, "get_result", None)
+        result = get_result() if callable(get_result) else None
+        if prepared.get("channel") == "private" and policy.delivery_mode == "voice_only":
+            # The complete private reply is known before the first bubble.
+            pass
+        elif (prepared.get("channel") != "private" or not callable(platform) or platform() != "aiocqhttp"
+                or policy.delivery_mode != "voice_and_text" or policy.cooldown("private")
+                or getattr(getattr(result, "result_content_type", None), "name", None) != "LLM_RESULT"):
+            return None
+    elif native_parts or policy.segment_mode != "each":
         return None
     state = {
         "parts": tuple(parts),
@@ -598,22 +1995,193 @@ def init_core_voice_segment_prefetch(core, prepared, parts):
     return state
 
 
-async def cancel_core_voice_segment_prefetch(core):
-    """Cancel and await any unconsumed segment TTS pre-synthesis tasks."""
+def cancel_pending_core_voice_segment_prefetch(core):
+    """Detach and cancel TTS tasks when their reply ends."""
     if not isinstance(core, dict):
-        return
+        return ()
     prefetch = core.pop("_voice_segment_prefetch", None)
     if not isinstance(prefetch, dict):
-        return
+        return ()
     tasks = list(prefetch.get("tasks", {}).values())
     prefetch["tasks"] = {}
     prefetch["plans"] = {}
-    if not tasks:
-        return
     for task in tasks:
         if not task.done():
             task.cancel()
-    await asyncio.gather(*tasks, return_exceptions=True)
+        else:
+            _observe_voice_prefetch_completion(task)
+    return tasks
+
+
+async def cancel_core_voice_segment_prefetch(core):
+    tasks = cancel_pending_core_voice_segment_prefetch(core)
+    if tasks:
+        await asyncio.gather(*tasks, return_exceptions=True)
+
+
+def _observe_voice_prefetch_completion(task):
+    if not task.cancelled():
+        task.exception()
+
+
+def _strip_singing_preserving_lang(speech):
+    cue = speech_delivery_cue(speech)
+    cleaned = strip_singing_provider_cue(speech)
+    return wrap_authored_speech(cleaned, cue=cue) if cleaned else cleaned
+
+
+def _join_whole_speech_parts(speech_parts, *, singsing=False):
+    joined = "\n".join(speech_parts).strip()
+    if not joined:
+        return ""
+    if singsing:
+        joined = strip_singing_provider_cue(joined).strip()
+    return wrap_authored_speech(joined, cue=merge_voice_delivery_cues(speech_parts)) if joined else ""
+
+
+def _preview_whole_reply(parts, event, core, prepared, policy, *, bucket, singsing):
+    """Read ahead without consuming the live cursor for tagged speech."""
+    preview = core.copy()
+    authored = core.get("_voice_authored")
+    if isinstance(authored, dict):
+        if authored.get("singing"):
+            return
+        preview["_voice_authored"] = dict(authored, used=authored["used"].copy())
+    visible_parts = list(bucket["visible"])
+    speech_parts = list(bucket["speech"])
+    for part in parts[1:]:
+        _turn_instructions(event, part)
+        extracted = _extract_segment_speech(
+            preview, part, policy, singsing=singsing, whole=True, prepared=prepared,
+        )
+        if extracted["skip_state"] is not None or extracted["singing"]:
+            return
+        if extracted["visible"].strip():
+            visible_parts.append(extracted["visible"])
+        if extracted["segment_speech"]:
+            speech_parts.append(extracted["segment_speech"])
+    speech = _join_whole_speech_parts(speech_parts, singsing=singsing)
+    if not speech:
+        return
+    return "\n".join(visible_parts).strip(), speech
+
+
+def _schedule_whole_reply_prefetch(
+    prefetch, event, core, prepared, policy, *, bucket, singsing, renderer, authorize,
+):
+    """Synthesize a preview of the complete turn without moving its send position."""
+    parts = prefetch["parts"]
+    preview = _preview_whole_reply(parts, event, core, prepared, policy, bucket=bucket, singsing=singsing)
+    if not preview:
+        return
+    visible, speech = preview
+    prefetch_gate = _evaluate_prepared_voice_delivery_gate(
+        prepared,
+        reply_text=visible,
+        policy=policy,
+        singing=False,
+        authored_spans=bool(isinstance(core, dict) and core.get("_voice_authored")),
+    )
+    if not prefetch_gate.allow:
+        return
+    chunks = speech_chunks(speech, policy.max_speech_chars, max_estimated_seconds=MAX_CHUNK_ESTIMATED_SECONDS)
+    if not chunks:
+        return
+    context = prepared.get("context")
+    kind = getattr(getattr(getattr(context, "scope", None), "kind", None), "value", None)
+    report = {}
+    prefetch["whole_speech"] = speech
+    prefetch["whole_report"] = report
+    task = asyncio.create_task(
+        _synthesize_chunks(
+            event, context, chunks, policy, kind=kind, singing=False, renderer=renderer,
+            segment_index=len(parts) - 1, segment_count=len(parts), whole=True,
+            authorize=authorize, report=report,
+        ),
+        name="companion:whole-reply-voice-prefetch",
+    )
+    prefetch["tasks"][len(parts) - 1] = task
+    task.add_done_callback(_observe_voice_prefetch_completion)
+    logger.info("[CompanionV2][media] stage=prefetch event_ref=%s media=voice mode=whole",
+                prepared.get("event_ref", "unknown"))
+
+
+async def _wait_for_whole_reply_prefetch(task, signal):
+    if signal is None:
+        return await task
+    interrupted = asyncio.create_task(signal.wait())
+    try:
+        await asyncio.wait((task, interrupted), return_when=asyncio.FIRST_COMPLETED)
+        return None if signal.is_set() else await task
+    finally:
+        interrupted.cancel()
+        await asyncio.gather(interrupted, return_exceptions=True)
+
+
+def _evaluate_core_voice_gate(
+    prepared,
+    *,
+    reply_text: str,
+    policy,
+    singing: bool,
+    core=None,
+    authored_spans: bool | None = None,
+    user_text: str | None = None,
+    engine: str | None = None,
+    slot_context: Mapping[str, Any] | None = None,
+):
+    """Single entry point for voice delivery gating so every path forwards turn_intent_bundle."""
+    mapping = prepared if isinstance(prepared, Mapping) else {}
+    if isinstance(slot_context, Mapping):
+        resolved_user_text = (
+            str(slot_context.get("slot_user_text") or slot_context.get("text") or "")
+            if user_text is None
+            else user_text
+        )
+        resolved_primary = bool(
+            slot_context.get("slot_voice_primary_mention")
+            or slot_context.get("slot_voice_explicit_request")
+            or slot_context.get("voice_primary_mention")
+            or slot_context.get("voice_explicit_request")
+        )
+        resolved_laya = (
+            slot_context.get("slot_laya_decision")
+            if "slot_laya_decision" in slot_context
+            else slot_context.get("laya_decision")
+        )
+        resolved_bundle = (
+            slot_context.get("slot_laya_turn_bundle")
+            if "slot_laya_turn_bundle" in slot_context
+            else slot_context.get("laya_turn_bundle")
+        )
+    else:
+        resolved_user_text = _prepared_user_text(prepared) if user_text is None else user_text
+        resolved_primary = bool(
+            mapping.get("voice_primary_mention") or mapping.get("voice_explicit_request")
+        )
+        resolved_laya = mapping.get("laya_decision")
+        resolved_bundle = _prepared_turn_intent_bundle(prepared)
+    resolved_engine = (
+        resolve_gate_engine(prepared=mapping, field="voice_gate_engine")
+        if engine is None
+        else engine
+    )
+    resolved_authored = (
+        bool(isinstance(core, dict) and core.get("_voice_authored"))
+        if authored_spans is None
+        else bool(authored_spans)
+    )
+    return evaluate_voice_delivery_gate(
+        user_text=resolved_user_text,
+        reply_text=reply_text,
+        policy=policy,
+        primary_mention=resolved_primary,
+        singing=singing,
+        laya_decision=resolved_laya,
+        turn_intent_bundle=resolved_bundle,
+        engine=resolved_engine,
+        authored_spans=resolved_authored,
+    )
 
 
 def _schedule_remaining_segment_prefetch(
@@ -647,7 +2215,20 @@ def _schedule_remaining_segment_prefetch(
             }
             continue
         if singsing:
-            speech = strip_singing_provider_cue(speech)
+            speech = _strip_singing_preserving_lang(speech)
+        prefetch_gate = _evaluate_core_voice_gate(
+            prepared,
+            reply_text=extracted["visible"],
+            policy=policy,
+            singing=extracted["singing"],
+            core=core,
+        )
+        if not prefetch_gate.allow:
+            prefetch["plans"][idx] = {
+                "skip_state": "multimodal_gate_suppressed",
+                "message": extracted["cleaned_message"],
+            }
+            continue
         chunks = speech_chunks(speech, policy.max_speech_chars, max_estimated_seconds=MAX_CHUNK_ESTIMATED_SECONDS)
         if not chunks:
             prefetch["plans"][idx] = {
@@ -712,6 +2293,10 @@ async def prepare_core_reply_voice_message(
         note["state"] = "renderer_unavailable"
         return message if checked_code else _clean_plain_runs(message, policy, singsing=singsing)[2]
 
+    # Lift the turn-wide note before any segment is synthesized so every
+    # segment (and the prefetch tasks below) can reuse the same note.
+    _turn_instructions(event, message)
+
     segment_index = max(0, int(segment_index))
     segment_count = max(1, int(segment_count))
     prefetch = core.get("_voice_segment_prefetch") if isinstance(core, dict) else None
@@ -775,6 +2360,15 @@ async def prepare_core_reply_voice_message(
     # below: bailing out here dropped the speech collected so far and the turn
     # ended silently.
     whole = policy.segment_mode == "whole" and isinstance(core, dict)
+    if whole and isinstance(prefetch, dict) and prefetch.get("whole_attempted"):
+        return message if checked_code else _clean_plain_runs(message, policy, singsing=singsing)[2]
+    if whole and core.get("_voice_async_whole_deferred"):
+        # Managed incremental streaming sends text bubbles immediately and runs
+        # one whole-reply TTS synthesis in the per-session post-text background
+        # delivery task after text finishes. Capture the runtime handles once.
+        core["_voice_async_runtime"] = {"renderer": renderer, "delivery": delivery}
+        note["state"] = "async_whole_deferred"
+        return message if checked_code else _clean_plain_runs(message, policy, singsing=singsing)[2]
     extracted = _extract_segment_speech(
         core, message, policy, singsing=singsing, whole=whole, prepared=prepared,
     )
@@ -787,6 +2381,7 @@ async def prepare_core_reply_voice_message(
     singing = extracted["singing"]
     if extracted["fallback_plain"]:
         note["fallback_plain_speech"] = True
+    preflight = False
     if whole:
         # Whole-reply voice waits until every text segment has been prepared,
         # then synthesizes the joined speech once.  Per-segment TTS cuts the
@@ -797,12 +2392,31 @@ async def prepare_core_reply_voice_message(
         if segment_speech:
             bucket["speech"].append(segment_speech)
             bucket["singing"] = bucket.get("singing", False) and singing
-        if segment_index < segment_count - 1:
+        if (segment_index == 0 and policy.delivery_mode == "voice_only" and not singing
+                and isinstance(prefetch, dict) and segment_count == len(prefetch["parts"])):
+            preview = _preview_whole_reply(
+                prefetch["parts"], event, core, prepared, policy, bucket=bucket, singsing=singsing,
+            )
+            if preview and _should_hide_text(
+                event, cleaned_message, *preview, policy, singing=False, segment_count=1,
+            )[0]:
+                preflight = prefetch["whole_attempted"] = True
+                visible, speech = preview
+        if not preflight and segment_index < segment_count - 1:
+            if (segment_index == 0 and isinstance(prefetch, dict)
+                    and policy.delivery_mode == "voice_and_text"
+                    and segment_count == len(prefetch["parts"])):
+                _schedule_whole_reply_prefetch(
+                    prefetch, event, core, prepared, policy, bucket=bucket,
+                    singsing=singsing, renderer=renderer,
+                    authorize=core.get("_authorize_media_prefetch", authorize),
+                )
             note["state"] = "segment_deferred"
             return cleaned_message
-        visible = "\n".join(bucket["visible"]).strip()
-        speech = "\n".join(bucket["speech"]).strip()
-        singing = bucket.get("singing", False)
+        if not preflight:
+            visible = "\n".join(bucket["visible"]).strip()
+            speech = _join_whole_speech_parts(bucket["speech"], singsing=singsing)
+            singing = bucket.get("singing", False)
         core.pop("_voice_whole_segments", None)
         if not speech:
             note["state"] = "no_authored_speech"
@@ -822,8 +2436,26 @@ async def prepare_core_reply_voice_message(
             logger.info("[CompanionV2][media] stage=delivery event_ref=%s media=voice state=%s segment=%s/%s",
                         prepared.get("event_ref", "unknown"), note["state"], segment_index + 1, segment_count)
             return cleaned_message
-    if singsing:
-        speech = strip_singing_provider_cue(speech)
+        if singsing:
+            speech = _strip_singing_preserving_lang(speech)
+    delivery_gate = _evaluate_core_voice_gate(
+        prepared,
+        reply_text=visible,
+        policy=policy,
+        singing=singing,
+        core=core,
+    )
+    if not delivery_gate.allow:
+        note["state"] = "multimodal_gate_suppressed"
+        note["gate_reason"] = delivery_gate.reason
+        note["gate_tier"] = delivery_gate.tier
+        logger.info(
+            "[CompanionV2][media] stage=delivery event_ref=%s media=voice state=multimodal_gate_suppressed "
+            "reason=%s tier=%s segment=%s/%s",
+            prepared.get("event_ref", "unknown") if isinstance(prepared, Mapping) else "unknown",
+            delivery_gate.reason, delivery_gate.tier, segment_index + 1, segment_count,
+        )
+        return cleaned_message
     chunks = speech_chunks(speech, policy.max_speech_chars, max_estimated_seconds=MAX_CHUNK_ESTIMATED_SECONDS)
     if not chunks:
         note["state"] = "no_authored_speech"
@@ -857,12 +2489,28 @@ async def prepare_core_reply_voice_message(
                     singsing=singsing, context=context, kind=kind, renderer=renderer,
                     start_index=segment_index + 1, segment_count=segment_count,
                 )
-        records, language = await _synthesize_chunks(
-            event, context, chunks, policy,
-            kind=kind, singing=singing, renderer=renderer,
-            segment_index=segment_index, segment_count=segment_count, whole=whole,
-            authorize=None, semaphore=semaphore, report=chunk_report,
-        )
+        whole_task = prefetch["tasks"].get(segment_index) if whole and isinstance(prefetch, dict) else None
+        if whole_task is not None and not singing and prefetch["whole_speech"] == speech:
+            from .core_reply import _private_interrupt_mode
+            signal = core.get("_private_input_signal") if _private_interrupt_mode(core) == "all" else None
+            result = await _wait_for_whole_reply_prefetch(whole_task, signal)
+            if result is None:
+                note["state"] = "interrupted"
+                return cleaned_message
+            records, language = result
+            chunk_report = prefetch["whole_report"]
+            logger.info("[CompanionV2][media] stage=consume_prefetch event_ref=%s media=voice mode=whole",
+                        prepared.get("event_ref", "unknown"))
+        else:
+            if whole_task is not None:
+                whole_task.cancel()
+                await asyncio.gather(whole_task, return_exceptions=True)
+            records, language = await _synthesize_chunks(
+                event, context, chunks, policy,
+                kind=kind, singing=singing, renderer=renderer,
+                segment_index=segment_index, segment_count=segment_count, whole=whole,
+                authorize=None, semaphore=semaphore, report=chunk_report,
+            )
         note["language"] = language
     except asyncio.CancelledError:
         if claim is not None:
@@ -876,16 +2524,25 @@ async def prepare_core_reply_voice_message(
         if claim is not None:
             delivery.release(claim, claim["part_id"])
         return cleaned_message
-    note["state"] = "ready"
     failed_chunks = int(chunk_report.get("failed", 0))
     if failed_chunks:
         note["failed_chunks"] = failed_chunks
+    if not records or (preflight and failed_chunks):
+        note["state"] = "synthesis_failed"
+        logger.warning("[CompanionV2] 核心回复 TTS 未产出有效语音，降级为文字 event_ref=%s failed_chunks=%s",
+                       prepared.get("event_ref", "unknown"), failed_chunks)
+        if claim is not None:
+            delivery.release(claim, claim["part_id"])
+        return cleaned_message
+    note["state"] = "ready"
     if isinstance(core, dict) and claim is not None:
         core["_voice_reply_pending_claim"] = (delivery, claim)
     hide_text, hide_reason = _should_hide_text(
         event, cleaned_message, visible, speech, policy,
-        singing=singing, segment_count=segment_count, failed_chunks=failed_chunks,
+        singing=singing, segment_count=1 if preflight else segment_count, failed_chunks=failed_chunks,
     )
+    if preflight and hide_text:
+        prefetch["whole_covered"] = True
     note["hide_text"] = hide_text
     note["hide_reason"] = hide_reason
     logger.info("[CompanionV2] 核心回复 TTS 已合成 event_ref=%s language=%s chars=%s segment=%s/%s "
@@ -897,15 +2554,19 @@ async def prepare_core_reply_voice_message(
 
 
 def prepare_core_reply_voice(event):
-    """Prepare voice policy from the already captured core reply context."""
+    """Prepare voice policy from the already captured core reply context.
+
+    Upstream SSE streaming stays enabled so long thinking turns keep the relay
+    connection alive; downstream managed streaming handles per-segment or
+    whole-reply voice synthesis without forcing ``enable_streaming=False``.
+    """
     core = event.get_extra(CORE_REPLY_CONTEXT_EXTRA)
     prepared = core.get("prepared") if isinstance(core, dict) else None
+    if isinstance(prepared, dict):
+        apply_multimodal_voice_gate(prepared)
+        reconcile_multitarget_voice_policy(event, prepared)
     if not isinstance(prepared, dict) or not isinstance(prepared.get("voice_reply_policy"), VoiceReplyPolicy):
         return
-
-    setter = getattr(event, "set_extra", None)
-    if callable(setter):
-        setter("enable_streaming", False)
 
 
 def release_pending_voice_claim(event):
@@ -920,3 +2581,237 @@ def commit_pending_voice_claim(event):
     core = event.get_extra(CORE_REPLY_CONTEXT_EXTRA)
     if isinstance(core, dict):
         core.pop("_voice_reply_pending_claim", None)
+
+
+def _prepared_turn_intent_bundle(prepared):
+    """Extract the per-turn Laya intent bundle from ``prepared`` when present."""
+    if not isinstance(prepared, Mapping):
+        return None
+    bundle = prepared.get("laya_turn_bundle")
+    if bundle is not None:
+        return bundle
+    return prepared.get("turn_intent_bundle")
+
+
+def _callable_accepts_kwarg(fn, name: str) -> bool:
+    try:
+        params = inspect.signature(fn).parameters
+    except (TypeError, ValueError):
+        return False
+    return name in params or any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values())
+
+
+def _evaluate_prepared_voice_delivery_gate(
+    prepared,
+    *,
+    reply_text: str,
+    policy,
+    singing: bool,
+    authored_spans: bool,
+    slot_context: Mapping[str, Any] | None = None,
+):
+    """Evaluate delivery-time voice gate with full ``turn_intent_bundle`` forwarding."""
+    return _evaluate_core_voice_gate(
+        prepared,
+        reply_text=reply_text,
+        policy=policy,
+        singing=singing,
+        authored_spans=authored_spans,
+        slot_context=slot_context,
+    )
+
+
+def _join_deferred_whole_speech(visible_text, spans, policy, *, singsing=False):
+    """Assemble whole-reply spoken text from collected streaming spans or plain visible text."""
+    selected = []
+    for item in spans or ():
+        speech = item[1] if isinstance(item, tuple) and len(item) >= 2 else item
+        if isinstance(speech, str) and speech.strip():
+            cue = speech_delivery_cue(speech)
+            cleaned = speech.strip()
+            selected.append(wrap_authored_speech(cleaned, cue=cue))
+    if selected:
+        joined = "\n".join(selected).strip()
+        if singsing:
+            joined = strip_singing_provider_cue(joined).strip()
+        return wrap_authored_speech(joined, cue=merge_voice_delivery_cues(selected)) if joined else ""
+    if policy.uses_model_tags:
+        return ""
+    candidates = speech_candidates(visible_text, (visible_text,), (), policy)
+    first = candidates[0].strip() if candidates and isinstance(candidates[0], str) else ""
+    if not first:
+        return ""
+    return strip_singing_provider_cue(first) if singsing else first
+
+
+def _spans_have_wrong_language(spans, policy) -> bool:
+    if not isinstance(policy, VoiceReplyPolicy) or policy.language == "zh" or not spans:
+        return False
+    for item in spans:
+        speech = item[1] if isinstance(item, tuple) and len(item) >= 2 else item
+        if not isinstance(speech, str) or not speech.strip():
+            continue
+        if not getattr(speech, "lang", ""):
+            detected = detected_speech_language(speech)
+            if detected and detected != policy.language:
+                return True
+    return False
+
+
+async def synthesize_deferred_whole_voice(
+    event,
+    prepared,
+    *,
+    visible_text: str,
+    spans=(),
+    singing: bool = False,
+    renderer,
+    delivery,
+    authorize,
+    skip_cooldown_claim: bool = False,
+    repair_fn=None,
+    slot_context: Mapping[str, Any] | None = None,
+):
+    """Synthesize one whole-reply voice clip for post-text background delivery.
+
+    Preserves SyuanDrama3 whole-reply prosody, turn-wide instructions,
+    multimodal gate evaluation, cooldown claims, and graceful error fallback
+    without blocking incremental text bubbles or holding the host session lock.
+    """
+    policy = prepared.get("voice_reply_policy") if hasattr(prepared, "get") else None
+    get_extra = getattr(event, "get_extra", None)
+    core = get_extra(CORE_REPLY_CONTEXT_EXTRA) if callable(get_extra) else None
+    if not isinstance(policy, VoiceReplyPolicy) or not callable(renderer) or not callable(get_extra):
+        return None
+    diagnostics = core.setdefault("_voice_reply_diagnostics", []) if isinstance(core, dict) else []
+    singsing = bool(prepared.get("voice_singsing_enabled"))
+    note = {"segment": 1, "language": policy.language, "state": "not_started", "deferred_whole": True}
+    if isinstance(slot_context, Mapping) and slot_context.get("slot"):
+        note["slot"] = str(slot_context.get("slot"))
+    diagnostics.append(note)
+
+    if isinstance(slot_context, Mapping):
+        if slot_context.get("recalled"):
+            note["state"] = "slot_recalled"
+            return None
+        if slot_context.get("slot_voice_allowed") is False or slot_context.get("voice_allowed") is False:
+            slot_gate = slot_context.get("slot_voice_gate") or slot_context.get("voice_gate") or {}
+            note["state"] = "multimodal_gate_suppressed"
+            note["gate_reason"] = str(slot_gate.get("reason") or "slot_voice_suppressed")
+            note["gate_tier"] = str(slot_gate.get("tier") or "tier1_rule")
+            logger.info(
+                "[CompanionV2][media] stage=delivery event_ref=%s media=voice state=multimodal_gate_suppressed "
+                "reason=%s tier=%s slot=%s segment=1/1",
+                prepared.get("event_ref", "unknown") if isinstance(prepared, Mapping) else "unknown",
+                note["gate_reason"], note["gate_tier"], slot_context.get("slot", "-"),
+            )
+            return None
+
+    if callable(repair_fn) and (not spans or _spans_have_wrong_language(spans, policy)):
+        try:
+            await authorize()
+            repaired_spans = await repair_fn()
+            if repaired_spans:
+                spans = tuple(repaired_spans)
+        except asyncio.CancelledError:
+            raise
+        except Exception as error:
+            note["repair_error_type"] = type(error).__name__
+            logger.warning(
+                "[CompanionV2] 核心回复异步整轮语音补全失败 event_ref=%s error_type=%s",
+                prepared.get("event_ref", "unknown"),
+                type(error).__name__,
+            )
+
+    speech = _join_deferred_whole_speech(visible_text, spans, policy, singsing=singsing)
+    if not speech:
+        note["state"] = "no_authored_speech"
+        logger.info("[CompanionV2][media] stage=delivery event_ref=%s media=voice state=%s segment=1/1",
+                    prepared.get("event_ref", "unknown"), note["state"])
+        return None
+    effective_singing = bool(singing and singsing)
+    delivery_gate = _evaluate_prepared_voice_delivery_gate(
+        prepared,
+        reply_text=visible_text,
+        policy=policy,
+        singing=effective_singing,
+        authored_spans=bool(spans),
+        slot_context=slot_context,
+    )
+    if not delivery_gate.allow:
+        note["state"] = "multimodal_gate_suppressed"
+        note["gate_reason"] = delivery_gate.reason
+        note["gate_tier"] = delivery_gate.tier
+        logger.info(
+            "[CompanionV2][media] stage=delivery event_ref=%s media=voice state=multimodal_gate_suppressed "
+            "reason=%s tier=%s segment=1/1",
+            prepared.get("event_ref", "unknown") if isinstance(prepared, Mapping) else "unknown",
+            delivery_gate.reason, delivery_gate.tier,
+        )
+        return None
+    chunks = speech_chunks(speech, policy.max_speech_chars, max_estimated_seconds=MAX_CHUNK_ESTIMATED_SECONDS)
+    if not chunks:
+        note["state"] = "no_authored_speech"
+        return None
+    note["chars"], note["chunks"] = len(speech), len(chunks)
+
+    context = prepared.get("context")
+    event_id = prepared.get("event_id") or prepared.get("turn_id") or "core-reply"
+    claim = None
+    claim_route = getattr(delivery, "claim_core_route", None)
+    kind = getattr(getattr(getattr(context, "scope", None), "kind", None), "value", None)
+    cooldown = policy.cooldown(kind) if kind is not None else policy.cooldown_seconds
+    has_cooldown_claim = (not skip_cooldown_claim) and callable(claim_route) and bool(cooldown)
+    if has_cooldown_claim:
+        claim = claim_route(context, event_id, cooldown)
+        if claim is None:
+            note["state"] = "cooldown"
+            return None
+
+    chunk_report = {}
+    try:
+        await authorize()
+        records, language = await _synthesize_chunks(
+            event, context, chunks, policy,
+            kind=kind, singing=effective_singing, renderer=renderer,
+            segment_index=0, segment_count=1, whole=True,
+            authorize=None, semaphore=None, report=chunk_report,
+        )
+        note["language"] = language
+    except asyncio.CancelledError:
+        if claim is not None:
+            delivery.release(claim, claim["part_id"])
+        raise
+    except Exception as error:
+        note["state"] = "synthesis_failed"
+        note["error_type"] = type(error).__name__
+        logger.warning("[CompanionV2] 核心回复异步整轮 TTS 跳过 event_ref=%s error_type=%s",
+                       prepared.get("event_ref", "unknown"), type(error).__name__)
+        if claim is not None:
+            delivery.release(claim, claim["part_id"])
+        return None
+
+    failed_chunks = int(chunk_report.get("failed", 0))
+    if failed_chunks:
+        note["failed_chunks"] = failed_chunks
+    if not records:
+        note["state"] = "synthesis_failed"
+        logger.warning(
+            "[CompanionV2] 核心回复异步整轮 TTS 未产出有效语音 event_ref=%s failed_chunks=%s",
+            prepared.get("event_ref", "unknown"),
+            failed_chunks,
+        )
+        if claim is not None:
+            delivery.release(claim, claim["part_id"])
+        return None
+
+    note["state"] = "ready"
+    if isinstance(core, dict) and claim is not None:
+        core["_voice_reply_pending_claim"] = (delivery, claim)
+    logger.info("[CompanionV2] 核心回复异步整轮 TTS 已合成 event_ref=%s language=%s chars=%s chunks=%s",
+                prepared.get("event_ref", "unknown"), note.get("language") or policy.language,
+                len(speech), len(records))
+    return MessageChain(chain=list(records))
+
+
+_ORIGINAL_SYNTHESIZE_DEFERRED_WHOLE_VOICE = synthesize_deferred_whole_voice
