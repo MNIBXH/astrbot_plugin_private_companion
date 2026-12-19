@@ -135,33 +135,31 @@ test("全站样式表：零未定义变量，且小屋样式引用的 --t-* 与 
   }
 });
 
-test("工作区样式投影与源码保持一致（identity / host）", () => {
-  assert.equal(
-    read("pages/关系与权限/style.css"),
-    read("pages/陪伴小屋/workspaces/identity/style.css"),
-    "关系与权限样式应与 workspaces/identity/style.css 同步一致"
-  );
-  assert.equal(
-    read("pages/宿主管理/style.css"),
-    read("pages/陪伴小屋/workspaces/host/style.css"),
-    "宿主管理样式应与 workspaces/host/style.css 同步一致"
-  );
+test("工作区样式由规范源码打包，workspaces/ 不保留重复 CSS", () => {
+  for (const [name, source] of [["identity", "pages/关系与权限/style.css"], ["host", "pages/宿主管理/style.css"]]) {
+    const mirror = path.join(ROOT, "pages/陪伴小屋/workspaces", name, "style.css");
+    const bundle = read(`pages/陪伴小屋/workspace-bundles/${name}.js`);
+    assert.ok(!fs.existsSync(mirror), `${name} CSS mirror should be removed`);
+    const marker = JSON.stringify(read(source).trim().slice(0, 120)).slice(1, -1);
+    assert.ok(bundle.includes(marker), `${name} bundle should include canonical CSS`);
+  }
 });
 
 test("perception-subpages.css：5 槽导航、消除 (2,2) 网格碰撞、健康卡片通栏与容器折行", () => {
   const css = stripComments(read("pages/陪伴小屋/perception-subpages.css"));
   assert.match(css, /\.perception-config-workspace\s*\{[^}]*container-name:\s*perception-workspace/);
   assert.match(css, /\.perception-config-nav\s*\{[^}]*repeat\(\s*5\s*,\s*minmax\(\s*0\s*,\s*1fr\s*\)\)/);
-  assert.match(css, /#perception-detail-model-route\s*\{[^}]*grid-row:\s*1(?:\s*;|})/);
+  assert.match(css, /\.perception-config-grid-models\s*\{[^}]*grid-template-columns:\s*minmax\(\s*0\s*,\s*1fr\s*\)/);
   assert.doesNotMatch(css, /#perception-detail-model-route\s*\{[^}]*span\s+2/);
   assert.match(css, /#perception-detail-health\s*\{[^}]*grid-column:\s*1\s*\/\s*-1/);
   assert.match(css, /@container\s+perception-workspace\s*\(\s*max-width:\s*960px\s*\)[\s\S]*?\.reality-config-shell\s*\{[^}]*grid-template-columns:\s*minmax\(\s*0\s*,\s*1fr\s*\)/);
 });
 
-test("output-page.css：修复 7/1 与 4/1 画幅拼写错误、容器折行与审图模型下拉宽度", () => {
+test("output-page.css：修复 7/1 与 4/1 画幅拼写错误、参考图 4/5 完整呈现、容器折行与审图模型下拉宽度", () => {
   const css = stripComments(read("pages/陪伴小屋/output-page.css"));
   assert.doesNotMatch(css, /aspect-ratio\s*:\s*(?:7|4)\s*\/\s*1\b/, "不得残留 7/1 或 4/1 压扁画幅");
-  assert.match(css, /\.image-materials-gallery-image\s*\{[^}]*aspect-ratio:\s*4\s*\/\s*3/);
+  assert.match(css, /\.image-materials-gallery-image\s*\{[^}]*aspect-ratio:\s*4\s*\/\s*5/);
+  assert.match(css, /\.image-materials-gallery-image\s+img\s*\{[^}]*object-fit:\s*contain/);
   assert.match(css, /\.output-page\s*\{[^}]*container-name:\s*output-page/);
   assert.match(css, /@container\s+output-page\s*\(\s*max-width:\s*960px\s*\)[\s\S]*?\.output-overview/);
   assert.match(css, /\.output-endpoint-grid\s*\{[^}]*repeat\(\s*auto-fit\s*,\s*minmax\(\s*min\(/);
@@ -178,9 +176,9 @@ test("contact-page.css：修复拨盘区 170px 挤压、素材工具栏溢出与
   assert.match(css, /calc\(\s*\(\s*var\(--ct-track\)\s*-\s*var\(--ct-thumb\)\s*\)\s*\/\s*2\s*\)/);
 });
 
-test("maintenance-page.css：5 列页签导航、缓存/联动容器折行与高对比语义色", () => {
+test("maintenance-page.css：6 列页签导航、缓存/联动容器折行与高对比语义色", () => {
   const css = stripComments(read("pages/陪伴小屋/maintenance-page.css"));
-  assert.match(css, /\.data-page-nav\s*\{[^}]*repeat\(\s*5\s*,\s*minmax\(\s*0\s*,\s*1fr\s*\)\)/);
+  assert.match(css, /\.data-page-nav\s*\{[^}]*repeat\(\s*6\s*,\s*minmax\(\s*0\s*,\s*1fr\s*\)\)/);
   assert.match(css, /@container\s+maint-cache\s*\(\s*max-width:\s*960px\s*\)[\s\S]*?\.maint-cache-split/);
   assert.match(css, /\.maint-memory-linkage\s+dl\s*\{[^}]*repeat\(\s*auto-fit\s*,\s*minmax\(\s*min\(\s*130px\s*,\s*100%\s*\)\s*,\s*1fr\s*\)\)/);
   assert.match(css, /\.maint-cache-donut\s+strong\s*\{[^}]*color:\s*var\(--t-ok-ink\)/);
@@ -376,18 +374,18 @@ test("视觉打磨 P1 回归：模型页签不拆字、感知时钟单行不折�
   const semanticCss = stripComments(read("pages/陪伴小屋/semantic-page.css"));
   assert.match(
     semanticCss,
-    /\.perception-hero\.is-time\s*\{[^}]*container-type:\s*inline-size/,
-    "semantic-page.css 的 .perception-hero.is-time 应提供 inline-size 容器供时钟流体缩放",
+    /\.perception-setting-value\s*\{[^}]*container-type:\s*inline-size/,
+    "semantic-page.css 的 .perception-setting-value 应提供 inline-size 容器供时钟流体缩放",
   );
   assert.match(
     semanticCss,
-    /\.perception-hero\.is-time\s+\.perception-hero-copy\s+strong\s+b\s*\{[^}]*white-space:\s*nowrap/,
+    /\.perception-setting-value\s+b\s*\{[^}]*white-space:\s*nowrap/,
     "感知时钟必须声明 white-space:nowrap，禁止 HH:MM:SS 末位换行",
   );
   assert.match(
     semanticCss,
-    /\.perception-hero\.is-time\s+\.perception-hero-copy\s+strong\s+b\s*\{[^}]*clamp\([^;]*cqi/,
-    "感知时钟应使用 clamp(... cqi ...) 与视口 fallback 自适应字号",
+    /\.perception-setting-value\s+b\s*\{[^}]*clamp\([^;]*cqi/,
+    "感知时钟应使用 clamp(... cqi ...) 自适应字号",
   );
 
   const contactCss = stripComments(read("pages/陪伴小屋/contact-page.css"));
