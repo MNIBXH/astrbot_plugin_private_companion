@@ -20,7 +20,7 @@ from companion_v2.agenda.planning_config import (
 from companion_v2.agenda.weather_material import planning_weather_material
 from companion_v2.execution.models import (
     Lane, ProviderBinding, SideEffect, TaskError, TaskRegistration, TaskDefinition,
-    TaskSpec, TaskResult, TERMINAL, digest, encode, encode_prompt, require, stamp,
+    TaskSpec, TaskResult, TERMINAL, digest, encode, require, stamp,
 )
 from companion_v2.execution.runner import ExactTaskRunner
 from companion_v2.execution.service import outcome
@@ -30,6 +30,13 @@ from companion_v2.storage.generated_album import album_filename, hidden_album_id
 from companion_v2.storage.image_payloads import MARKER_PREFIX, image_root, is_marker, load_image, store_image
 
 from .models import MAX_ASSET_BYTES, ReferenceRole
+from .photo_wardrobe_resolver import (
+    classify_weather_profile,
+    compose_cross_modal_care,
+    resolve_outfit_for_context,
+    summarize_sleep_context,
+)
+from .prompt_authoring import author_daily_outfit_prompt
 
 
 KIND = "role.daily_outfit"
@@ -217,6 +224,7 @@ def load_daily_outfit_record(runtime, owner: str, image_id: str) -> dict | None:
         "width": width,
         "height": height,
         "size_bytes": len(content),
+        "generation_prompt": photo.get("generation_prompt"),
         "weather": photo.get("weather") if isinstance(photo.get("weather"), dict) else None,
         "activities": list(photo.get("activities")) if isinstance(photo.get("activities"), list) else [],
     }
@@ -247,8 +255,10 @@ class DailyOutfitPhotos:
 
     def _day(self, context, at):
         settings, _ = self.app.role_state.settings(context)
-        zone = ZoneInfo(settings["planning_timezone"])
-        return at.astimezone(zone).date(), zone, settings
+        from companion_v2.role_work.life.timezone_policy import effective_planning_timezone
+        effective_tz = effective_planning_timezone(self.runtime, settings["planning_timezone"], context=context)
+        zone = ZoneInfo(effective_tz)
+        return at.astimezone(zone).date(), zone, {**settings, "planning_timezone": effective_tz}
 
     def _key(self, context, day):
         return PREFIX + self.app.references.owner(context) + ":" + day.isoformat()
@@ -280,7 +290,9 @@ class DailyOutfitPhotos:
         day, _, _ = self._day(context, at)
         photo = self._read(self._key(context, day)).get("photo")
         if (not isinstance(photo, dict) or not isinstance(photo.get("content_hash"), str)
-                or not _HEX64_RE.fullmatch(photo["content_hash"])):
+                or not _HEX64_RE.fullmatch(photo["content_hash"])
+                or not isinstance(photo.get("marker"), str)
+                or not _marker_file_available(self.runtime.data_root, photo["marker"])):
             return None
         owner = self.app.references.owner(context)
         image_id = daily_outfit_image_id(owner, day.isoformat(), photo["content_hash"])
@@ -397,29 +409,58 @@ class DailyOutfitPhotos:
                 return asset.asset_id
         return assets[0].asset_id if assets else None
 
-    async def _materials(self, context, at, day, zone, settings):
-        snapshot = self.app.messages.role_profile_context.capture(context, at) or {}
-        fields = snapshot.get("fields", {})
-        role = {key: fields[key][:600] for key in PROFILE_FIELDS if fields.get(key)}
+    def _sleep_context(self, context, at):
+        """Best-effort read of optional recent sleep observations without network I/O."""
+        provider = getattr(self.app, "sleep_context_provider", None)
+        if callable(provider):
+            try:
+                return provider(context, at)
+            except Exception:
+                return None
+        health_source = getattr(self.app, "huawei_health", None)
+        if health_source is None:
+            return None
+        try:
+            from companion_v2.proactive.sleep_context import from_health_source
+            return from_health_source(health_source, at)
+        except Exception:
+            return None
+
+    async def _build_materials(self, context, at, day, zone, settings):
+        """Assemble visual image-authoring material separately from cross-modal care cues."""
+        def _read_profile_and_agenda():
+            snap = self.app.messages.role_profile_context.capture(context, at) or {}
+            fields = snap.get("fields", {})
+            role_fields = {key: fields[key][:600] for key in PROFILE_FIELDS if fields.get(key)}
+            agenda_items = []
+            if settings["calendar_enabled"]:
+                start = datetime.combine(day, time.min, zone)
+                try:
+                    page = self.app.calendar.occurrences(
+                        context,
+                        start=start,
+                        end=datetime.combine(day + timedelta(days=1), time.min, zone),
+                        kinds=("role_plan",),
+                    )
+                    for item in page["items"]:
+                        if item["state"] != "accepted" or item["sources"]:
+                            continue
+                        agenda_items.append({
+                            "time": datetime.fromisoformat(item["start"]).astimezone(zone).strftime("%H:%M"),
+                            "activity": item["title"][:120],
+                            "detail": item["detail"][:140],
+                        })
+                        if len(agenda_items) == 8:
+                            break
+                except TaskError:
+                    pass
+            return role_fields, agenda_items
+
+        role, agenda = await asyncio.to_thread(_read_profile_and_agenda)
         binding = self.app.state_maintenance.bindings.get(context.key)
         persona = binding[1] if binding is not None and binding[0] == context else await self.port.outfit_persona(context)
         if persona:
             role["persona"] = persona[:3200]
-        agenda = []
-        if settings["calendar_enabled"]:
-            start = datetime.combine(day, time.min, zone)
-            try:
-                page = self.app.calendar.occurrences(context, start=start,
-                    end=datetime.combine(day + timedelta(days=1), time.min, zone), kinds=("role_plan",))
-                for item in page["items"]:
-                    if item["state"] != "accepted" or item["sources"]:
-                        continue
-                    agenda.append({"time": datetime.fromisoformat(item["start"]).astimezone(zone).strftime("%H:%M"),
-                                   "activity": item["title"][:120], "detail": item["detail"][:140]})
-                    if len(agenda) == 8:
-                        break
-            except TaskError:
-                pass
         weather = None
         if settings["planning_weather_enabled"] and self.weather_port is not None:
             location = configured_weather_location(settings["planning_weather_location"])
@@ -434,24 +475,86 @@ class DailyOutfitPhotos:
                     pass
                 except Exception as error:
                     logger.debug("Daily outfit weather unavailable: %s", type(error).__name__)
-        wardrobe = {}
-        references = self.app.references
-        try:
-            wardrobe_options = references.wardrobe_options(context)
-        except TaskError as error:
-            if error.code not in REVOCABLE_ABSENCE_CODES:
-                raise
-            wardrobe_options = {}
-        if wardrobe_options.get("enabled") and wardrobe_options.get("prompt_enabled"):
-            wardrobe = {"preferences": wardrobe_options["tendency"][:500]}
-            selected = references.assets.daily_outfit_item(references.owner(context), day.isoformat())
-            if selected:
-                wardrobe["suggested_garment"] = {"name": selected.name, "details": selected.description[:400]}
-        outfit = self.app.calendar_planning.today_outfit(context, at)
+
+        def _read_wardrobe_and_outfit():
+            sleep_ctx = self._sleep_context(context, at)
+            wardrobe_doc = {}
+            resolved = None
+            references = self.app.references
+            try:
+                wardrobe_options = references.wardrobe_options(context)
+            except TaskError as error:
+                if error.code not in REVOCABLE_ABSENCE_CODES:
+                    raise
+                wardrobe_options = {}
+            if wardrobe_options.get("enabled") and wardrobe_options.get("prompt_enabled"):
+                owner = references.owner(context)
+                wardrobe_doc = {"preferences": wardrobe_options["tendency"][:500]}
+                selected = references.assets.daily_outfit_item(owner, day.isoformat())
+                items = references.assets.list_items(owner, limit=None)
+                outfits = references.assets.list_outfits(owner)
+                rotation_days = 14
+                try:
+                    ref_opts = self.app.reference_settings.read(context, at)
+                    rotation_days = int(ref_opts.get("daily_outfit_rotation_days", 14))
+                except Exception:
+                    rotation_days = 14
+                use_multi_slot_resolver = (
+                    bool(outfits)
+                    or any(item.slot.value != "whole" or item.season_tags or item.style_tags for item in items)
+                    or selected is None
+                )
+                if items and use_multi_slot_resolver:
+                    resolved = resolve_outfit_for_context(
+                        items,
+                        outfits,
+                        local_date=day.isoformat(),
+                        weather=weather,
+                        sleep_context=sleep_ctx,
+                        local_zone=zone,
+                        prompt_text=wardrobe_options.get("image_prompt", ""),
+                        rotation_days=rotation_days,
+                        seed=f"{owner}:{day.isoformat()}",
+                    )
+                if resolved is not None and resolved.slots:
+                    wardrobe_doc["suggested_garment"] = resolved.suggested_garment
+                    wardrobe_doc["resolved_outfit"] = resolved.to_material_dict()
+                elif selected:
+                    wardrobe_doc["suggested_garment"] = {"name": selected.name, "details": selected.description[:400]}
+            outfit_doc = self.app.calendar_planning.today_outfit(context, at)
+            return sleep_ctx, wardrobe_doc, resolved, outfit_doc
+
+        sleep_ctx, wardrobe, resolved_outfit, outfit = await asyncio.to_thread(_read_wardrobe_and_outfit)
+        # Keep image-authoring material strictly visual: never leak care text or
+        # voice cues into the diffusion / image-generation prompt.
         material = {"date": day.isoformat(), "character": role, "agenda": agenda,
                     "weather": weather, "wardrobe": wardrobe}
         if outfit and outfit["local_date"] == day.isoformat():
             material["outfit_prompt"] = outfit["prompt"]
+
+        cross_modal_care = None
+        if resolved_outfit is not None and resolved_outfit.care_hint:
+            cross_modal_care = {
+                "hint": resolved_outfit.care_hint,
+                "voice_cue": resolved_outfit.warm_voice_cue,
+                "reasons": list(resolved_outfit.care_reasons),
+            }
+        elif weather is not None or sleep_ctx is not None:
+            care_hint, warm_voice_cue, care_reasons = compose_cross_modal_care(
+                classify_weather_profile(weather, day),
+                summarize_sleep_context(sleep_ctx, local_zone=zone),
+            )
+            if care_hint:
+                cross_modal_care = {
+                    "hint": care_hint,
+                    "voice_cue": warm_voice_cue,
+                    "reasons": list(care_reasons),
+                }
+        resolved_item_ids = resolved_outfit.item_ids if resolved_outfit is not None else ()
+        return material, cross_modal_care, resolved_item_ids
+
+    async def _materials(self, context, at, day, zone, settings):
+        material, _, _ = await self._build_materials(context, at, day, zone, settings)
         return material
 
     async def generate(self, run):
@@ -460,27 +563,78 @@ class DailyOutfitPhotos:
         day, zone, settings = self._day(context, spec.not_before)
         key = self._key(context, day)
         self.app.messages.image_quota.admit_proactive(context, at)
-        material = await self._materials(context, at, day, zone, settings)
-        prompt = PROMPT + "\n" + encode_prompt(material)
-        result = await self.port.generate_outfit_image(run, prompt, self._identity(context, self.app.now()))
+        material, cross_modal_care, resolved_item_ids = await self._build_materials(context, at, day, zone, settings)
+        identity = self._identity(context, self.app.now())
+        authored = await author_daily_outfit_prompt(
+            app=self.app,
+            port=self.port,
+            context=context,
+            material=material,
+            fallback_instruction=PROMPT,
+            identity=identity,
+            at=at,
+        )
+        prompt = authored.prompt
+        logger.debug(
+            "Daily outfit prompt authored mode=%s backend=%s strategy=%s chars=%d",
+            authored.mode, authored.backend, authored.strategy, len(prompt),
+        )
+        result = await self.port.generate_outfit_image(run, prompt, identity)
+        if result.effect == "committed" and not result.images and result.error_code == "host_image_limit":
+            # The backend generated an image. Retain its receipt and the previous
+            # photo while recording why this generation could not be displayed.
+            with self.runtime.transaction() as connection:
+                run.validate()
+                run.record_operation(result.operation_id)
+                document = self._read(key)
+                self._write(connection, key, {**document, "code": result.error_code})
+            logger.warning("Daily outfit image could not be adopted: task=%s code=%s", spec.task_id, result.error_code)
+            return TaskResult("succeeded", effect="committed", operation_id=result.operation_id,
+                              receipt_ref=result.receipt_ref)
         if result.state != "succeeded" or not result.images:
             if result.effect == "not_committed" and result.receipt_ref:
                 return TaskResult("failed", effect="not_committed", receipt_ref=result.receipt_ref)
             return TaskResult("uncertain", effect="unknown", receipt_ref=result.receipt_ref)
         image = result.images[0]
+        generation_prompt = None
+        reader = getattr(self.port, "outfit_generation_prompt", None)
+        if callable(reader):
+            generation_prompt = await asyncio.to_thread(reader, spec, result, image.descriptor.content_hash)
         marker = await asyncio.to_thread(store_image, self.runtime.data_root, image.content,
                                          mime_type=image.descriptor.mime_type)
+        photo_record = {
+            "marker": marker.decode("ascii"), "content_hash": image.descriptor.content_hash,
+            "created_at": stamp(self.app.now()), "weather": material["weather"],
+            "activities": [item["activity"] for item in material["agenda"]],
+            "mime_type": image.descriptor.mime_type,
+            "width": image.descriptor.width, "height": image.descriptor.height,
+            "size_bytes": image.descriptor.byte_count,
+            "generation_prompt": generation_prompt or {"positive": prompt, "negative": ""},
+        }
+        resolved_meta = (material.get("wardrobe") or {}).get("resolved_outfit")
+        if isinstance(resolved_meta, dict):
+            photo_record["resolved_outfit"] = resolved_meta
+        if isinstance(cross_modal_care, dict):
+            photo_record["cross_modal_care"] = cross_modal_care
         with self.runtime.transaction() as connection:
             run.validate()
             run.record_operation(result.operation_id)
-            self._write(connection, key, {"task_id": spec.task_id, "photo": {
-                "marker": marker.decode("ascii"), "content_hash": image.descriptor.content_hash,
-                "created_at": stamp(self.app.now()), "weather": material["weather"],
-                "activities": [item["activity"] for item in material["agenda"]],
-                "mime_type": image.descriptor.mime_type,
-                "width": image.descriptor.width, "height": image.descriptor.height,
-                "size_bytes": image.descriptor.byte_count,
-            }})
+            self._write(connection, key, {"task_id": spec.task_id, "photo": photo_record})
+        resolved_outfit_id = resolved_meta.get("outfit_id") if isinstance(resolved_meta, dict) else None
+        if resolved_item_ids or resolved_outfit_id:
+            try:
+                owner = self.app.references.owner(context)
+                worn_now = self.app.now()
+                await asyncio.to_thread(
+                    self.app.references.assets.mark_outfit_and_items_worn,
+                    owner,
+                    resolved_item_ids,
+                    resolved_outfit_id,
+                    worn_at=day.isoformat(),
+                    updated_at=worn_now,
+                )
+            except Exception:
+                logger.debug("Daily outfit rotation mark skipped", exc_info=True)
         return TaskResult("succeeded", effect="committed", result_ref=spec.task_id,
                           operation_id=result.operation_id, receipt_ref=result.receipt_ref)
 
@@ -490,14 +644,19 @@ class DailyOutfitPhotos:
         owner = self.app.references.owner(context)
         document = self._read(self._key(context, day))
         task = self._task(document.get("task_id"))
+        code = document.get("code", "")
         state = task.state if task else "empty"
+        if state == "succeeded" and code == "host_image_limit":
+            state = "failed"
         photo = document.get("photo")
-        value = {"local_date": local_date, "state": state, "code": document.get("code", "")}
+        value = {"local_date": local_date, "state": state, "code": code}
         if photo:
             photo_hash = photo.get("content_hash")
             image_id = (daily_outfit_image_id(owner, local_date, photo_hash)
                         if type(photo_hash) is str and _HEX64_RE.fullmatch(photo_hash.lower()) else "")
             entry = {key: photo[key] for key in ("created_at", "weather", "activities")}
+            if isinstance(photo.get("generation_prompt"), dict):
+                entry["generation_prompt"] = photo["generation_prompt"]
             entry["local_date"] = local_date
             if image_id:
                 entry["image_id"] = image_id

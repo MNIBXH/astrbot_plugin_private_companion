@@ -2,16 +2,28 @@
 
 from __future__ import annotations
 
+from copy import copy
 import logging
+import threading
 
-from astrbot.core.agent.tool import FunctionTool, ToolSet
+from astrbot.core.agent.tool import FunctionTool
 from companion_v2.execution.models import TaskError
 
+from ...fast_toolset import build_fast_toolset, clone_json_value
 from ..reality_camera import ACTION, explicit_camera_request
 from ..request_context import set_turn_context
 from .host_tools import RealityAudioCommandTool, RealityPrivateManagerTool, private_command, private_management_requested
 
 logger = logging.getLogger(__name__)
+
+_REALITY_REMINDER_PROTOTYPE_LOCK = threading.Lock()
+_REALITY_REMINDER_PROTOTYPES: dict[type, FunctionTool] = {}
+
+
+def clear_reality_reminder_tool_cache() -> None:
+    """Clear cached RealityReminderTool prototypes (primarily for test isolation)."""
+    with _REALITY_REMINDER_PROTOTYPE_LOCK:
+        _REALITY_REMINDER_PROTOTYPES.clear()
 
 
 class RealityReminderTool(FunctionTool):
@@ -21,6 +33,24 @@ class RealityReminderTool(FunctionTool):
             parameters={"type": "object", "properties": {"text": {"type": "string"}},
                         "required": ["text"], "additionalProperties": False})
         self._owner, self._event = owner, event
+
+    @classmethod
+    def bind_cached(cls, owner, event) -> "RealityReminderTool":
+        """Clone a cached Pydantic-validated prototype and bind only per-event state."""
+        with _REALITY_REMINDER_PROTOTYPE_LOCK:
+            prototype = _REALITY_REMINDER_PROTOTYPES.get(cls)
+        if prototype is None:
+            constructed = cls(owner, event)
+            cached_proto = copy(constructed)
+            cached_proto.parameters = clone_json_value(constructed.parameters)
+            cached_proto._owner = cached_proto._event = None
+            with _REALITY_REMINDER_PROTOTYPE_LOCK:
+                _REALITY_REMINDER_PROTOTYPES[cls] = cached_proto
+            return constructed
+        bound = copy(prototype)
+        bound.parameters = clone_json_value(prototype.parameters)
+        bound._owner, bound._event = owner, event
+        return bound
 
     async def call(self, context, **kwargs):
         if (not self._owner.current() or getattr(context.context, "event", None) is not self._event
@@ -49,12 +79,12 @@ class RealityHostEvents:
             return None
         return reminder
 
-    def schedule(self, callback, *args):
+    def schedule(self, callback, *args, **kwargs):
         async def run():
             if not self.current():
                 return
             try:
-                await callback(*args)
+                await callback(*args, **kwargs)
             except Exception as error:
                 logger.warning("[CompanionV2] 现实提醒后台处理失败 error_type=%s", type(error).__name__)
         self.runtime._create_lifecycle_background_task(run(), label="host-event")
@@ -67,7 +97,7 @@ class RealityHostEvents:
         if metadata:
             # A cancelled or duplicate Cron event must not acquire another sending tool.
             executable = reminder is not None and reminder.get("status") in {"scheduled", "triggered"}
-            req.func_tool = ToolSet(tools=[RealityReminderTool(self, event)] if executable else [])
+            req.func_tool = build_fast_toolset([RealityReminderTool.bind_cached(self, event)] if executable else [])
             if not executable:
                 req.system_prompt = (str(getattr(req, "system_prompt", "") or "")
                     + "\n\n该 V2 现实提醒已取消、已结束或不再有效。结束此任务，不发送消息或播放音频。")
@@ -85,23 +115,40 @@ class RealityHostEvents:
             self.runtime.v2_host_api()._reality_context.target(user_id, umo=str(event.unified_msg_origin))
         except TaskError:
             return
+        from ...turn_intent_router import get_event_turn_intent_bundle
+
+        event_bundle = get_event_turn_intent_bundle(event)
         user = self.runtime._user(user_id, create=False)
         if user is not None:
-            self.schedule(self.runtime._maybe_handle_wakeup_feedback, event, user_id, user,
-                          str(getattr(event, "message_str", "") or ""))
+            self.schedule(
+                self.runtime._maybe_handle_wakeup_feedback,
+                event,
+                user_id,
+                user,
+                str(getattr(event, "message_str", "") or ""),
+                turn_intent_bundle=event_bundle,
+            )
         command = private_command(event)
+        # Keep private Reality tools statically mounted in canonical sorted
+        # order for eligible private windows so tools_hash never flips when a
+        # turn happens to mention wakeup/audio keywords; RealityAudioCommandTool
+        # enforces exact command authorization at execution time.
+        tools = list(getattr(getattr(req, "func_tool", None), "tools", ()) or ())
+        existing_names = {getattr(item, "name", None) for item in tools}
+        audio_tool = RealityAudioCommandTool.bind_cached(self, event, command)
+        manager_tool = RealityPrivateManagerTool.bind_cached(self, event)
+        for static_tool in (audio_tool, manager_tool):
+            if static_tool.name not in existing_names:
+                tools.append(static_tool)
+                existing_names.add(static_tool.name)
+        req.func_tool = build_fast_toolset(sorted(tools, key=lambda item: str(getattr(item, "name", "") or "")))
         if command is not None or private_management_requested(event):
-            tools = list(getattr(getattr(req, "func_tool", None), "tools", ()) or ())
-            tool = (RealityAudioCommandTool(self, event, command) if command is not None
-                    else RealityPrivateManagerTool(self, event))
-            if not any(getattr(item, "name", None) == tool.name for item in tools):
-                tools.append(tool)
-            req.func_tool = ToolSet(tools=tools)
-            set_turn_context(req, "reality_management", "本轮可使用 " + tool.name + " 管理发言者本人的 V2 现实触及。"
+            active_name = audio_tool.name if command is not None else manager_tool.name
+            set_turn_context(req, "reality_management", "本轮可使用 " + active_name + " 管理发言者本人的 V2 现实触及。"
                 "仅根据本轮明确请求操作；涉及设置或确认时先调用工具，依据实际结果用原人格自然回应。"
                 "本人音频授权须先阅读风险说明，再单独发送确认文字；不得替用户确认或虚构成功。"
                 "普通回复继续由当前 AstrBot 核心对话完成。")
-        if not explicit_camera_request(getattr(event, "message_str", "")):
+        if not explicit_camera_request(getattr(event, "message_str", ""), turn_intent_bundle=event_bundle):
             return
         tools = getattr(getattr(req, "func_tool", None), "tools", ()) or ()
         camera_tool = next((tool for tool in tools if getattr(tool, "_action", None) == ACTION), None)
