@@ -8,9 +8,50 @@ from companion_v2.configuration.role_settings import RoleSharedSettingsOwner
 from companion_v2.configuration.registry import FieldDefinition, ValueKind
 from companion_v2.execution.models import require
 
+from .context_budgets import (
+    HARD_CAP_AWARENESS_CHARS,
+    HARD_CAP_AWARENESS_ITEMS,
+    HARD_CAP_GROWTH_CHARS,
+    HARD_CAP_GROWTH_ITEMS,
+    HARD_CAP_INSPIRATIONS_CHARS,
+    HARD_CAP_INSPIRATIONS_ITEMS,
+    HARD_CAP_LIFE_LOOKBACK_DAYS,
+    HARD_CAP_OPEN_ITEMS,
+    HARD_CAP_OPEN_ITEMS_CHARS,
+    HARD_CAP_PRIVATE_REPLY_AFTER_CHARS,
+    HARD_CAP_PRIVATE_REPLY_AFTER_TURNS,
+    HARD_CAP_PRIVATE_REPLY_BEFORE_CHARS,
+    HARD_CAP_PRIVATE_REPLY_BEFORE_TURNS,
+    HARD_CAP_RELATIONSHIP_CHARS,
+    HARD_CAP_RELATIONSHIP_ITEMS,
+    HARD_CAP_SELF_REVIEW_CHARS,
+    HARD_CAP_SELF_REVIEW_ITEMS,
+    HARD_CAP_SENT_HISTORY_CHARS,
+    HARD_CAP_SENT_HISTORY_LOOKBACK_HOURS,
+    HARD_CAP_SENT_HISTORY_ROUNDS,
+)
 from .life_context import (DEFAULT_JOURNAL_LIMIT, JOURNAL_MODES, MAX_ACTIVITIES,
                            MAX_JOURNALS, MAX_JOURNALS_PER_KIND, MAX_PAYLOAD_CHARS)
 
+
+# Mirror module hard ceilings from the single context_budgets SSOT without
+# importing runtime consumers (avoids cycles through native_history -> messages).
+MAX_PRIVATE_REPLY_BEFORE_TURNS = HARD_CAP_PRIVATE_REPLY_BEFORE_TURNS
+MAX_PRIVATE_REPLY_AFTER_TURNS = HARD_CAP_PRIVATE_REPLY_AFTER_TURNS
+MAX_PRIVATE_REPLY_BEFORE_CHARS = HARD_CAP_PRIVATE_REPLY_BEFORE_CHARS
+MAX_PRIVATE_REPLY_AFTER_CHARS = HARD_CAP_PRIVATE_REPLY_AFTER_CHARS
+MAX_RELATIONSHIP_MEMORIES = HARD_CAP_RELATIONSHIP_ITEMS
+MAX_RELATIONSHIP_CHARS = HARD_CAP_RELATIONSHIP_CHARS
+MAX_GROWTH_RECORDS = HARD_CAP_GROWTH_ITEMS
+MAX_GROWTH_CHARS = HARD_CAP_GROWTH_CHARS
+MAX_SELF_REVIEW_ITEMS = HARD_CAP_SELF_REVIEW_ITEMS
+MAX_SELF_REVIEW_CHARS = HARD_CAP_SELF_REVIEW_CHARS
+MAX_OPEN_ITEMS = HARD_CAP_OPEN_ITEMS
+MAX_OPEN_ITEMS_CHARS = HARD_CAP_OPEN_ITEMS_CHARS
+MAX_AWARENESS_ITEMS = HARD_CAP_AWARENESS_ITEMS
+MAX_AWARENESS_CHARS = HARD_CAP_AWARENESS_CHARS
+MAX_INSPIRATIONS_ITEMS = HARD_CAP_INSPIRATIONS_ITEMS
+MAX_INSPIRATIONS_CHARS = HARD_CAP_INSPIRATIONS_CHARS
 
 GROUP = "conversation.perception"
 OWNER = GROUP
@@ -42,16 +83,59 @@ DEFAULTS = {
     "life_max_chars": MAX_PAYLOAD_CHARS,
     **{f"life_{kind}_max_chars": MAX_PAYLOAD_CHARS for kind in ("activity", "diary", "dream")},
     **{f"life_{kind}_lookback_days": 0 for kind in ("activity", "diary", "dream")},
+    "private_reply_before_turns": MAX_PRIVATE_REPLY_BEFORE_TURNS,
+    "private_reply_after_turns": MAX_PRIVATE_REPLY_AFTER_TURNS,
+    "private_reply_before_chars": MAX_PRIVATE_REPLY_BEFORE_CHARS,
+    "private_reply_after_chars": MAX_PRIVATE_REPLY_AFTER_CHARS,
+    "relationship_context_limit": MAX_RELATIONSHIP_MEMORIES,
+    "relationship_context_max_chars": MAX_RELATIONSHIP_CHARS,
+    "growth_context_limit": MAX_GROWTH_RECORDS,
+    "growth_context_max_chars": MAX_GROWTH_CHARS,
+    "self_review_context_limit": MAX_SELF_REVIEW_ITEMS,
+    "self_review_context_max_chars": MAX_SELF_REVIEW_CHARS,
+    "open_items_context_limit": MAX_OPEN_ITEMS,
+    "open_items_context_max_chars": MAX_OPEN_ITEMS_CHARS,
+    "awareness_context_limit": MAX_AWARENESS_ITEMS,
+    "awareness_context_max_chars": MAX_AWARENESS_CHARS,
+    "inspirations_context_limit": MAX_INSPIRATIONS_ITEMS,
+    "inspirations_context_max_chars": MAX_INSPIRATIONS_CHARS,
 }
 CONTEXT_LIMITS = {
-    "sent_history_round_limit": 64, "sent_history_max_chars": 8192,
-    "sent_history_lookback_hours": 720,
+    "sent_history_round_limit": HARD_CAP_SENT_HISTORY_ROUNDS, "sent_history_max_chars": HARD_CAP_SENT_HISTORY_CHARS,
+    "sent_history_lookback_hours": HARD_CAP_SENT_HISTORY_LOOKBACK_HOURS,
     "life_activity_limit": MAX_ACTIVITIES, "life_diary_limit": MAX_JOURNALS_PER_KIND,
     "life_dream_limit": MAX_JOURNALS_PER_KIND, "life_journal_limit": MAX_JOURNALS,
     "life_max_chars": MAX_PAYLOAD_CHARS,
     **{f"life_{kind}_max_chars": MAX_PAYLOAD_CHARS for kind in ("activity", "diary", "dream")},
-    **{f"life_{kind}_lookback_days": 365 for kind in ("activity", "diary", "dream")},
+    **{f"life_{kind}_lookback_days": HARD_CAP_LIFE_LOOKBACK_DAYS for kind in ("activity", "diary", "dream")},
+    "private_reply_before_turns": MAX_PRIVATE_REPLY_BEFORE_TURNS,
+    "private_reply_after_turns": MAX_PRIVATE_REPLY_AFTER_TURNS,
+    "private_reply_before_chars": MAX_PRIVATE_REPLY_BEFORE_CHARS,
+    "private_reply_after_chars": MAX_PRIVATE_REPLY_AFTER_CHARS,
+    "relationship_context_limit": MAX_RELATIONSHIP_MEMORIES,
+    "relationship_context_max_chars": MAX_RELATIONSHIP_CHARS,
+    "growth_context_limit": MAX_GROWTH_RECORDS,
+    "growth_context_max_chars": MAX_GROWTH_CHARS,
+    "self_review_context_limit": MAX_SELF_REVIEW_ITEMS,
+    "self_review_context_max_chars": MAX_SELF_REVIEW_CHARS,
+    "open_items_context_limit": MAX_OPEN_ITEMS,
+    "open_items_context_max_chars": MAX_OPEN_ITEMS_CHARS,
+    "awareness_context_limit": MAX_AWARENESS_ITEMS,
+    "awareness_context_max_chars": MAX_AWARENESS_CHARS,
+    "inspirations_context_limit": MAX_INSPIRATIONS_ITEMS,
+    "inspirations_context_max_chars": MAX_INSPIRATIONS_CHARS,
 }
+
+
+def _budget_options(values, mapping, *, non_default_only=False):
+    source = values if isinstance(values, dict) else {}
+    resolved = {}
+    for option_name, field_name in mapping:
+        default = DEFAULTS[field_name]
+        value = source.get(field_name, default)
+        if not non_default_only or value != default:
+            resolved[option_name] = value
+    return resolved
 
 
 def life_context_options(values):
@@ -62,6 +146,57 @@ def sent_history_options(values, at):
     hours = values["sent_history_lookback_hours"]
     return {"limit": values["sent_history_round_limit"], "max_chars": values["sent_history_max_chars"],
             **({"since": at - timedelta(hours=hours)} if hours else {})}
+
+
+def private_reply_context_options(values, *, non_default_only=False):
+    return _budget_options(values, (
+        ("before_turns", "private_reply_before_turns"),
+        ("after_turns", "private_reply_after_turns"),
+        ("before_chars", "private_reply_before_chars"),
+        ("after_chars", "private_reply_after_chars"),
+    ), non_default_only=non_default_only)
+
+
+def relationship_context_options(values, *, non_default_only=False):
+    return _budget_options(values, (
+        ("limit", "relationship_context_limit"),
+        ("max_chars", "relationship_context_max_chars"),
+    ), non_default_only=non_default_only)
+
+
+def growth_context_options(values, *, non_default_only=False):
+    return _budget_options(values, (
+        ("limit", "growth_context_limit"),
+        ("max_chars", "growth_context_max_chars"),
+    ), non_default_only=non_default_only)
+
+
+def self_review_context_options(values, *, non_default_only=False):
+    return _budget_options(values, (
+        ("limit", "self_review_context_limit"),
+        ("max_chars", "self_review_context_max_chars"),
+    ), non_default_only=non_default_only)
+
+
+def open_items_context_options(values, *, non_default_only=False):
+    return _budget_options(values, (
+        ("limit", "open_items_context_limit"),
+        ("max_chars", "open_items_context_max_chars"),
+    ), non_default_only=non_default_only)
+
+
+def awareness_context_options(values, *, non_default_only=False):
+    return _budget_options(values, (
+        ("max_items", "awareness_context_limit"),
+        ("max_chars", "awareness_context_max_chars"),
+    ), non_default_only=non_default_only)
+
+
+def inspirations_context_options(values, *, non_default_only=False):
+    return _budget_options(values, (
+        ("limit", "inspirations_context_limit"),
+        ("max_chars", "inspirations_context_max_chars"),
+    ), non_default_only=non_default_only)
 
 
 def target_for(context):

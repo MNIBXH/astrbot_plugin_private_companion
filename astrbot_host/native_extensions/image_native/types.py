@@ -16,7 +16,48 @@ from PIL import Image, ImageChops
 # ``companion_v2.conversation.media.models.MAX_REFERENCE_IMAGES`` and both are
 # asserted equal by the protocol tests.
 MAX_REFERENCE_IMAGES = 16
+MAX_ARTIFACT_BYTES = 50 * 1024 * 1024
+MAX_ARTIFACT_PIXELS = 40_000_000
 ASPECT_RATIOS = ("1:1", "2:3", "3:2", "3:4", "4:3", "9:16", "16:9")
+MAX_NAI_CHARACTERS = 6
+MAX_NAI_CHARACTER_PROMPT_CHARS = 1200
+
+
+def normalize_characters(value: Any, *, allow_tuple: bool = True) -> tuple[dict[str, Any], ...]:
+    """Validate and normalize optional NAI multi-character slot entries."""
+    allowed_containers = (list, tuple) if allow_tuple else (list,)
+    if type(value) not in allowed_containers:
+        raise NativeImageError("invalid_image_characters", unconfirmed=False)
+    if not value:
+        return ()
+    if len(value) > MAX_NAI_CHARACTERS:
+        raise NativeImageError("invalid_image_characters", unconfirmed=False)
+    normalized = []
+    for item in value:
+        if type(item) is not dict:
+            raise NativeImageError("invalid_image_characters", unconfirmed=False)
+        if set(item) - {"prompt", "x", "y"} or "prompt" not in item:
+            raise NativeImageError("invalid_image_characters", unconfirmed=False)
+        raw_prompt = item["prompt"]
+        if type(raw_prompt) is not str or "\x00" in raw_prompt:
+            raise NativeImageError("invalid_image_characters", unconfirmed=False)
+        cleaned_prompt = raw_prompt.strip()
+        if not cleaned_prompt or len(cleaned_prompt) > MAX_NAI_CHARACTER_PROMPT_CHARS:
+            raise NativeImageError("invalid_image_characters", unconfirmed=False)
+        coords = {}
+        for axis in ("x", "y"):
+            if axis not in item:
+                coords[axis] = 0.5
+                continue
+            raw_coord = item[axis]
+            if type(raw_coord) not in (int, float):
+                raise NativeImageError("invalid_image_characters", unconfirmed=False)
+            if type(raw_coord) is float and not math.isfinite(raw_coord):
+                raise NativeImageError("invalid_image_characters", unconfirmed=False)
+            clamped = round(float(max(0.0, min(1.0, raw_coord))), 3)
+            coords[axis] = 0.0 if clamped == 0.0 else clamped
+        normalized.append({"prompt": cleaned_prompt, "x": coords["x"], "y": coords["y"]})
+    return tuple(normalized)
 
 
 def aspect_ratio_dimensions(
@@ -104,13 +145,13 @@ def require_text(value: str, label: str) -> str:
     return value
 
 
-def inspect_image(raw: bytes) -> dict:
-    if not isinstance(raw, bytes) or not 0 < len(raw) <= 50 * 1024 * 1024:
+def inspect_image(raw: bytes, *, max_pixels: int = MAX_ARTIFACT_PIXELS) -> dict:
+    if not isinstance(raw, bytes) or not 0 < len(raw) <= MAX_ARTIFACT_BYTES:
         raise NativeImageError("image_size_limit")
     try:
         with Image.open(io.BytesIO(raw)) as image:
             media_type = {"PNG": "image/png", "JPEG": "image/jpeg", "WEBP": "image/webp"}.get(image.format)
-            if not media_type or image.width * image.height > 40_000_000:
+            if not media_type or image.width * image.height > max_pixels:
                 raise ValueError("unsupported image")
             width, height, frames = image.width, image.height, getattr(image, "n_frames", 1)
             image.verify()
@@ -189,6 +230,9 @@ class ReferenceOffer:
                 "sha256": self.sha256, "role": self.role}
 
 
+DAILY_OUTFIT_CALL_ID = "daily-outfit"
+
+
 @dataclass(frozen=True, slots=True)
 class ImageInvocation:
     scope_key: str
@@ -212,24 +256,84 @@ class ImageInvocation:
             raise NativeImageError("invalid_negative_prompt")
         if not isinstance(self.parameters, Mapping):
             raise NativeImageError("invalid_image_parameters")
-        params = json.loads(document(dict(self.parameters)))
-        allowed = {"width", "height", "aspect_ratio", "steps", "cfg_scale", "seed", "batch_size",
-                   "sampler_name", "scheduler", "denoising_strength"}
+        raw_params = dict(self.parameters)
+        normalized_characters: tuple[dict[str, Any], ...] = ()
+        if "characters" in raw_params:
+            if self.operation != "generate":
+                raise NativeImageError("unsupported_image_parameter")
+            normalized_characters = normalize_characters(raw_params.pop("characters"), allow_tuple=True)
+        params = json.loads(document(raw_params))
+        allowed = {
+            "width", "height", "aspect_ratio", "steps", "cfg_scale", "cfg",
+            "guidance", "distilled_cfg_scale", "seed", "batch_size",
+            "sampler_name", "scheduler", "denoising_strength", "denoise",
+            # Hires.fix (SD WebUI / Forge)
+            "enable_hr", "hr_scale", "hr_upscaler", "hr_second_pass_steps", "hr_denoising_strength",
+            # Safe model/VAE/CLIP override sub-object (SD WebUI / Forge)
+            "override_settings",
+            # Inpaint quality controls (SD WebUI / Forge)
+            "mask_blur", "inpaint_full_res", "inpaint_full_res_padding",
+            "inpainting_fill", "inpainting_mask_invert", "resize_mode",
+            # Controlled extension bridges (assembled server-side into alwayson_scripts)
+            "adetailer_enabled", "adetailer_model",
+            "ip_adapter_enabled", "ip_adapter_model", "ip_adapter_weight",
+        }
         if params.keys() - allowed:
             raise NativeImageError("unsupported_image_parameter")
         if self.operation == "mask_edit" and "aspect_ratio" in params:
             raise NativeImageError("unsupported_image_parameter")
         for name, value in params.items():
-            if name in {"sampler_name", "scheduler"}:
+            if name in {"sampler_name", "scheduler", "hr_upscaler", "adetailer_model", "ip_adapter_model"}:
                 require_text(value, name)
+                if len(value) > 160:
+                    raise NativeImageError("invalid_image_parameter")
             elif name == "aspect_ratio":
                 if type(value) is not str or value not in ASPECT_RATIOS:
                     raise NativeImageError("invalid_aspect_ratio")
-            elif name in {"cfg_scale", "denoising_strength"}:
-                if type(value) not in {int, float} or value < 0:
+            elif name in {"enable_hr", "inpaint_full_res", "adetailer_enabled", "ip_adapter_enabled"}:
+                if type(value) is not bool:
+                    raise NativeImageError("invalid_image_parameter")
+            elif name == "override_settings":
+                if type(value) is not dict or value.keys() - {"sd_model_checkpoint", "sd_vae", "CLIP_stop_at_last_layers"}:
+                    raise NativeImageError("invalid_image_parameter")
+                for sub_key, sub_val in value.items():
+                    if sub_key == "CLIP_stop_at_last_layers":
+                        if type(sub_val) is not int or not 1 <= sub_val <= 12:
+                            raise NativeImageError("invalid_image_parameter")
+                    else:
+                        if type(sub_val) is not str or len(sub_val) > 240 or "\x00" in sub_val:
+                            raise NativeImageError("invalid_image_parameter")
+            elif name in {"cfg_scale", "cfg", "guidance", "distilled_cfg_scale"}:
+                if type(value) not in {int, float} or not math.isfinite(float(value)) or not 0 <= float(value) <= 30:
+                    raise NativeImageError("invalid_image_parameter")
+            elif name in {"denoising_strength", "denoise", "hr_denoising_strength"}:
+                if type(value) not in {int, float} or not math.isfinite(float(value)) or not 0 <= float(value) <= 1:
+                    raise NativeImageError("invalid_image_parameter")
+            elif name == "hr_scale":
+                if type(value) not in {int, float} or not math.isfinite(float(value)) or not 1.0 <= float(value) <= 4.0:
+                    raise NativeImageError("invalid_image_parameter")
+            elif name == "ip_adapter_weight":
+                if type(value) not in {int, float} or not math.isfinite(float(value)) or not 0.0 <= float(value) <= 2.0:
+                    raise NativeImageError("invalid_image_parameter")
+            elif name == "hr_second_pass_steps":
+                if type(value) is not int or not 0 <= value <= 150:
+                    raise NativeImageError("invalid_image_parameter")
+            elif name == "mask_blur":
+                if type(value) is not int or not 0 <= value <= 64:
+                    raise NativeImageError("invalid_image_parameter")
+            elif name == "inpaint_full_res_padding":
+                if type(value) is not int or not 0 <= value <= 256:
+                    raise NativeImageError("invalid_image_parameter")
+            elif name in {"inpainting_fill", "resize_mode"}:
+                if type(value) is not int or not 0 <= value <= 3:
+                    raise NativeImageError("invalid_image_parameter")
+            elif name == "inpainting_mask_invert":
+                if type(value) is not int or value not in (0, 1):
                     raise NativeImageError("invalid_image_parameter")
             elif type(value) is not int or value < (-1 if name == "seed" else 1):
                 raise NativeImageError("invalid_image_parameter")
+        if normalized_characters:
+            params["characters"] = normalized_characters
         references = tuple(self.reference_ids)
         if any(not isinstance(value, str) or not value for value in references) or len(set(references)) != len(references):
             raise NativeImageError("invalid_reference_ids")
@@ -242,6 +346,11 @@ class ImageInvocation:
         object.__setattr__(self, "parameters", MappingProxyType(params))
         object.__setattr__(self, "reference_ids", references)
         object.__setattr__(self, "envelope", MappingProxyType(json.loads(document(dict(self.envelope)))))
+
+    def outfit_prompt_receipt(self, positive: str, negative: str) -> dict:
+        if self.envelope.get("tool_call_id") != DAILY_OUTFIT_CALL_ID:
+            return {}
+        return {"generation_prompt": {"positive": positive, "negative": negative}}
 
     def document(self, references: tuple[ReferenceImage, ...], offers: tuple[ReferenceOffer, ...] = ()) -> dict:
         if references and offers:

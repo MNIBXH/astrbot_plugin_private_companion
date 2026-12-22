@@ -15,6 +15,7 @@ from companion_v2.identity_policy.grants import PERSON_PERMISSION_GRANT_PREFIX
 from companion_v2.relationships.private_access import (DEFAULT_FOR_CAPABILITY, REVOCABLE_ABSENCE_CODES,
                                                         REVOCABLE_CAPABILITIES)
 from companion_v2.storage.codec import scope_values
+from companion_v2.storage.read_cache import cached_read
 from companion_v2.adapters.astrbot.native import native_user_subject_id
 from .group_settings import GroupTarget
 from .identity_derivation import derive_role_id, role_display_name
@@ -29,6 +30,7 @@ PHONE_ROLE_ALIASES = "astrbot.multi.phone_role_aliases.v1"
 VERIFIED_RUNTIME = "astrbot.multi.verified_runtime.v1"
 HOST_ID = "astrbot-native"
 DELIVERY = "message.delivery"
+_AUTHORITY_METADATA_TABLES = frozenset({"runtime_metadata"})
 
 
 class MultiAuthority:
@@ -86,8 +88,13 @@ class MultiAuthority:
                 valid_from=self.now(), expected_revision=self.identities.revision)
 
     def read(self, key):
-        row = self.runtime.read_one("SELECT value FROM runtime_metadata WHERE key = ?", (key,))
-        return json.loads(row["value"]) if row else None
+        def load():
+            row = self.runtime.read_one("SELECT value FROM runtime_metadata WHERE key = ?", (key,))
+            return row["value"] if row else None
+
+        value = cached_read(self.runtime, ("multi_authority.read", key),
+                            _AUTHORITY_METADATA_TABLES, load)
+        return json.loads(value) if value is not None else None
 
     def write(self, key, value):
         with self.runtime.transaction() as connection:
@@ -501,9 +508,10 @@ class MultiAuthority:
             # Life and proactive workers must bind the same fresh actor as intake.
             return replace(context, actor=self.actor(target))
 
-    def context(self, target_id, role_id):
+    def context(self, target_id, role_id, *, read_only=False):
         target = self.target(target_id)
         role_id = self.settings.canonical_role_id(role_id)
+        # Identity and persona validity can change as time advances.
         if isinstance(target, GroupTarget):
             raise TaskError("host_group_context_requires_event", "a group context requires its actual authenticated speaker")
         stored = self.read(self.context_key(target, role_id))
@@ -561,6 +569,9 @@ class MultiAuthority:
         if binding.role != role:
             if self.settings.canonical_role_id(binding.role.subject_id) != role.subject_id:
                 raise TaskError("host_persona_binding_changed", "the private persona binding changed")
+            if read_only:
+                # Keep the stored binding revision for the editor's authorization check.
+                return TaskContext(actor, binding, AudienceRef(scope, (actor.subject,)))
             # Existing runtime bindings may still carry the pre-merge role id.
             # Persist the shared role before returning the context: management
             # APIs re-resolve the binding and compare it with TaskContext, so a
