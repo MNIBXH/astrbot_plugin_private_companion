@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+from copy import copy
 from datetime import datetime, timedelta
 import re
+import threading
 
 from astrbot.core.agent.tool import FunctionTool
 
@@ -11,6 +13,17 @@ from companion_v2.execution.models import TaskError, digest, encode, require
 from companion_v2.foundation.refs import OperationRef, VersionRef
 from companion_v2.storage.models import OperationState
 from companion_v2.storage.repositories import OperationRepository
+
+from ...fast_toolset import clone_json_value
+
+_REALITY_TOOL_PROTOTYPE_LOCK = threading.Lock()
+_REALITY_TOOL_PROTOTYPES: dict[type, FunctionTool] = {}
+
+
+def clear_reality_tool_caches() -> None:
+    """Clear cached Reality tool prototypes (primarily for test isolation)."""
+    with _REALITY_TOOL_PROTOTYPE_LOCK:
+        _REALITY_TOOL_PROTOTYPES.clear()
 
 
 def private_command(event):
@@ -38,14 +51,36 @@ async def bound(owner, event, wrapper):
 
 
 class RealityAudioCommandTool(FunctionTool):
-    def __init__(self, owner, event, command):
+    def __init__(self, owner, event, command=None):
         super().__init__(name="pc_reality_audio_command",
             description="执行本轮本人发来的现实触及命令或授权确认，内容以收到的原消息为准；返回实际结果。",
             parameters={"type": "object", "properties": {}, "additionalProperties": False})
         self.owner, self.event, self.command = owner, event, command
 
+    @classmethod
+    def bind_cached(cls, owner, event, command=None) -> "RealityAudioCommandTool":
+        """Clone a cached Pydantic-validated prototype and bind only per-event state."""
+        with _REALITY_TOOL_PROTOTYPE_LOCK:
+            prototype = _REALITY_TOOL_PROTOTYPES.get(cls)
+        if prototype is None:
+            constructed = cls(owner, event, command)
+            cached_proto = copy(constructed)
+            cached_proto.parameters = clone_json_value(constructed.parameters)
+            cached_proto.owner = cached_proto.event = cached_proto.command = None
+            with _REALITY_TOOL_PROTOTYPE_LOCK:
+                _REALITY_TOOL_PROTOTYPES[cls] = cached_proto
+            return constructed
+        bound = copy(prototype)
+        bound.parameters = clone_json_value(prototype.parameters)
+        bound.owner, bound.event, bound.command = owner, event, command
+        return bound
+
     async def call(self, context, **kwargs):
         _contexts, _original, user_id = await bound(self.owner, self.event, context)
+        command = self.command if self.command is not None else private_command(self.event)
+        if command is None:
+            raise TaskError("reality_audio_command_required",
+                            "Reality audio command requires an explicit private command or consent confirmation")
         cached = self.event.get_extra("companion_v2_reality_audio_command_result")
         if cached is not None:
             return cached
@@ -53,12 +88,12 @@ class RealityAudioCommandTool(FunctionTool):
         async with runtime._data_lock:
             user = runtime._user(user_id)
             user["umo"] = str(self.event.unified_msg_origin)
-            if self.command == "__confirm__":
+            if command == "__confirm__":
                 reply = runtime.extension_api.apply_pending_confirmation(user_id, str(self.event.message_str))
                 reply = reply or "请先发送“陪伴 现实触及 授权”阅读本次设备能力的风险说明，再确认。"
                 play = False
             else:
-                reply, play = runtime.extension_api.audio_command(user_id, self.command,
+                reply, play = runtime.extension_api.audio_command(user_id, command,
                     umo=str(self.event.unified_msg_origin))
             result = encode({"text": reply, "test_scheduled": bool(play)})
             self.event.set_extra("companion_v2_reality_audio_command_result", result)
@@ -83,6 +118,24 @@ class RealityPrivateManagerTool(FunctionTool):
                 "delivery_mode": {"type": "string", "enum": ["audio_only", "audio_and_chat", "chat_on_failure"]}},
                 "required": ["operation"], "additionalProperties": False})
         self.owner, self.event = owner, event
+
+    @classmethod
+    def bind_cached(cls, owner, event) -> "RealityPrivateManagerTool":
+        """Clone a cached Pydantic-validated prototype and bind only per-event state."""
+        with _REALITY_TOOL_PROTOTYPE_LOCK:
+            prototype = _REALITY_TOOL_PROTOTYPES.get(cls)
+        if prototype is None:
+            constructed = cls(owner, event)
+            cached_proto = copy(constructed)
+            cached_proto.parameters = clone_json_value(constructed.parameters)
+            cached_proto.owner = cached_proto.event = None
+            with _REALITY_TOOL_PROTOTYPE_LOCK:
+                _REALITY_TOOL_PROTOTYPES[cls] = cached_proto
+            return constructed
+        bound = copy(prototype)
+        bound.parameters = clone_json_value(prototype.parameters)
+        bound.owner, bound.event = owner, event
+        return bound
 
     async def call(self, wrapper, **kwargs):
         contexts, original, user_id = await bound(self.owner, self.event, wrapper)

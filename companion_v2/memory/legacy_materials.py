@@ -38,6 +38,7 @@ _ALLOWED_CAPTURE_STATES = frozenset(("current", "active"))
 _ALLOWED_QUEUE_STATES = frozenset(("", "approved", "accepted", "auto", "completed"))
 _UNSCOPED_BOT_ID = "legacy-unscoped"
 _UNSCOPED_PERSONA_ID = "legacy"
+_SYNTHETIC_PLATFORMS = frozenset(("cron",))
 
 
 def _bounded(value, name, maximum=512, *, empty=True):
@@ -65,6 +66,8 @@ class LegacyOwnerSelector:
             raise ValueError("source_scope_invalid")
         if not self.bot_id or not self.platform or not self.persona_id:
             raise ValueError("source_identity_incomplete")
+        if self.platform.strip().lower() in _SYNTHETIC_PLATFORMS:
+            raise ValueError("source_platform_invalid")
         if self.scope == "private" and (not self.session_id or not self.actor_id or self.group_id):
             raise ValueError("private_source_identity_required")
         if self.scope == "group" and (not self.group_id or not self.session_id or self.actor_id != self.group_id):
@@ -267,6 +270,8 @@ def _owner(row, *, table):
         return None
     if not platform and ":" in session_id:
         platform = session_id.split(":", 1)[0]
+    if not platform or platform.strip().lower() in _SYNTHETIC_PLATFORMS:
+        return None
 
     bot_values = [_text(row, "owner_bot_id"), metadata.get("owner_bot_id"), metadata.get("bot_id")]
     if table == "memories":
@@ -597,20 +602,6 @@ def _timeline_reason(connection, row, selector, governance):
     if len(content) > MAX_MATERIAL_CHARS:
         return "content_too_large"
     return "", content, source_integrity
-
-
-def _target_matches(binding, context):
-    scope = context.scope
-    role_id = context.role_binding.role.subject_id
-    actor_id = context.actor.subject.subject_id
-    scope_kind = getattr(scope.kind, "value", scope.kind)
-    return (binding.target_scope_kind == scope_kind
-            and binding.target_native_scope_id in ("", scope.native_scope_id)
-            and binding.target_installation_id == scope.installation_id
-            and binding.target_bot_id == scope.bot_id and binding.target_role_id == role_id
-            and (not binding.target_actor_id or binding.target_actor_id == actor_id)
-            and binding.target_platform == scope.platform
-            and binding.target_account_id == scope.account_id)
 
 
 def _database(runtime):
