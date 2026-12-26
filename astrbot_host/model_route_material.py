@@ -7,21 +7,76 @@
 from __future__ import annotations
 
 import json
+import os
+import threading
+import time
 from typing import Any
+from weakref import WeakKeyDictionary
 
 from companion_v2.conversation.media.models import MAX_REFERENCE_IMAGES
 
+_IMAGE_CONFIG_CACHE_LOCK = threading.Lock()
+_IMAGE_CONFIG_CACHE_TTL_SECONDS = 5.0
+_IMAGE_CONFIG_CACHE: WeakKeyDictionary = WeakKeyDictionary()
+
+
+def clear_image_configuration_cache() -> None:
+    """Clear the mtime-keyed public image configuration cache."""
+    with _IMAGE_CONFIG_CACHE_LOCK:
+        _IMAGE_CONFIG_CACHE.clear()
+
+
+def _resolve_image_extension_api(native_tool_port):
+    if native_tool_port is None:
+        return None
+    pending = [native_tool_port]
+    visited = set()
+    while pending:
+        port = pending.pop(0)
+        if id(port) in visited:
+            continue
+        visited.add(id(port))
+        getter = getattr(port, "image_extension_api", None)
+        if callable(getter):
+            api = getter()
+            if api is not None:
+                return api
+        ports = getattr(port, "ports", ())
+        if isinstance(ports, (tuple, list)):
+            pending.extend(ports)
+    return None
+
+
+def _image_config_file_fingerprint(api):
+    """Return a filesystem stat fingerprint for ``api.config.path`` when backed by a real file."""
+    path = getattr(getattr(api, "config", None), "path", None)
+    if path is None:
+        return None
+    try:
+        st = os.stat(path)
+    except OSError:
+        return None
+    return (st.st_mtime_ns, st.st_size, getattr(st, "st_ino", 0))
+
+
+def image_configuration_fingerprint(native_tool_port):
+    """Return a lightweight fingerprint for the active image extension config file, or None."""
+    api = _resolve_image_extension_api(native_tool_port)
+    if api is None:
+        return None
+    fp = _image_config_file_fingerprint(api)
+    if fp is None:
+        return None
+    return (id(api), getattr(api, "enabled", True), fp)
+
 KEYWORDS = ("模型", "视觉", "生图", "画图", "语音", "tts", "provider")
 INSTRUCTION = (
-    "这是当前角色窗口实际生效的模型摘要，只列名称，不含密钥、额度或费用。"
-    "被问到「你在用什么模型」时按摘要中的 provider 和 model 回答；摘要里有 model 就不要回答看不到。"
-    "摘要只有 provider 而没有 model 时，只说明已公开的 provider，并明确具体型号未提供，"
-    "不要把 provider 名当成模型名。"
-    "某一项标成 unavailable 时，照实说明那一项读不到、并指到「模型与连接」页，"
-    "不要拿别的项顶替，也不要猜模型名。")
+    "这里列出窗口的模型配置。询问当前对话型号时以【本轮接入】为准，摘要中的对话项仅作默认配置参考。"
+    "按所问用途回答 model。只有 provider 时说明具体型号未提供，unavailable 表示该项未读到。")
 
 VISION_KIND = "conversation.context_image_caption"
 VISION_KINDS = ("screen.interpretation", VISION_KIND, "conversation.image_review")
+SUMMARY_KINDS = frozenset(("conversation.reply", *VISION_KINDS, "vision.review", "image.generate"))
 
 
 def _label(meta) -> str:
@@ -46,25 +101,29 @@ def _entry(provider_id: str, model: str = "") -> dict[str, Any]:
 
 def _image_configuration(native_tool_port):
     """Read the public Image settings once, without exposing credentials."""
-    if native_tool_port is None:
+    api = _resolve_image_extension_api(native_tool_port)
+    if api is None:
         return None
-    pending = [native_tool_port]
-    visited = set()
-    api = None
-    while pending:
-        port = pending.pop(0)
-        if id(port) in visited:
-            continue
-        visited.add(id(port))
-        getter = getattr(port, "image_extension_api", None)
-        if callable(getter):
-            api = getter()
-            if api is not None:
-                break
-        ports = getattr(port, "ports", ())
-        if isinstance(ports, (tuple, list)):
-            pending.extend(ports)
-    output = api.output_configuration() if api is not None else None
+    fp = _image_config_file_fingerprint(api)
+    if fp is not None:
+        cache_key = (getattr(api, "enabled", True), fp)
+        now_mono = time.monotonic()
+        with _IMAGE_CONFIG_CACHE_LOCK:
+            cached = _IMAGE_CONFIG_CACHE.get(api)
+            if (cached is not None
+                    and cached[0] == cache_key
+                    and (now_mono - cached[1]) <= _IMAGE_CONFIG_CACHE_TTL_SECONDS):
+                return cached[2]
+        output = api.output_configuration()
+        settings = output.get("settings") if isinstance(output, dict) else None
+        result = output if isinstance(settings, dict) and settings.get("enabled") is True else None
+        with _IMAGE_CONFIG_CACHE_LOCK:
+            try:
+                _IMAGE_CONFIG_CACHE[api] = (cache_key, now_mono, result)
+            except TypeError:
+                pass
+        return result
+    output = api.output_configuration()
     settings = output.get("settings") if isinstance(output, dict) else None
     return output if isinstance(settings, dict) and settings.get("enabled") is True else None
 
@@ -130,7 +189,7 @@ def _local_edit_reference_limit(settings, route):
 
 
 def image_edit_reference_limit(native_tool_port):
-    """Return the conservative reference count accepted by the active edit route."""
+    """Return the reference count accepted by the primary active edit route."""
     try:
         configuration = _image_configuration(native_tool_port)
         if configuration is None:
@@ -138,7 +197,6 @@ def image_edit_reference_limit(native_tool_port):
         settings = configuration["settings"]
         nai = configuration.get("nai") or {}
         endpoints, routes = _image_routes(settings, "edit")
-        limits = []
         for route in routes:
             if not isinstance(route, str):
                 continue
@@ -151,8 +209,8 @@ def image_edit_reference_limit(native_tool_port):
             else:
                 limit = None
             if limit is not None:
-                limits.append(limit)
-        return min(limits) if limits else None
+                return limit
+        return None
     except Exception:
         return None
 
@@ -225,6 +283,8 @@ def _route_snapshot_from_router(application, context):
     observed_at = _now(application)
     tasks = []
     for profile in profiles.values() if hasattr(profiles, "values") else profiles:
+        if getattr(profile, "kind", None) not in SUMMARY_KINDS:
+            continue
         snapshot = None
         if (configuration is not None and callable(getattr(configuration, "read", None)
                 ) and actor is not None and target is not None and observed_at is not None):
@@ -395,5 +455,6 @@ def model_route_keyword_material(application, host_context, native_tool_port=Non
         except Exception:
             return False
 
+    # KeywordMaterials caches by owner, but each window and turn can use different routes.
     return KeywordMaterialSpec(owner="model.route", title="当前模型", instruction=INSTRUCTION,
-        keywords=KEYWORDS, prepare=prepare, available=available, ttl_seconds=600)
+        keywords=KEYWORDS, prepare=prepare, available=available, ttl_seconds=0)

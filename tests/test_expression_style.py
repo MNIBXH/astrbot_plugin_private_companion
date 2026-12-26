@@ -118,11 +118,18 @@ class StyleLearningOutputTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 self.parse(self.signal(confidence=value))
 
-    def test_rejects_extra_fields(self):
+    def test_ignores_harmless_extra_signal_fields_while_rejecting_top_level_extra_fields(self):
         payload = self.signal()
         payload["signals"][0]["note"] = "x"
+        payload["signals"][0]["severity"] = "low"
+        parsed = self.parse(payload)
+        self.assertEqual(len(parsed.signals), 1)
+        self.assertEqual(parsed.signals[0].dimension, "punctuation")
+
+        bad_top = self.signal()
+        bad_top["extra"] = "x"
         with self.assertRaises(ValueError):
-            self.parse(payload)
+            self.parse(bad_top)
 
     def test_bounds_candidate_count_and_text(self):
         payload = self.signal()
@@ -275,6 +282,20 @@ class SampleCatalogTests(unittest.TestCase):
             catalog.describe_handles((samples.samples[0].handle,), samples.opened_at, samples.closed_at,
                                      context, NOW, source_kind=INPUT_SAMPLE_SOURCE)
         self.assertEqual(caught.exception.code, "expression_sample_changed")
+
+    def test_recheck_uses_the_same_top_level_text_as_group_collection(self):
+        context = self.group_context()
+        row, event = self.input_row(context)
+        runtime = self.Runtime([row])
+        catalog = ExpressionSampleCatalog(runtime)
+        raw = "[引用 Alice: 引用的内容]\n[提及机器人] 我自己写的"
+        catalog.attach(self.Messages(runtime, payload=raw))
+        for clean, expected in ((True, "我自己写的"), (False, raw)):
+            samples = catalog.collect(context, NOW, source_kind=INPUT_SAMPLE_SOURCE, top_level_text_only=clean)
+            text, = catalog.describe_handles([catalog.input_handle(event)], samples.opened_at, samples.closed_at,
+                context, NOW, source_kind=INPUT_SAMPLE_SOURCE, top_level_text_only=clean)
+            self.assertEqual(samples.samples[0].text, expected)
+            self.assertEqual(text.strip(), expected)
 
     def test_group_samples_include_other_authenticated_members_of_same_role_binding(self):
         original = self.group_context("member-a")
@@ -484,7 +505,7 @@ class ExpressionSettingsTests(unittest.TestCase):
         self.assertFalse(read_settings(self.runtime, self.context()).group_learning_enabled)
         self.assertEqual(read_settings(self.runtime, self.context()).min_samples, 2)
         self.assertEqual(read_settings(self.runtime, self.context()).group_min_samples, 20)
-        self.assertEqual(read_settings(self.runtime, self.context()).active_signal_limit, 60)
+        self.assertEqual(read_settings(self.runtime, self.context()).active_signal_limit, 200)
         self.assertEqual(read_settings(self.runtime, self.context()).minimum_confidence, 0.65)
 
     def test_written_values_round_trip(self):
