@@ -192,6 +192,12 @@ class _TaskRunner:
                                         label, task.task_id, task.spec.kind, code, error.retry_at.isoformat())
                             return Outcome.success(RunResult(require(self._stopped(claim, "worker_error")),
                                                              code, error.retry_at))
+                        if code in _EXPECTED_DEFERRAL_CODES:
+                            logger.info("[CompanionV2] 后台任务因前台活跃让路暂缓 task=%s kind=%s code=%s",
+                                        task.task_id, task.spec.kind, code)
+                            logger.debug("[CompanionV2][开发者追踪] 后台任务让路细节 task=%s kind=%s code=%s",
+                                         task.task_id, task.spec.kind, code, exc_info=True)
+                            return Outcome.success(RunResult(require(self._stopped(claim, "worker_error")), code))
                         detail_suffix = _safe_error_detail_suffix(error)
                         logger.error("[CompanionV2] 后台任务执行失败 task=%s kind=%s code=%s error_type=%s%s",
                                      task.task_id, task.spec.kind, code, type(error).__name__, detail_suffix)
@@ -258,13 +264,41 @@ class LocalTaskRunner(_TaskRunner):
         return await self._run(lambda: self.supervisor.claim(lane))
 
 
+DEFAULT_FOREGROUND_CHECK_INTERVAL = 0.05
+DEFAULT_BACKGROUND_CHECK_INTERVAL = 0.5
+_EXPECTED_DEFERRAL_CODES = frozenset({"state_foreground_active"})
+
+
+def _default_exact_check_interval(supervisor: TaskSupervisor, kinds: frozenset[str]) -> float:
+    """Use a calmer 0.5s fencing poll for background-only runners while keeping foreground snappy."""
+    if not kinds:
+        return DEFAULT_FOREGROUND_CHECK_INTERVAL
+    registrations = getattr(supervisor, "registrations", None)
+    if not registrations:
+        return DEFAULT_FOREGROUND_CHECK_INTERVAL
+    lanes = []
+    for kind in kinds:
+        registration = registrations.get(kind)
+        if registration is None:
+            return DEFAULT_FOREGROUND_CHECK_INTERVAL
+        lanes.append(registration.definition.lane)
+    if lanes and all(lane is Lane.BACKGROUND for lane in lanes):
+        return DEFAULT_BACKGROUND_CHECK_INTERVAL
+    return DEFAULT_FOREGROUND_CHECK_INTERVAL
+
+
 class ExactTaskRunner(_TaskRunner):
     """Run one submitted child; share cancellation/fencing semantics with queue workers."""
 
-    def __init__(self, supervisor, kinds: frozenset[str], handler, *, check_interval=0.05, stop_grace=0.1,
+    def __init__(self, supervisor, kinds: frozenset[str], handler, *, check_interval=None, stop_grace=0.1,
                  waiting=None, retain_refusals=False):
+        resolved_interval = (
+            _default_exact_check_interval(supervisor, kinds)
+            if check_interval is None
+            else check_interval
+        )
         super().__init__(supervisor, {kind: handler for kind in kinds},
-                         check_interval=check_interval, stop_grace=stop_grace)
+                         check_interval=resolved_interval, stop_grace=stop_grace)
         if waiting is not None and waiting.supervisor is not supervisor:
             raise ValueError("waiting must use the original task supervisor")
         if type(retain_refusals) is not bool:

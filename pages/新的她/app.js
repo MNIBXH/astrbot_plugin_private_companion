@@ -59,6 +59,7 @@
     {text: "从我熟悉的性格出发", hint: "先定反差感，再慢慢补全细节"},
   ];
   const STALE_STAGE_INPUT_RE = /^我们先聊“([^”]+)”这一部分。$/;
+  const TURN_TIMEOUT_MS = 135000;
   const errors = {
     dashboard_identity_required: "请从已登录的 AstrBot 管理界面打开此页。",
     core_access_required: "当前账号没有管理本安装的权限。",
@@ -69,6 +70,7 @@
     persona_designer_source_required: "先输入人设，或从“切换人设”载入一份。",
     persona_designer_draft_required: "先生成或填写一份人设稿，再进行情景试演。",
     persona_designer_response_invalid: "模型返回的设计结果不完整，请重试本轮或换一个文本模型。",
+    persona_designer_tools_unavailable: "共创页只能参考当前材料。请贴出要核对的原文，或直接说想修改的地方。",
     persona_designer_context_full: "这次设计的内容较长，请先保存草稿，再精简对话后继续。",
     persona_designer_busy: "还有一轮设计正在生成，请等待完成或先停止生成。",
     persona_designer_timeout: "本轮生成超时，输入与设计内容仍保留，可以重试。",
@@ -93,13 +95,30 @@
     if (className) el.className = className;
     return el;
   };
-  let bridge, root = fresh(), options = {models: [], personas: [], persona_summaries: {}}, loaded = false, disposed = false;
+  const DEFAULT_LIMITS = {
+    provider_id: 200,
+    source_persona_id: 200,
+    source_text: 65536,
+    confirmed: 16000,
+    draft: 65536,
+    lorebook: 20000,
+    input: 8000,
+  };
+  let bridge, root = fresh(), options = {models: [], personas: [], persona_summaries: {}, limits: {...DEFAULT_LIMITS}}, loaded = false, disposed = false;
   let working = false, nextBefore = null, pollTimer, loadingDrafts = false, polling = false;
   let pendingPersonaId = "", entryMode = "", pickerFilter = "", autoPreloading = false;
   let sourceExpandedOverride = null;
   const session = () => root.sessions[root.activeMode];
   const doc = () => session().document;
   const generating = () => Object.values(root.sessions).some(s => s.pending);
+  const limitOf = key => {
+    const val = options?.limits?.[key];
+    return Number.isInteger(val) && val > 0 ? val : DEFAULT_LIMITS[key];
+  };
+  const charCount = value => Array.from(String(value || "")).length;
+  const formatLimitCount = (used, max) => used > max
+    ? `${used.toLocaleString("zh-CN")} / ${max.toLocaleString("zh-CN")} 字 · 超出 ${(used - max).toLocaleString("zh-CN")} 字`
+    : `${used.toLocaleString("zh-CN")} / ${max.toLocaleString("zh-CN")} 字`;
   const errorText = error => errors[error?.code] || errors[error?.message]
     || "这次操作没有完成，当前编辑内容仍保留，请稍后重试。";
 
@@ -107,9 +126,11 @@
     const base = newDocument(mode);
     if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
     base.stage = STAGES.includes(raw.stage) ? raw.stage : "positioning";
-    for (const [key, max] of [["provider_id", 200], ["source_persona_id", 200], ["source_text", 30000],
-      ["confirmed", 16000], ["draft", 65536], ["lorebook", 20000], ["input", 8000]]) {
-      base[key] = typeof raw[key] === "string" ? raw[key].slice(0, max) : "";
+    for (const key of ["provider_id", "source_persona_id"]) {
+      base[key] = typeof raw[key] === "string" ? raw[key].slice(0, DEFAULT_LIMITS[key]) : "";
+    }
+    for (const key of ["source_text", "confirmed", "draft", "lorebook", "input"]) {
+      base[key] = typeof raw[key] === "string" ? raw[key] : "";
     }
     if (Array.isArray(raw.messages)) {
       base.messages = raw.messages.filter(m => m && typeof m === "object"
@@ -157,6 +178,10 @@
     return unwrap(await bridge[method === "GET" ? "apiGet" : "apiPost"](path, body, {timeoutMs}));
   }
   function notice(message = "", error = false) {
+    if (message) {
+      const anchor = error && message === session().error ? $("composer") : document.querySelector(".stages");
+      anchor?.before($("notice"));
+    }
     $("notice").textContent = message;
     $("notice").classList.toggle("error", error);
     $("notice").hidden = !message;
@@ -178,10 +203,46 @@
       notice("页面内的进度暂未同步，请先保存草稿，再切换其他页面。", true);
     });
   }
+  function overLimitField(d) {
+    const checks = [
+      ["source_text", "起点人设文本", d.mode === "optimize"],
+      ["draft", "人设稿正文", true],
+      ["confirmed", "已确认的设定", true],
+      ["lorebook", "单独保留的背景", true],
+      ["input", "当前输入内容", true],
+    ];
+    for (const [key, label, active] of checks) {
+      if (!active) continue;
+      const used = charCount(d[key]), max = limitOf(key);
+      if (used > max) return {key, label, used, max};
+    }
+    return null;
+  }
+  function paintFieldCounter(countId, inputId, hintId, value, max, label) {
+    const used = charCount(value), over = used > max, near = !over && used >= Math.floor(max * 0.85);
+    const countEl = $(countId), inputEl = $(inputId), hintEl = $(hintId);
+    if (countEl) {
+      countEl.textContent = formatLimitCount(used, max);
+      countEl.classList.toggle("is-near-limit", near);
+      countEl.classList.toggle("is-over-limit", over);
+    }
+    if (inputEl) inputEl.setAttribute("aria-invalid", over ? "true" : "false");
+    if (hintEl) {
+      hintEl.hidden = !over;
+      hintEl.textContent = over
+        ? `${label}已超出 ${max.toLocaleString("zh-CN")} 字上限（当前 ${used.toLocaleString("zh-CN")} 字，超出 ${(used - max).toLocaleString("zh-CN")} 字）。内容已完整保留，请精简后再发送或保存。`
+        : "";
+    }
+    return over;
+  }
   function controls() {
     const d = doc(), ownBusy = !!session().pending, anyBusy = generating();
     const modelAvailable = options.models.some(m => m.id === d.provider_id);
-    $("send-turn").disabled = !loaded || anyBusy || working || !modelAvailable;
+    const sourceOver = paintFieldCounter("source-count", "source-text", "source-limit-hint", d.source_text, limitOf("source_text"), "起点人设文本");
+    const draftOver = paintFieldCounter("draft-count", "draft-text", "draft-limit-hint", d.draft, limitOf("draft"), "人设稿正文");
+    const limitIssue = overLimitField(d);
+    const blockedByLimit = Boolean(limitIssue);
+    $("send-turn").disabled = !loaded || anyBusy || working || !modelAvailable || blockedByLimit;
     $("send-turn").textContent = ownBusy ? "正在共创…" : d.input.trim() ? "发送想法" : d.messages.length ? "继续共创" : "开始共创";
     $("stop-turn").hidden = !ownBusy;
     $("retry-turn").hidden = !session().retry || anyBusy;
@@ -191,21 +252,20 @@
     });
     $("choose-persona").disabled ||= anyBusy || !!root.pendingSave;
     if ($("quick-reset")) $("quick-reset").disabled ||= anyBusy || !!root.pendingSave;
-    ["generate-draft", "tryout"].forEach(id => $(id).disabled = !loaded || anyBusy || working || !modelAvailable);
+    ["generate-draft", "tryout"].forEach(id => $(id).disabled = !loaded || anyBusy || working || !modelAvailable || blockedByLimit);
     $("tryout").disabled ||= !d.draft.trim();
     $("generate-draft").textContent = d.draft.trim() ? "重新整理成稿" : "整理成稿";
     const hasContent = hasDocumentContent(d);
-    $("save-draft").disabled = !loaded || !!root.pendingSave || anyBusy || working || !hasContent;
+    $("save-draft").disabled = !loaded || !!root.pendingSave || anyBusy || working || !hasContent || blockedByLimit;
     $("retry-save").hidden = !root.retrySave;
     $("retry-save").disabled = !!root.pendingSave || anyBusy || working;
     $("compare").disabled = root.activeMode !== "optimize" || !d.source_text;
     $("copy-draft").disabled = !d.draft;
     $("copy-lorebook").disabled = !d.lorebook;
     if ($("send-to-workshop")) $("send-to-workshop").disabled = !(d.draft.trim() || d.source_text.trim());
-    $("source-count").textContent = Array.from(d.source_text).length.toLocaleString("zh-CN") + " 字";
-    $("draft-count").textContent = Array.from(d.draft).length.toLocaleString("zh-CN") + " 字";
     document.querySelectorAll("[data-stage]").forEach(el => el.disabled = ownBusy);
-    document.querySelectorAll("#suggestions button").forEach(el => el.disabled = anyBusy || working || !modelAvailable);
+    document.querySelectorAll("#suggestions button").forEach(el => el.disabled = anyBusy || working || !modelAvailable || blockedByLimit);
+    void sourceOver; void draftOver;
   }
   function isSourceExpanded(d) {
     if (sourceExpandedOverride !== null) return sourceExpandedOverride;
@@ -489,7 +549,7 @@
       const next = await api("GET", "designer/options", {});
       if (disposed || seq !== optionsSeq) return;
       if (!Array.isArray(next.models) || !Array.isArray(next.personas)) throw new Error("persona_designer_response_invalid");
-      options = Object.assign({persona_summaries: {}}, next);
+      options = Object.assign({persona_summaries: {}, limits: {...DEFAULT_LIMITS}}, next);
       loaded = true;
       const modelAutoPicked = ensureDefaultModelSelected();
       const selectedPersona = doc().source_persona_id || options.default_persona_id || options.personas[0]?.id || "";
@@ -517,13 +577,20 @@
   function validReply(value) {
     return value && typeof value.reply === "string" && value.reply.trim() && value.reply.length <= 16000
       && ["confirmed", "draft", "lorebook"].every(key => typeof value[key] === "string")
-      && value.confirmed.length <= 16000 && value.draft.length <= 65536 && value.lorebook.length <= 20000
+      && value.confirmed.length <= limitOf("confirmed") && value.draft.length <= limitOf("draft")
+      && value.lorebook.length <= limitOf("lorebook")
       && STAGES.includes(value.stage) && Array.isArray(value.options) && value.options.length <= 3
       && value.options.every(value => typeof value === "string" && value.length <= 300);
   }
   async function sendTurn(action, text, retry) {
     if (generating() || working) return;
     const current = session(), d = doc();
+    const limitIssue = overLimitField(d);
+    if (limitIssue) {
+      if (limitIssue.key === "source_text") { sourceExpandedOverride = true; render(); }
+      notice(`${limitIssue.label}当前共 ${limitIssue.used.toLocaleString("zh-CN")} 字，已超出 ${limitIssue.max.toLocaleString("zh-CN")} 字上限，请精简后再继续。`, true);
+      return;
+    }
     if (!options.models.some(m => m.id === d.provider_id)) { $("model-dialog").showModal(); return; }
     if (d.mode === "optimize" && !d.source_text.trim()) {
       sourceExpandedOverride = true;
@@ -536,18 +603,59 @@
     const user = text || (action === "draft" ? "请根据已经确认的内容，整理一份可编辑的人设稿。"
       : action === "tryout" ? "请按当前人设稿进行日常聊天、工具结果转述、被指出疏漏三组情景试演。"
       : d.input.trim() ? d.input : d.mode === "optimize" ? "请先分析这份人设，给出具体的优化建议，和我逐步确认。" : "我还没有完整想法，请给几个具体方向，和我逐步设计。" );
-    const state = {...copy(d), messages: retry ? copy(retry.state.messages)
+    const useRetry = retry && (action !== "chat" || retry.state.input === d.input);
+    const state = {...copy(d), messages: useRetry ? copy(retry.state.messages)
       : [...copy(d.messages), {role: "user", content: user}], options: []};
     if (state.messages.length > 98) { notice("当前对话较长，请保存草稿后开始新的设计。", true); return; }
     const request = {request_id: uid(), action, state};
-    current.pending = {id: request.request_id, action, state,
+    const pending = {id: request.request_id, action, state, deadline: Date.now() + TURN_TIMEOUT_MS,
       input: action === "chat" && state.messages[state.messages.length - 1]?.content === d.input ? d.input : null};
+    current.pending = pending;
     delete current.retry; delete current.error;
     notice(); render();
     await persist();
-    if (disposed) return;
-    api("POST", "designer/turn", request, 135000).catch(() => {}).finally(() => { if (!disposed) poll(); });
-    schedulePoll();
+    if (disposed || current.pending !== pending) return;
+    let receipt;
+    try {
+      const data = await api("POST", "designer/turn", request, TURN_TIMEOUT_MS);
+      receipt = {status: "done", data};
+    } catch (error) {
+      receipt = {status: "failed", code: error.code || "bridge_timeout"};
+    }
+    await finishTurn(d.mode, pending, receipt);
+  }
+  // The mounted editor gets the reply directly. A remounted editor recovers
+  // the same turn from the parent page's receipt, even after a mode switch.
+  async function finishTurn(mode, pending, receipt) {
+    const current = root.sessions[mode];
+    if (disposed || current.pending !== pending) return;
+    const d = current.document;
+    let failure = "";
+    try {
+      if (receipt.status === "missing") throw new Error("persona_designer_stopped");
+      if (receipt.status === "failed") throw new Error(receipt.code);
+      const reply = unwrap(receipt.data);
+      if (!validReply(reply)) throw new Error("persona_designer_response_invalid");
+      Object.assign(d, {messages: [...pending.state.messages, {role: "assistant", content: reply.reply}],
+        options: reply.options, confirmed: reply.confirmed, stage: reply.stage, draft: reply.draft, lorebook: reply.lorebook});
+      if (pending.input !== null && d.input === pending.input) d.input = "";
+    } catch (error) {
+      if (error.message === "bridge_timeout") {
+        api("POST", "designer/cancel", {request_id: pending.id}).catch(() => {});
+        failure = errors.persona_designer_timeout;
+      } else {
+        failure = errorText(error);
+      }
+      if (pending.action !== "chat" || pending.state.input === d.input) {
+        current.retry = {action: pending.action, state: pending.state};
+      }
+      current.error = failure;
+    }
+    delete current.pending;
+    if (mode === root.activeMode) { notice(failure, !!failure); render(); }
+    else { notice(LABELS[mode] + (failure ? "本轮未完成，可切回查看。" : "本轮已完成，可以切回查看。"), !!failure); controls(); }
+    await persist(mode);
+    if (!disposed) await api("POST", "designer/client-ack", {id: "turn:" + pending.id}).catch(() => {});
   }
   function schedulePoll() {
     clearTimeout(pollTimer);
@@ -561,23 +669,18 @@
       for (const [mode, current] of Object.entries(root.sessions)) {
         const pending = current.pending;
         if (!pending) continue;
-        const receipt = await api("GET", "designer/client-result", {id: "turn:" + pending.id});
-        if (disposed || current.pending !== pending || receipt.status === "pending") continue;
-        let failure;
+        pending.deadline ??= Date.now() + TURN_TIMEOUT_MS;
+        let receipt;
         try {
-          if (receipt.status === "missing") throw new Error("persona_designer_stopped");
-          if (receipt.status === "failed") throw Object.assign(new Error(receipt.code), {code: receipt.code});
-          const reply = unwrap(receipt.data);
-          if (!validReply(reply)) throw new Error("persona_designer_response_invalid");
-          Object.assign(current.document, {messages: [...pending.state.messages, {role: "assistant", content: reply.reply}],
-            options: reply.options, confirmed: reply.confirmed, stage: reply.stage, draft: reply.draft, lorebook: reply.lorebook});
-          if (pending.input !== null && current.document.input === pending.input) current.document.input = "";
-        } catch (error) { failure = errorText(error); current.retry = {action: pending.action, state: pending.state}; current.error = failure; }
-        delete current.pending;
-        await persist(mode);
-        await api("POST", "designer/client-ack", {id: "turn:" + pending.id});
-        if (mode === root.activeMode) { notice(failure || "", !!failure); render(); }
-        else { notice(LABELS[mode] + (failure ? "本轮未完成，可切回重试。" : "本轮已完成，可以切回查看。"), !!failure); controls(); }
+          receipt = await api("GET", "designer/client-result", {id: "turn:" + pending.id});
+        } catch (error) {
+          if (Date.now() < pending.deadline) throw error;
+        }
+        if (!receipt || receipt.status === "pending") {
+          if (Date.now() < pending.deadline) continue;
+          receipt = {status: "failed", code: "bridge_timeout"};
+        }
+        await finishTurn(mode, pending, receipt);
       }
       const save = root.pendingSave;
       if (save) {
@@ -596,12 +699,23 @@
     polling = false; schedulePoll();
   }
   async function stopTurn() {
-    const pending = session().pending;
+    const mode = root.activeMode, pending = session().pending;
     if (!pending) return;
-    try { await api("POST", "designer/cancel", {request_id: pending.id}); notice("已请求停止，正在确认本轮状态。"); }
-    catch (error) { notice(errorText(error), true); }
+    try {
+      const result = await api("POST", "designer/cancel", {request_id: pending.id});
+      if (typeof result.cancelled === "boolean") {
+        await finishTurn(mode, pending, {status: "failed", code: "persona_designer_cancelled"});
+      }
+    } catch (error) {
+      if (session().pending === pending) notice(errorText(error), true);
+    }
   }
   function openSave() {
+    const limitIssue = overLimitField(doc());
+    if (limitIssue) {
+      notice(`${limitIssue.label}当前共 ${limitIssue.used.toLocaleString("zh-CN")} 字，已超出 ${limitIssue.max.toLocaleString("zh-CN")} 字上限，请精简后再保存草稿。`, true);
+      return;
+    }
     $("draft-title").value = LABELS[root.activeMode] + " · " + new Date().toLocaleString("zh-CN", {hour12: false});
     $("save-dialog").showModal();
   }
@@ -896,6 +1010,11 @@
   for (const [id, key] of [["source-text", "source_text"], ["chat-input", "input"], ["confirmed", "confirmed"], ["draft-text", "draft"], ["lorebook", "lorebook"]]) {
     $(id).addEventListener("input", () => {
       doc()[key] = $(id).value;
+      if (key === "input" && session().retry?.action === "chat") {
+        delete session().retry;
+        delete session().error;
+        notice();
+      }
       if (key === "source_text") {
         sourceExpandedOverride = true;
         paintSourcePanel(doc());
