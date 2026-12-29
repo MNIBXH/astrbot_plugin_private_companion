@@ -16,7 +16,8 @@ from typing import Callable
 from uuid import uuid4
 
 from companion_v2.capabilities.management import CapabilityManagementService
-from companion_v2.configuration.models import ConfigurationError, encode, fingerprint
+from companion_v2.configuration.models import ConfigLayer, ConfigurationError, EffectiveValue, encode, fingerprint
+from companion_v2.configuration.registry import FieldDefinition, ValueKind
 from companion_v2.configuration.service import ConfigurationService
 from companion_v2.foundation.outcome import Outcome
 from companion_v2.foundation.refs import ScopeKind, ScopeRef, normalize_utc
@@ -37,7 +38,7 @@ from .models import (
 
 
 CHECKS = (
-    DiagnosticCheck("configuration", "配置来源与采用", "1", "L1", "explicit_target_and_group", "configuration.read"),
+    DiagnosticCheck("configuration", "配置来源与采用", "2", "L1", "explicit_target_and_group", "configuration.read"),
     DiagnosticCheck("capability", "能力本地选择与本人同意", "1", "L0", "original_conversation_and_role", "capability.view"),
     DiagnosticCheck("storage", "本地数据库可读性", "1", "L1", "installation", "diagnostics.storage.read"),
     DiagnosticCheck("operation", "原操作与本地投递记录", "1", "L2", "exact_operation_and_time_window", "diagnostics.operation.read"),
@@ -61,6 +62,26 @@ def report_document(report: DiagnosticReport) -> dict:
     return json.loads(json.dumps(asdict(report), ensure_ascii=False, default=convert))
 
 
+def _configuration_field(definition: FieldDefinition, current: EffectiveValue) -> dict:
+    field = {"source": current.source.layer.value if current.source else "default",
+             "explicit": current.explicit, "source_revision": current.source_revision,
+             "kind": definition.kind.value}
+    # Text includes prompts, credentials and serialized member lists. Never
+    # re-interpret it as a number even when the stored string looks numeric.
+    if definition.kind is ValueKind.TEXT or type(current.value) not in (bool, int, float):
+        field["value_redacted"] = True
+        return field
+    field["value"] = current.value
+    if definition.minimum is not None:
+        field["minimum"] = definition.minimum
+    if definition.maximum is not None:
+        field["maximum"] = definition.maximum
+    if definition.kind is ValueKind.PROBABILITY:
+        field.setdefault("minimum", 0)
+        field.setdefault("maximum", 1)
+    return field
+
+
 class DiagnosticService:
     def __init__(self, configuration: ConfigurationService, *, now: Callable[[], datetime] | None = None,
                  monotonic: Callable[[], float] = perf_counter, tasks: TaskSupervisor | None = None,
@@ -82,8 +103,21 @@ class DiagnosticService:
         if messages is not None and messages.tasks is not tasks:
             raise ValueError("message diagnostics must share the original supervisor")
         self.messages = messages
+        # Optional read-only local capability probes injected by the host adapter
+        # or domain assembly (e.g. native image readiness) without coupling core to host I/O.
+        self._capability_probes: dict[str, Callable[[DiagnosticContext, DiagnosticQuery], dict | None]] = {}
+        self.role_fallbacks: dict[str, Callable[[], float]] = {}
         # Short-lived original reports, capped in memory; never a background cache.
         self._reports: OrderedDict[str, DiagnosticReport] = OrderedDict()
+
+    def register_capability_probe(
+        self,
+        extension_id: str,
+        probe: Callable[[DiagnosticContext, DiagnosticQuery], dict | None],
+    ) -> None:
+        if not isinstance(extension_id, str) or not extension_id or not callable(probe):
+            raise ValueError("capability probe requires a non-empty extension_id and callable")
+        self._capability_probes[extension_id] = probe
 
     def current(self, context: DiagnosticContext, *, private: bool = True) -> datetime:
         now = normalize_utc(self.now(), field="diagnostic clock")
@@ -111,15 +145,26 @@ class DiagnosticService:
         adopted = require(self.configuration.application_status(context.actor, target=query.target, group_id=query.group_id, observed_at=now))
         status = {"applied": CheckStatus.PASS, "failed": CheckStatus.FAIL,
                   "consumer_not_started": CheckStatus.UNKNOWN}.get(adopted.state, CheckStatus.WARN)
+        if not set(query.field_ids).issubset(snapshot.fields):
+            raise DiagnosticError("unknown_configuration_field", "field is not in this configuration group")
+        fields = {key: _configuration_field(self.configuration.registry.fields[key], snapshot.fields[key])
+                  for key in query.field_ids or snapshot.fields}
+        # Some role defaults defer to a host setting. Keep the stored value
+        # separate so a change to the fallback also invalidates the review.
+        if query.target.layer is ConfigLayer.ROLE:
+            for key, read_fallback in self.role_fallbacks.items():
+                field = fields.get(key)
+                if field and field["source"] == "default" and "value" in field:
+                    fallback = self.configuration.registry.fields[key].validate(read_fallback())
+                    if fallback != field["value"]:
+                        field["host_fallback"] = fallback
         details = {
             "schema_version": snapshot.schema_version, "configuration_revision": snapshot.revision,
             "change_sequence": snapshot.change_sequence, "consumer_id": snapshot.consumer_id,
             "apply_mode": snapshot.apply_mode.value, "application_state": adopted.state,
             "consumer_generation": adopted.generation,
-            "fields": {key: {"source": value.source.layer.value if value.source else "default",
-                             "explicit": value.explicit, "source_revision": value.source_revision}
-                       for key, value in snapshot.fields.items()},
-            "values_redacted": True,
+            "fields": fields,
+            "values_redacted": all("value" not in field for field in fields.values()),
         }
         token = fingerprint([snapshot.edit_token, adopted.state, adopted.generation, dict(adopted.adopted_values)])
         return status, adopted.state, details, query.target.authorization_scope, token
@@ -129,7 +174,16 @@ class DiagnosticService:
                         role=context.role_binding.role, scope=context.scope, observed_at=now)
         if result.failure:
             if result.failure.code == "capability_not_installed":
-                return CheckStatus.NOT_APPLICABLE, result.failure.code, {"package_selection": "absent"}, context.scope, "absent"
+                absent_details = {"package_selection": "absent"}
+                probe = self._capability_probes.get(query.extension_id)
+                if probe is not None:
+                    try:
+                        observed = probe(context, query)
+                    except Exception:
+                        observed = None
+                    if isinstance(observed, dict) and isinstance(observed.get("details"), dict):
+                        absent_details.update(observed["details"])
+                return CheckStatus.NOT_APPLICABLE, result.failure.code, absent_details, context.scope, fingerprint(absent_details)
             require(result)
         projection = result.unwrap()
         installation, role, settings = projection.installation, projection.role_selection, projection.settings
@@ -144,6 +198,26 @@ class DiagnosticService:
                 require(consent)
             details["consent"] = consent.failure.code if consent.failure else "active"
             details["consent_revision"] = consent.value.revision if consent.value else None
+        probe = self._capability_probes.get(query.extension_id)
+        if probe is not None:
+            try:
+                observed = probe(context, query)
+            except Exception:
+                observed = None
+            if isinstance(observed, dict):
+                status_map = {
+                    "pass": CheckStatus.PASS,
+                    "warn": CheckStatus.WARN,
+                    "fail": CheckStatus.FAIL,
+                    "unknown": CheckStatus.UNKNOWN,
+                    "not_applicable": CheckStatus.NOT_APPLICABLE,
+                }
+                extra = observed.get("details")
+                if isinstance(extra, dict):
+                    details.update(extra)
+                status = status_map.get(str(observed.get("status", "unknown")).lower(), CheckStatus.UNKNOWN)
+                code = str(observed.get("code") or "capability_runtime_observed")
+                return status, code, details, context.scope, fingerprint(details)
         return CheckStatus.UNKNOWN, "capability_runtime_unobserved", details, context.scope, fingerprint(details)
 
     def _storage(self, context: DiagnosticContext, query: DiagnosticQuery, now: datetime):

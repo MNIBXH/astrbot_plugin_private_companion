@@ -317,6 +317,9 @@ window.CompanionQuotaWorkbench = (() => {
       quota_per_unit: "",
       fiat_currency: "",
       fiat_per_base_unit: "",
+      conv_units_per_fiat: "",
+      conv_discount: "",
+      conv_touched: false,
       display_unit_mode: "native",
       interval_sec: 300,
       low_threshold: "",
@@ -470,10 +473,14 @@ window.CompanionQuotaWorkbench = (() => {
 
   /* ---------- Pure Markup Renderers (shared by live DOM patchers & string fallback) ---------- */
 
+  function balanceStations(data) {
+    return (data?.stations || []).filter(station => !station.key_check_only);
+  }
+
   function resolveEffectivePrimary(data) {
     const aw = data?.awareness || { mode: "primary", primary_station_id: "" };
     if (aw.mode !== "primary") return { station: null, explicit: false };
-    const enabled = (data?.stations || []).filter(s => s.enabled);
+    const enabled = balanceStations(data).filter(s => s.enabled);
     if (aw.primary_station_id) {
       const explicitMatch = enabled.find(s => s.id === aw.primary_station_id);
       if (explicitMatch) return { station: explicitMatch, explicit: true };
@@ -611,6 +618,18 @@ window.CompanionQuotaWorkbench = (() => {
     if (snap?.is_key_scoped || CAPPED_ONLY_ADAPTER_IDS.has(station?.adapter_id)) return "capped";
     if (snap && snap.total != null && Number(snap.total) > 0) return "capped";
     return "wallet";
+  }
+
+  function isKeyCheckDraft(q, draft) {
+    if (draft.adapter_id !== "siliconflow") return false;
+    const url = draft.source_mode === "astrbot_provider"
+      ? q.data?.astrbot_providers?.find(p => p.id === draft.astrbot_provider_id)?.api_origin
+      : draft.base_url;
+    try {
+      return new URL(url).hostname.replace(/\.$/, "") === "api.siliconflow.cn";
+    } catch {
+      return false;
+    }
   }
 
   function isWalletDraft(q, draft) {
@@ -818,6 +837,32 @@ window.CompanionQuotaWorkbench = (() => {
     return { text: `剩 ${days} 天`, cls: "", title: `到期时间：${dateTitle}` };
   }
 
+  function formatResetCountdown(iso) {
+    if (!iso || typeof iso !== "string") return null;
+    const ms = new Date(iso).getTime();
+    if (!Number.isFinite(ms)) return null;
+    const diffMs = ms - Date.now();
+    const dt = new Date(ms);
+    const dateTitle = `${dt.getFullYear()}-${String(dt.getMonth() + 1).padStart(2, "0")}-${String(dt.getDate()).padStart(2, "0")} ${String(dt.getHours()).padStart(2, "0")}:${String(dt.getMinutes()).padStart(2, "0")}`;
+    if (diffMs <= 0) {
+      return { text: "即将重置", compact: "即将重置", title: `预计重置时间：${dateTitle}` };
+    }
+    const totalMins = Math.max(1, Math.floor(diffMs / 60_000));
+    if (totalMins < 60) {
+      return { text: `${totalMins}分钟后重置`, compact: `${totalMins}分后重置`, title: `预计重置时间：${dateTitle}` };
+    }
+    const totalHours = Math.floor(totalMins / 60);
+    const remMins = totalMins % 60;
+    if (totalHours < 24) {
+      const text = remMins ? `${totalHours}小时${remMins}分后重置` : `${totalHours}小时后重置`;
+      return { text, compact: `${totalHours}小时后重置`, title: `预计重置时间：${dateTitle}` };
+    }
+    const days = Math.floor(totalHours / 24);
+    const remHours = totalHours % 24;
+    const text = remHours ? `${days}天${remHours}小时后重置` : `${days}天后重置`;
+    return { text, compact: `${days}天后重置`, title: `预计重置时间：${dateTitle}` };
+  }
+
   function formatSubscriptionItem(sub, snap, summary, currency) {
     const rate = Number(summary?.usd_cny_rate) || 7.2;
     const subDt = String(sub.display_type || sub.currency || snap?.display_type || "CREDIT").toUpperCase();
@@ -843,18 +888,55 @@ window.CompanionQuotaWorkbench = (() => {
           ? Math.max(0, Math.min(100, (rawRem / rawTotal) * 100))
           : null);
 
+    const inferredFiatRatio = (
+      subDt === "CREDIT"
+      && sub.fiat_total != null
+      && rawTotal != null
+      && rawTotal > 0
+    )
+      ? Number(sub.fiat_total) / rawTotal
+      : (
+          subDt === "CREDIT"
+          && sub.fiat_remaining != null
+          && rawRem != null
+          && rawRem > 0
+            ? Number(sub.fiat_remaining) / rawRem
+            : (
+                subDt === "CREDIT"
+                && snap?.remaining > 0
+                && snap?.fiat_remaining != null
+                  ? Number(snap.fiat_remaining) / Number(snap.remaining)
+                  : null
+              )
+        );
+
     const resolveMetric = (nativeVal, fiatVal) => {
       if (nativeVal == null && fiatVal == null) return "";
-      const baseFiat = fiatVal != null ? Number(fiatVal) : (subDt === "CNY" || subDt === "USD" ? Number(nativeVal) : null);
-      if (activeMode === "cny" && baseFiat != null && (fiatCur === "CNY" || fiatCur === "USD")) {
-        const v = convertFiatValue(baseFiat, fiatCur, "CNY", rate);
+      const derivedFiat = fiatVal != null
+        ? Number(fiatVal)
+        : (subDt === "CNY" || subDt === "USD"
+            ? Number(nativeVal)
+            : (nativeVal != null && inferredFiatRatio != null ? Number(nativeVal) * inferredFiatRatio : null));
+      if (activeMode === "cny" && derivedFiat != null && (fiatCur === "CNY" || fiatCur === "USD")) {
+        const v = convertFiatValue(derivedFiat, fiatCur, "CNY", rate);
         if (v != null) return formatMoneyText(v, "CNY", "¥");
       }
-      if (activeMode === "usd" && baseFiat != null && (fiatCur === "CNY" || fiatCur === "USD")) {
-        const v = convertFiatValue(baseFiat, fiatCur, "USD", rate);
+      if (activeMode === "usd" && derivedFiat != null && (fiatCur === "CNY" || fiatCur === "USD")) {
+        const v = convertFiatValue(derivedFiat, fiatCur, "USD", rate);
         if (v != null) return formatMoneyText(v, "USD", "$");
       }
       return formatMoneyText(nativeVal, subDt, subSym);
+    };
+
+    const resolveAltHint = (nativeVal, fiatVal) => {
+      if (subDt !== "CREDIT" || !(fiatCur === "CNY" || fiatCur === "USD")) return "";
+      const effFiat = fiatVal != null
+        ? Number(fiatVal)
+        : (nativeVal != null && inferredFiatRatio != null ? Number(nativeVal) * inferredFiatRatio : null);
+      if (effFiat == null) return "";
+      if (activeMode === "native") return `≈ ${formatMoneyText(effFiat, fiatCur, fiatSym)}`;
+      if (nativeVal != null) return formatMoneyText(nativeVal, "CREDIT", subSym);
+      return "";
     };
 
     const fiatUsed = sub.fiat_used != null
@@ -864,19 +946,71 @@ window.CompanionQuotaWorkbench = (() => {
     const remText = resolveMetric(rawRem, sub.fiat_remaining);
     const totalText = resolveMetric(rawTotal, sub.fiat_total);
     const usedText = resolveMetric(rawUsed, fiatUsed);
+    const altHint = resolveAltHint(rawRem, sub.fiat_remaining);
 
-    let altHint = "";
-    if (subDt === "CREDIT" && sub.fiat_remaining != null && (fiatCur === "CNY" || fiatCur === "USD")) {
-      if (activeMode === "native") {
-        altHint = `≈ ${formatMoneyText(sub.fiat_remaining, fiatCur, fiatSym)}`;
-      } else if (rawRem != null) {
-        altHint = formatMoneyText(rawRem, "CREDIT", subSym);
-      }
-    }
+    const rawWindows = Array.isArray(sub.windows) ? sub.windows : [];
+    const windows = rawWindows
+      .filter(win => win && typeof win === "object" && (win.total != null || win.remaining != null))
+      .map(win => {
+        const wTotal = win.total != null && Number.isFinite(Number(win.total)) ? Number(win.total) : null;
+        const wUsed = win.used != null && Number.isFinite(Number(win.used)) ? Number(win.used) : null;
+        let wRem = win.remaining != null && Number.isFinite(Number(win.remaining))
+          ? Number(win.remaining)
+          : (wTotal != null && wUsed != null ? Math.max(0, wTotal - wUsed) : null);
+        const wExhausted = Boolean(
+          win.exhausted === true
+          || (wTotal != null && wTotal > 0 && ((wRem != null && wRem <= 0) || (wUsed != null && wUsed >= wTotal)))
+        );
+        if (wExhausted && wTotal != null && wTotal > 0) wRem = 0;
+
+        const wPctRaw = win.remaining_percent != null ? win.remaining_percent : win.percent;
+        const wPct = wExhausted
+          ? 0
+          : (wPctRaw != null && Number.isFinite(Number(wPctRaw))
+              ? Math.max(0, Math.min(100, Number(wPctRaw)))
+              : (wRem != null && wTotal != null && wTotal > 0 ? Math.max(0, Math.min(100, (wRem / wTotal) * 100)) : null));
+        const wUsedPct = wExhausted
+          ? 100
+          : (win.used_percent != null && Number.isFinite(Number(win.used_percent))
+              ? Math.max(0, Math.min(100, Number(win.used_percent)))
+              : (wPct != null ? Math.max(0, Math.min(100, 100 - wPct)) : null));
+
+        const wFiatUsed = win.fiat_used != null
+          ? Number(win.fiat_used)
+          : (win.fiat_total != null && win.fiat_remaining != null ? Math.max(0, Number(win.fiat_total) - Number(win.fiat_remaining)) : null);
+        const wBarCls = wExhausted
+          ? "is-exhausted"
+          : (wPct != null && wPct <= 10 ? "is-critical" : (wPct != null && wPct <= 25 ? "is-low" : ""));
+
+        return {
+          label: String(win.label || win.name || "周期额度").trim() || "周期额度",
+          pct: wPct,
+          usedPct: wUsedPct,
+          exhausted: wExhausted,
+          barCls: wBarCls,
+          remText: resolveMetric(wRem, win.fiat_remaining),
+          totalText: resolveMetric(wTotal, win.fiat_total),
+          usedText: resolveMetric(wUsed, wFiatUsed),
+          altHint: wExhausted
+            ? resolveAltHint(wUsed != null ? wUsed : wTotal, wFiatUsed != null ? wFiatUsed : win.fiat_total)
+            : resolveAltHint(wRem, win.fiat_remaining),
+          reset: formatResetCountdown(win.reset_at),
+        };
+      });
 
     const status = String(sub.status || "").toLowerCase();
+    const totalExhausted = Boolean(
+      status === "exhausted"
+      || (rawRem != null && rawRem <= 0 && (rawTotal == null || rawTotal > 0))
+    );
+    const windowExhausted = Boolean(
+      sub.window_exhausted === true
+      || status === "window_exhausted"
+      || windows.some(w => w.exhausted)
+    );
+
     let barCls = "";
-    if (status === "exhausted" || status === "expired" || status === "critical" || (pct != null && pct <= 5)) {
+    if (totalExhausted || status === "expired" || status === "critical" || (pct != null && pct <= 5)) {
       barCls = "is-critical";
     } else if (status === "low" || (pct != null && pct <= 20)) {
       barCls = "is-low";
@@ -887,6 +1021,10 @@ window.CompanionQuotaWorkbench = (() => {
       name: String(sub.name || sub.title || "订阅套餐").trim() || "订阅套餐",
       pct,
       barCls,
+      status,
+      totalExhausted,
+      windowExhausted,
+      windows,
       remText,
       totalText,
       usedText,
@@ -930,6 +1068,32 @@ window.CompanionQuotaWorkbench = (() => {
     const activeMode = currency?.activeUnit || "native";
     const targetFiat = activeMode === "native" ? "" : activeMode.toUpperCase();
 
+    const itemViews = subs.map(item => formatSubscriptionItem(item, snap, summary, currency));
+    const exhaustedWindowEntries = [];
+    let exhaustedPlanOnlyCount = 0;
+    for (const view of itemViews) {
+      const exWin = view.windows.find(w => w.exhausted);
+      if (exWin) {
+        exhaustedWindowEntries.push({
+          planName: view.name,
+          windowLabel: exWin.label,
+          reset: exWin.reset,
+        });
+      } else if (view.windowExhausted) {
+        exhaustedWindowEntries.push({
+          planName: view.name,
+          windowLabel: "周期额度",
+          reset: null,
+        });
+      } else if (view.totalExhausted) {
+        exhaustedPlanOnlyCount += 1;
+      }
+    }
+    const alertBadge = exhaustedWindowEntries.length > 0
+      ? `${exhaustedWindowEntries.length} 项周期已用尽`
+      : (exhaustedPlanOnlyCount > 0 ? `${exhaustedPlanOnlyCount} 项套餐已用尽` : "");
+    const hasWindowAlert = Boolean(alertBadge);
+
     const metas = subs.map(item => {
       const dt = String(item.display_type || item.currency || snap?.display_type || "CREDIT").toUpperCase();
       const sym = item.symbol || (dt === snap?.display_type ? snap?.symbol : "") || (dt === "CNY" ? "¥" : dt === "USD" ? "$" : "");
@@ -969,6 +1133,9 @@ window.CompanionQuotaWorkbench = (() => {
         barCls: earliestExpiry?.cls === "is-risk" ? "is-critical" : earliestExpiry?.cls === "is-warn" ? "is-low" : "",
         earliestExpiry,
         countBadge,
+        alertBadge,
+        hasWindowAlert,
+        itemViews,
         sublineParts: earliestExpiry ? [{ text: earliestExpiry.text, cls: earliestExpiry.cls }] : [],
       };
     }
@@ -1075,6 +1242,30 @@ window.CompanionQuotaWorkbench = (() => {
     if (earliestExpiry) {
       sublineParts.push({ text: earliestExpiry.text, cls: earliestExpiry.cls });
     }
+    if (exhaustedWindowEntries.length > 0) {
+      const firstEx = exhaustedWindowEntries[0];
+      const prefix = firstEx.planName && firstEx.planName !== "订阅套餐" ? `${firstEx.planName} ` : "";
+      const alertLine = firstEx.reset
+        ? `${prefix}${firstEx.windowLabel} ${firstEx.reset.compact}`
+        : `${prefix}${firstEx.windowLabel}已用尽`;
+      sublineParts.push({ text: alertLine, cls: "is-risk" });
+    } else if (subs.length === 1 && itemViews[0]?.windows?.length > 0) {
+      const w0 = itemViews[0].windows[0];
+      if (w0.remText) {
+        sublineParts.push({
+          text: `${w0.label} 剩 ${w0.remText}${w0.totalText ? ` / ${w0.totalText}` : ""}`,
+          cls: w0.barCls === "is-critical" ? "is-risk" : (w0.barCls === "is-low" ? "is-warn" : ""),
+        });
+      }
+    }
+
+    if (snap?.subscriptions_stale) {
+      sublineParts.push({
+        text: "沿用上次缓存（订阅暂未刷新）",
+        cls: "is-warn",
+        stale: true,
+      });
+    }
 
     return {
       mainText,
@@ -1082,6 +1273,9 @@ window.CompanionQuotaWorkbench = (() => {
       barCls,
       earliestExpiry,
       countBadge,
+      alertBadge,
+      hasWindowAlert,
+      itemViews,
       sublineParts,
     };
   }
@@ -1144,7 +1338,9 @@ window.CompanionQuotaWorkbench = (() => {
     };
     const aw = data.awareness || { mode: "primary", primary_station_id: "", target_currency: "" };
     const stations = data.stations || [];
-    const participatingCount = stations.filter(s => s.enabled && s.participate_in_awareness).length;
+    const participatingCount = balanceStations(data).filter(s => s.enabled && s.participate_in_awareness).length;
+    const noBalance = stations.some(s => s.enabled && s.key_check_only)
+      && !summary.cny_station_count && !summary.usd_station_count && !summary.non_fiat_station_count;
     const usageValues = Object.values(data.provider_usage || {});
     const totalCalls = usageValues.reduce((acc, row) => acc + (Number(row?.calls) || 0), 0);
     const totalTokens = usageValues.reduce((acc, row) => acc + (Number(row?.total_tokens) || 0), 0);
@@ -1175,12 +1371,12 @@ window.CompanionQuotaWorkbench = (() => {
       fiatParts.push(`另含 ${summary.non_fiat_station_count} 站非现金积分${inclNote}`);
     }
     const rateNote = `汇率 1 USD ≈ ¥${fxRate.toFixed(2)}`;
-    const totalMoney = formatMoney(heroFiatRem, heroCur, heroSym);
+    const totalMoney = noBalance ? { unit: "", num: "—" } : formatMoney(heroFiatRem, heroCur, heroSym);
     const altHeroCur = heroCur === "CNY" ? "USD" : "CNY";
     const altHeroSym = altHeroCur === "USD" ? "$" : "¥";
     const altHeroVal = convertHero(summary.fiat_remaining);
     const altHeroConverted = (currencyHelper()?.convertFiat || convertFiatFallback)(altHeroVal, heroCur, altHeroCur, fxRate);
-    const heroSubline = altHeroConverted != null && Number.isFinite(altHeroConverted)
+    const heroSubline = !noBalance && altHeroConverted != null && Number.isFinite(altHeroConverted)
       ? `≈ ${altHeroSym}${altHeroConverted.toLocaleString("zh-CN", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`
       : "";
 
@@ -1261,7 +1457,7 @@ window.CompanionQuotaWorkbench = (() => {
   function renderAwarenessPanel(ctx) {
     const q = ctx.q;
     const draft = q.awarenessDraft || { mode: "primary", primary_station_id: "", target_currency: "", participating_station_ids: [] };
-    const stations = q.data?.stations || [];
+    const stations = balanceStations(q.data);
     const selectedSet = new Set(draft.participating_station_ids || []);
     return `
       <section class="qw-awareness-panel" aria-label="陪伴余额感知联动策略">
@@ -1332,6 +1528,7 @@ window.CompanionQuotaWorkbench = (() => {
 
   function renderRepairButton(station, snap) {
     if (!snap || snap.ok || !station.enabled) return "";
+    if (station.adapter_id === "siliconflow" && station.source_mode === "astrbot_provider") return "";
     if (snap.error_code === "requires_user_id") {
       return `<button type="button" class="qw-btn small primary" data-qw-repair="uid" data-qw-station="${esc(station.id)}">一键补充用户 ID</button>`;
     }
@@ -1386,7 +1583,7 @@ window.CompanionQuotaWorkbench = (() => {
     const effPrimary = resolveEffectivePrimary(data);
     const isEffectivePrimary = effPrimary.station?.id === station.id;
     const isExplicitPrimary = isEffectivePrimary && effPrimary.explicit;
-    const showSetPrimary = station.enabled && !isLegacyProjected && !(aw.mode === "primary" && isExplicitPrimary);
+    const showSetPrimary = station.enabled && !station.key_check_only && !isLegacyProjected && !(aw.mode === "primary" && isExplicitPrimary);
 
     const avatar = avatarMarkupFor(station, snap);
     const avatarCls = `qw-avatar${avatar.hasLogo ? " has-logo" : ""}${avatar.isBrand ? " is-brand" : ""}`;
@@ -1485,7 +1682,7 @@ window.CompanionQuotaWorkbench = (() => {
         balanceHtml = `
           <div class="qw-balance-block">
             <div class="qw-balance-row">
-              <span class="qw-balance-value">不限额</span>
+              <span class="qw-balance-value">${station.key_check_only ? "密钥可用" : "不限额"}</span>
               ${usedStr ? `<span class="qw-balance-conv qw-num">已用 ${esc(usedStr)}</span>` : ""}
             </div>
             ${snap.extra ? `<div class="qw-extra-line">${esc(snap.extra)}</div>` : ""}
@@ -1501,7 +1698,7 @@ window.CompanionQuotaWorkbench = (() => {
     }
 
     const subs = Array.isArray(snap?.subscriptions)
-      ? snap.subscriptions.filter(item => item && (item.remaining != null || item.total != null))
+      ? snap.subscriptions.filter(item => item && (item.remaining != null || item.total != null || (Array.isArray(item.windows) && item.windows.length > 0)))
       : [];
     let subscriptionHtml = "";
     if (subs.length) {
@@ -1509,21 +1706,93 @@ window.CompanionQuotaWorkbench = (() => {
       const subSummary = formatSubscriptionSummary(subs, snap, summary, cur);
       const isExpanded = Boolean(q.expandedSubsIds?.has?.(station.id));
       const drawerId = `qw-subs-drawer-${String(station.id).replace(/[^a-zA-Z0-9_-]/g, "_")}`;
-      const itemsHtml = subs.map(item => {
-        const view = formatSubscriptionItem(item, snap, summary, cur);
-        const pctLabel = view.pct != null ? `剩 ${view.pct.toFixed(1)}%` : "";
+      const itemsHtml = subSummary.itemViews.map(view => {
+        if (view.windows.length > 0) {
+          const planAlertCls = view.windowExhausted || view.totalExhausted ? " is-alert" : "";
+          const windowsHtml = view.windows.map(win => `
+            <div class="qw-sub-window${win.exhausted ? " is-exhausted" : ""}" data-qw-sub-window>
+              <div class="qw-sub-window-head">
+                <span class="qw-sub-window-label-group">
+                  <span class="qw-sub-window-label">${esc(win.label)}</span>
+                  ${win.exhausted ? `<span class="qw-sub-exhausted-pill is-compact" data-qw-sub-exhausted>已用尽</span>` : ""}
+                </span>
+                <span class="qw-sub-window-meta qw-num">
+                  ${win.exhausted
+                    ? `<span class="qw-sub-pct is-critical">已用 100%</span>`
+                    : (win.pct != null ? `<span class="qw-sub-pct ${win.barCls}">剩 ${win.pct.toFixed(1)}%</span>` : "")}
+                  ${win.reset ? `<span class="qw-sub-reset${win.exhausted ? " is-risk" : ""}" title="${esc(win.reset.title)}">⏱ ${esc(win.reset.text)}</span>` : ""}
+                </span>
+              </div>
+              ${win.pct != null || win.exhausted ? `
+                <div class="qw-sub-bar-track${win.exhausted ? " is-exhausted" : ""}" role="progressbar" aria-label="${esc(view.name)} ${esc(win.label)}${win.exhausted ? " 已用尽" : " 剩余额度比例"}" aria-valuenow="${win.exhausted ? "0" : win.pct.toFixed(0)}" aria-valuemin="0" aria-valuemax="100">
+                  <div class="qw-sub-bar-fill ${win.exhausted ? "is-exhausted" : win.barCls}" style="width:${win.exhausted ? "100" : win.pct.toFixed(1)}%"></div>
+                </div>
+              ` : ""}
+              <div class="qw-sub-item-foot qw-num">
+                ${win.exhausted
+                  ? `<span>已用 ${esc(win.usedText || win.totalText)}${win.totalText ? ` / ${esc(win.totalText)}` : ""}${win.altHint ? ` · ${esc(win.altHint)}` : ""}</span><span>等待周期重置</span>`
+                  : `<span>${win.remText ? `剩余 ${esc(win.remText)}` : ""}${win.totalText ? ` / ${esc(win.totalText)}` : ""}${win.altHint ? ` · ${esc(win.altHint)}` : ""}</span>${win.usedText ? `<span>已用 ${esc(win.usedText)}</span>` : ""}`}
+              </div>
+            </div>
+          `).join("");
+
+          const totalSectionHtml = view.remText || view.totalText
+            ? `
+              <div class="qw-sub-total-section" data-qw-sub-total>
+                <div class="qw-sub-total-head">
+                  <span class="qw-sub-total-label">总额度</span>
+                  ${view.totalExhausted
+                    ? `<span class="qw-sub-pct qw-num is-critical">已用尽</span>`
+                    : (view.pct != null ? `<span class="qw-sub-pct qw-num ${view.barCls}">剩 ${view.pct.toFixed(1)}%</span>` : "")}
+                </div>
+                ${view.pct != null || view.totalExhausted ? `
+                  <div class="qw-sub-bar-track is-secondary${view.totalExhausted ? " is-exhausted" : ""}" role="progressbar" aria-label="${esc(view.name)} 总额度剩余比例" aria-valuenow="${view.totalExhausted ? "0" : view.pct.toFixed(0)}" aria-valuemin="0" aria-valuemax="100">
+                    <div class="qw-sub-bar-fill ${view.totalExhausted ? "is-exhausted" : view.barCls}" style="width:${view.totalExhausted ? "100" : view.pct.toFixed(1)}%"></div>
+                  </div>
+                ` : ""}
+                <div class="qw-sub-item-foot qw-num">
+                  <span>${view.remText ? `剩余 ${esc(view.remText)}` : ""}${view.totalText ? ` / ${esc(view.totalText)}` : ""}${view.altHint ? ` · ${esc(view.altHint)}` : ""}</span>
+                  ${view.usedText ? `<span>已用 ${esc(view.usedText)}</span>` : ""}
+                </div>
+              </div>
+            `
+            : "";
+
+          return `
+            <div class="qw-sub-item has-windows${planAlertCls}" data-qw-sub-item>
+              <div class="qw-sub-item-head">
+                <span class="qw-sub-item-title-group">
+                  <span class="qw-sub-item-name" title="${esc(view.name)}">${esc(view.name)}</span>
+                  ${view.totalExhausted
+                    ? `<span class="qw-sub-exhausted-pill" data-qw-sub-exhausted>总额已用尽</span>`
+                    : (view.windowExhausted ? `<span class="qw-sub-exhausted-pill">暂不可用</span>` : "")}
+                </span>
+                <span class="qw-sub-item-tags">
+                  ${view.expiry ? `<span class="qw-sub-expiry ${view.expiry.cls}" title="${esc(view.expiry.title)}">${esc(view.expiry.text)}</span>` : ""}
+                </span>
+              </div>
+              <div class="qw-sub-windows" data-qw-sub-windows>${windowsHtml}</div>
+              ${totalSectionHtml}
+            </div>
+          `;
+        }
+
+        const pctLabel = view.totalExhausted ? "" : (view.pct != null ? `剩 ${view.pct.toFixed(1)}%` : "");
         return `
-          <div class="qw-sub-item" data-qw-sub-item>
+          <div class="qw-sub-item${view.totalExhausted ? " is-alert" : ""}" data-qw-sub-item>
             <div class="qw-sub-item-head">
-              <span class="qw-sub-item-name" title="${esc(view.name)}">${esc(view.name)}</span>
+              <span class="qw-sub-item-title-group">
+                <span class="qw-sub-item-name" title="${esc(view.name)}">${esc(view.name)}</span>
+                ${view.totalExhausted ? `<span class="qw-sub-exhausted-pill is-compact" data-qw-sub-exhausted>已用尽</span>` : ""}
+              </span>
               <span class="qw-sub-item-tags">
                 ${view.expiry ? `<span class="qw-sub-expiry ${view.expiry.cls}" title="${esc(view.expiry.title)}">${esc(view.expiry.text)}</span>` : ""}
                 ${pctLabel ? `<span class="qw-sub-pct qw-num ${view.barCls}">${esc(pctLabel)}</span>` : ""}
               </span>
             </div>
-            ${view.pct != null ? `
-              <div class="qw-sub-bar-track" role="progressbar" aria-label="${esc(view.name)} 剩余额度比例" aria-valuenow="${view.pct.toFixed(0)}" aria-valuemin="0" aria-valuemax="100">
-                <div class="qw-sub-bar-fill ${view.barCls}" style="width:${view.pct.toFixed(1)}%"></div>
+            ${view.pct != null || view.totalExhausted ? `
+              <div class="qw-sub-bar-track${view.totalExhausted ? " is-exhausted" : ""}" role="progressbar" aria-label="${esc(view.name)} 剩余额度比例" aria-valuenow="${view.totalExhausted ? "0" : view.pct.toFixed(0)}" aria-valuemin="0" aria-valuemax="100">
+                <div class="qw-sub-bar-fill ${view.totalExhausted ? "is-exhausted" : view.barCls}" style="width:${view.totalExhausted ? "100" : view.pct.toFixed(1)}%"></div>
               </div>
             ` : ""}
             <div class="qw-sub-item-foot qw-num">
@@ -1536,17 +1805,22 @@ window.CompanionQuotaWorkbench = (() => {
 
       const summaryMetaHtml = subSummary.sublineParts.length
         ? `<span class="qw-subs-summary-meta qw-num">${subSummary.sublineParts.map(part =>
-            `<span${part.cls ? ` class="${part.cls}"` : ""}>${esc(part.text)}</span>`
+            `<span${part.cls ? ` class="${part.cls}"` : ""}${part.stale ? " data-qw-subs-stale" : ""}>${esc(part.text)}</span>`
           ).join('<span class="qw-subs-dot" aria-hidden="true">·</span>')}</span>`
         : "";
+      const subsBaseTitle = subNames ? `活跃订阅套餐：${subNames}` : "站点活跃订阅套餐余量";
+      const subsTitle = snap?.subscriptions_stale && snap?.subscriptions_error
+        ? `${subsBaseTitle}（${snap.subscriptions_error}）`
+        : subsBaseTitle;
 
       subscriptionHtml = `
-        <div class="qw-sub-strip qw-subs-panel${isExpanded ? " is-expanded" : ""}" data-qw-subscriptions="${esc(station.id)}" title="${esc(subNames ? "活跃订阅套餐：" + subNames : "站点活跃订阅套餐余量")}">
+        <div class="qw-sub-strip qw-subs-panel${isExpanded ? " is-expanded" : ""}${subSummary.hasWindowAlert ? " has-window-alert" : ""}" data-qw-subscriptions="${esc(station.id)}" title="${esc(subsTitle)}">
           <button type="button" class="qw-subs-head qw-subs-summary-btn" data-qw-subs-toggle="${esc(station.id)}" aria-expanded="${isExpanded}" aria-controls="${esc(drawerId)}">
             <span class="qw-subs-head-top">
               <span class="qw-subs-head-left">
                 <span class="qw-sub-label">订阅余量</span>
                 <span class="qw-sub-count-pill">${esc(subSummary.countBadge)}</span>
+                ${subSummary.alertBadge ? `<span class="qw-sub-alert-pill" data-qw-subs-alert>${esc(subSummary.alertBadge)}</span>` : ""}
               </span>
               <span class="qw-subs-head-right">
                 <strong class="qw-num">${esc(subSummary.mainText)}</strong>
@@ -1568,6 +1842,8 @@ window.CompanionQuotaWorkbench = (() => {
           </div>
         </div>
       `;
+    } else if (snap?.ok && snap?.subscriptions_stale && snap?.subscriptions_error) {
+      subscriptionHtml = `<div class="qw-extra-line" data-qw-subs-stale-empty>${esc(snap.subscriptions_error)}，稍后自动重试</div>`;
     }
 
     const lastCostVal = snap && views && (snap.last_used_cost != null || snap.fiat_last_used_cost != null)
@@ -1617,7 +1893,7 @@ window.CompanionQuotaWorkbench = (() => {
             ${isLegacyProjected ? `<span class="qw-pill warn">旧版投影</span>` : ""}
             ${snap?.group_name ? `<span class="qw-pill accent">${esc(snap.group_name)}</span>` : ""}
             ${snap?.is_key_scoped ? `<span class="qw-pill warn">单 Key 限额</span>` : ""}
-            ${station.participate_in_awareness ? `<span class="qw-pill ok">余额感知</span>` : ""}
+            ${!station.key_check_only && station.participate_in_awareness ? `<span class="qw-pill ok">余额感知</span>` : ""}
           </div>
         </div>
         <span class="qw-status-pill ${hMeta.cls}">${esc(hMeta.label)}</span>
@@ -1633,7 +1909,7 @@ window.CompanionQuotaWorkbench = (() => {
         <span class="qw-foot-meta qw-num">${snap?.checked_at ? `${esc(formatShortTime(snap.checked_at))}${snap.latency_ms ? ` · ${snap.latency_ms} ms` : ""}` : "未检查"}</span>
         <div class="qw-foot-actions">
           ${showSetPrimary ? `<button type="button" class="qw-btn small soft" data-qw-set-primary="${esc(station.id)}" ${q.awarenessSaving ? "disabled" : ""}>设为主站</button>` : ""}
-          <button type="button" class="qw-btn small" data-qw-refresh-one="${esc(station.id)}" ${isRefreshing || !station.enabled ? "disabled" : ""}>${isRefreshing ? "刷新中…" : "刷新"}</button>
+          <button type="button" class="qw-btn small" data-qw-refresh-one="${esc(station.id)}" ${isRefreshing || !station.enabled ? "disabled" : ""}>${isRefreshing ? "刷新中…" : station.key_check_only ? "重新验证" : "刷新"}</button>
           <button type="button" class="qw-btn small" data-qw-edit="${esc(station.id)}">${isLegacyProjected ? "编辑并迁移" : "编辑"}</button>
           ${isLegacyProjected
             ? ""
@@ -1686,7 +1962,7 @@ window.CompanionQuotaWorkbench = (() => {
                 </button>
               `).join("")}
             </div>
-          ` : `<div class="qw-notice"><span>当前未发现可用的 AstrBot 聊天供应商，请切到「手动填写站点地址」。</span></div>`}
+          ` : `<div class="qw-notice"><span>当前未发现可用的 AstrBot 供应商，请切到「手动填写站点地址」。</span></div>`}
         </div>
       `;
     }
@@ -1807,13 +2083,13 @@ window.CompanionQuotaWorkbench = (() => {
   function renderTestResultMarkup(w, { fresh = false } = {}) {
     if (!w) return "";
     if (w.testing) {
-      return `<div class="qw-notice" role="status" aria-live="polite"><span>正在测试站点连通性与读取余额…</span></div>`;
+      return `<div class="qw-notice" role="status" aria-live="polite"><span>正在测试站点连通性…</span></div>`;
     }
     const snap = w.testResult;
     if (!snap) return "";
     const freshCls = fresh ? " is-fresh" : "";
     if (snap.ok) {
-      let previewAmount = "不限额";
+      let previewAmount = w.draft.adapter_id === "siliconflow" ? "密钥可用" : "不限额";
       if (snap.remaining != null) {
         const m = formatMoney(snap.remaining, snap.display_type, snap.symbol);
         previewAmount = m.unit === "¥" || m.unit === "$" ? m.unit + m.num : `${m.num} ${m.unit}`.trim();
@@ -1855,6 +2131,400 @@ window.CompanionQuotaWorkbench = (() => {
     `;
   }
 
+  const PROTOCOL_OVERRIDE_FIELD_NAMES = new Set(["display_type", "quota_per_unit"]);
+
+  function formatCompactRateNum(value) {
+    const n = Number(value);
+    if (!Number.isFinite(n) || n <= 0) return "";
+    if (Math.abs(n - Math.round(n)) < 1e-6) return String(Math.round(n));
+    return String(Number(n.toFixed(4)));
+  }
+
+  function formatDiscountZh(disc) {
+    const n = Number(disc);
+    if (!Number.isFinite(n) || n <= 0) return "";
+    if (n > 0 && n < 1) {
+      const zhe = Number((n * 10).toFixed(2));
+      return `${zhe} 折`;
+    }
+    return `×${formatCompactRateNum(n)}`;
+  }
+
+  function isNewApiAdapterId(adapterId) {
+    return adapterId === "newapi" || adapterId === "newapi_user_id";
+  }
+
+  function resolveStationAutoMeta(ctx, draft) {
+    const q = ctx.q;
+    const w = q.wizard;
+    const testSnap = w?.testResult?.ok ? w.testResult : null;
+    const cachedSnap = draft?.id ? (q.data?.snapshots?.[draft.id] || null) : null;
+    const snap = testSnap || (cachedSnap?.ok ? cachedSnap : null);
+    const det = w?.detectResult?.ok ? w.detectResult : null;
+    const fxRate = Number(q.data?.summary?.usd_cny_rate) || 7.2;
+
+    const autoDisplayType = String(snap?.display_type || det?.display_type || "").trim().toUpperCase();
+    const overrideDisplayType = String(draft?.display_type || "").trim().toUpperCase();
+    const effectiveDisplayType = overrideDisplayType || autoDisplayType;
+
+    const rawSym = snap?.symbol || det?.symbol || "";
+    const symbol = effectiveDisplayType === "CNY"
+      ? "¥"
+      : (effectiveDisplayType === "USD"
+          ? "$"
+          : (effectiveDisplayType === "TOKENS" ? "tokens" : (rawSym || "")));
+    const unitLabel = symbol || (effectiveDisplayType === "CREDIT" ? "站内单位" : "站内单位");
+
+    const customRateRaw = snap?.custom_exchange_rate ?? det?.custom_exchange_rate ?? null;
+    const customRate = customRateRaw != null && Number.isFinite(Number(customRateRaw)) && Number(customRateRaw) > 0
+      ? Number(customRateRaw)
+      : null;
+
+    const sitePriceRaw = snap?.site_recharge_price ?? det?.site_price ?? null;
+    const sitePrice = sitePriceRaw != null && Number.isFinite(Number(sitePriceRaw)) && Number(sitePriceRaw) > 0
+      ? Number(sitePriceRaw)
+      : null;
+
+    const perUnitRaw = Number(draft?.quota_per_unit) > 0
+      ? Number(draft.quota_per_unit)
+      : (Number(snap?.quota_per_unit) > 0 ? Number(snap.quota_per_unit) : (Number(det?.quota_per_unit) > 0 ? Number(det.quota_per_unit) : 500000));
+
+    const autoInferredFiat = autoDisplayType === "CNY" || autoDisplayType === "USD"
+      ? autoDisplayType
+      : String(snap?.inferred_fiat_currency || snap?.fiat_currency || "").trim().toUpperCase();
+    const validAutoFiat = autoInferredFiat === "CNY" || autoInferredFiat === "USD" ? autoInferredFiat : "";
+    const overrideFiat = String(draft?.fiat_currency || "").trim().toUpperCase();
+    const effectiveFiatCur = (overrideFiat === "CNY" || overrideFiat === "USD")
+      ? overrideFiat
+      : (validAutoFiat || "CNY");
+
+    let autoUnitsPerCny = null;
+    if (effectiveDisplayType === "CREDIT" && customRate && sitePrice && (validAutoFiat === "CNY" || (!validAutoFiat && sitePrice < 4.5))) {
+      autoUnitsPerCny = customRate / sitePrice;
+    }
+    const autoUnitsPerFiat = effectiveFiatCur === "CNY" ? autoUnitsPerCny : null;
+
+    const balanceNative = snap?.ok && snap?.remaining != null && Number.isFinite(Number(snap.remaining))
+      ? Number(snap.remaining)
+      : null;
+    const hasAuto = Boolean(autoDisplayType);
+    const hasProtocolOverride = Boolean(overrideDisplayType || (String(draft?.quota_per_unit ?? "").trim() && Number(draft.quota_per_unit) > 0));
+    const hasConvOverride = Boolean(
+      overrideFiat
+      || String(draft?.fiat_per_base_unit ?? "").trim()
+      || String(draft?.conv_units_per_fiat ?? "").trim()
+      || String(draft?.conv_discount ?? "").trim()
+    );
+
+    let summaryLine = "尚未读取站点币种 · 保存或点「测试连通性」后将自动识别";
+    if (effectiveDisplayType === "CNY") {
+      summaryLine = overrideDisplayType
+        ? "已手动覆写为 人民币 (¥) 计价"
+        : "已自动识别：站内直接以 人民币 (¥) 计价 · 默认无需换算";
+    } else if (effectiveDisplayType === "USD") {
+      summaryLine = overrideDisplayType
+        ? "已手动覆写为 美元 ($) 计价"
+        : "已自动识别：站内直接以 美元 ($) 计价 · 默认无需换算";
+    } else if (effectiveDisplayType === "TOKENS") {
+      summaryLine = overrideDisplayType
+        ? "已手动覆写为 原始 Token 计价"
+        : "已自动识别：站内按 原始 Token 计价";
+    } else if (effectiveDisplayType === "CREDIT") {
+      const symText = symbol || "自定义单位";
+      if (autoUnitsPerCny != null && autoUnitsPerCny > 0) {
+        const rateTxt = formatCompactRateNum(autoUnitsPerCny);
+        summaryLine = `已自动识别：站内单位 ${symText} · 默认 ${rateTxt} ${symText} = ¥1`;
+      } else {
+        summaryLine = `已自动识别：站内单位 ${symText} · 可在下方设置法币折算比例`;
+      }
+    }
+
+    return {
+      hasAuto,
+      autoDisplayType,
+      effectiveDisplayType,
+      symbol,
+      unitLabel,
+      customRate,
+      sitePrice,
+      perUnit: perUnitRaw,
+      autoInferredFiat: validAutoFiat,
+      effectiveFiatCur,
+      autoUnitsPerCny,
+      autoUnitsPerFiat,
+      balanceNative,
+      fxRate,
+      hasProtocolOverride,
+      hasConvOverride,
+      summaryLine,
+    };
+  }
+
+  function conversionUnitsPlaceholder(meta) {
+    if (meta.autoUnitsPerFiat != null) {
+      return `留空自动（默认 ${formatCompactRateNum(meta.autoUnitsPerFiat)}）`;
+    }
+    const fiatSym = meta.effectiveFiatCur === "USD" ? "$" : "¥";
+    return meta.effectiveFiatCur === "USD"
+      ? `请填写（例：10 表示 10 单位 = ${fiatSym}1）`
+      : `留空自动（例：10 表示 10 单位 = ${fiatSym}1）`;
+  }
+
+  function initConversionInputsFromDraft(ctx, draft) {
+    if (!draft || !isNewApiAdapterId(draft.adapter_id)) return;
+    const rawPbu = String(draft.fiat_per_base_unit ?? "").trim();
+    if (!rawPbu) {
+      draft.conv_units_per_fiat = "";
+      draft.conv_discount = "";
+      draft.conv_touched = false;
+      return;
+    }
+    const pbu = Number(rawPbu);
+    if (!Number.isFinite(pbu) || pbu <= 0) {
+      draft.conv_units_per_fiat = "";
+      draft.conv_discount = "";
+      draft.conv_touched = false;
+      return;
+    }
+    const meta = resolveStationAutoMeta(ctx, draft);
+    if (meta.customRate && meta.sitePrice && meta.autoInferredFiat === "CNY") {
+      const ratio = pbu / meta.sitePrice;
+      if (ratio >= 0.45 && ratio < 1 && Math.abs(ratio * 100 - Math.round(ratio * 100)) < 1e-3) {
+        draft.conv_units_per_fiat = "";
+        draft.conv_discount = formatCompactRateNum(ratio);
+      } else {
+        draft.conv_units_per_fiat = formatCompactRateNum(meta.customRate / pbu);
+        draft.conv_discount = "";
+      }
+    } else if (meta.customRate) {
+      draft.conv_units_per_fiat = formatCompactRateNum(meta.customRate / pbu);
+      draft.conv_discount = "";
+    } else if (pbu >= 0.45 && pbu < 1) {
+      draft.conv_units_per_fiat = "";
+      draft.conv_discount = formatCompactRateNum(pbu);
+    } else {
+      draft.conv_units_per_fiat = formatCompactRateNum(1 / pbu);
+      draft.conv_discount = "";
+    }
+    draft.conv_touched = false;
+  }
+
+  function recomputeFiatPerBaseUnit(ctx) {
+    const w = ctx.q.wizard;
+    if (!w) return;
+    const d = w.draft;
+    const unitsRaw = String(d.conv_units_per_fiat ?? "").trim();
+    const discRaw = String(d.conv_discount ?? "").trim();
+    if (!unitsRaw && !discRaw) {
+      d.fiat_per_base_unit = "";
+      return;
+    }
+    const unitsNum = unitsRaw ? Number(unitsRaw) : null;
+    const discNum = discRaw ? Number(discRaw) : null;
+    if ((unitsRaw && (!Number.isFinite(unitsNum) || unitsNum <= 0))
+      || (discRaw && (!Number.isFinite(discNum) || discNum <= 0))) {
+      return;
+    }
+    const meta = resolveStationAutoMeta(ctx, d);
+    const cRate = meta.customRate || 1;
+    const baseUnits = unitsNum != null ? unitsNum : (meta.autoUnitsPerFiat || cRate);
+    const mult = discNum != null ? discNum : 1;
+    const pbu = (cRate / baseUnits) * mult;
+    if (Number.isFinite(pbu) && pbu > 0) {
+      d.fiat_per_base_unit = String(Number(pbu.toFixed(6)));
+    }
+  }
+
+  function renderConversionSummaryMarkup(ctx, d) {
+    const meta = resolveStationAutoMeta(ctx, d);
+    const canReset = meta.hasConvOverride || meta.hasProtocolOverride;
+    const facts = [];
+    if (meta.balanceNative != null) {
+      const balTxt = formatMoneyText(meta.balanceNative, meta.effectiveDisplayType || "CREDIT", meta.symbol);
+      facts.push(`当前站内余额 ${balTxt}`);
+    }
+    if (meta.hasAuto && meta.perUnit > 0 && meta.effectiveDisplayType !== "TOKENS") {
+      facts.push(`除数 ${Math.round(meta.perUnit).toLocaleString("zh-CN")}`);
+    }
+    if (meta.hasProtocolOverride) {
+      facts.push("已启用底层覆写");
+    }
+    return `
+      <div class="qw-conv-summary-top">
+        <div class="qw-conv-summary-copy">
+          <span class="qw-pill ${meta.hasAuto ? "ok" : ""}">${meta.hasAuto ? "自动识别" : "待识别"}</span>
+          <strong class="qw-conv-summary-title">${esc(meta.summaryLine)}</strong>
+        </div>
+        ${canReset ? `<button type="button" class="qw-btn small" data-qw-conv-reset>恢复自动识别</button>` : ""}
+      </div>
+      ${facts.length ? `<div class="qw-conv-summary-facts qw-num">${facts.map(esc).join(" · ")}</div>` : ""}
+    `;
+  }
+
+  function renderConversionPreviewMarkup(ctx, d) {
+    const meta = resolveStationAutoMeta(ctx, d);
+    const unitsRaw = String(d.conv_units_per_fiat ?? "").trim();
+    const discRaw = String(d.conv_discount ?? "").trim();
+    const unitsNum = unitsRaw ? Number(unitsRaw) : null;
+    const discNum = discRaw ? Number(discRaw) : null;
+
+    if ((unitsRaw && (!Number.isFinite(unitsNum) || unitsNum <= 0))
+      || (discRaw && (!Number.isFinite(discNum) || discNum <= 0))) {
+      return `<div class="qw-conv-preview-line is-warn">请输入大于 0 的数字（例如「10」或 8 折填「0.8」）。</div>`;
+    }
+
+    const fiatCur = meta.effectiveFiatCur;
+    const fiatSym = fiatCur === "USD" ? "$" : "¥";
+    const altCur = fiatCur === "USD" ? "CNY" : "USD";
+    const altSym = altCur === "USD" ? "$" : "¥";
+    const unitLbl = meta.symbol || "单位";
+
+    let effUnitsPerFiat = null;
+    if (unitsNum != null || discNum != null) {
+      const baseUnits = unitsNum != null ? unitsNum : (meta.autoUnitsPerFiat || meta.customRate || 1);
+      const mult = discNum != null ? discNum : 1;
+      effUnitsPerFiat = baseUnits / mult;
+    } else if (String(d.fiat_per_base_unit ?? "").trim()) {
+      const pbu = Number(d.fiat_per_base_unit);
+      if (Number.isFinite(pbu) && pbu > 0) effUnitsPerFiat = (meta.customRate || 1) / pbu;
+    } else if (meta.autoUnitsPerFiat != null && meta.autoUnitsPerFiat > 0) {
+      effUnitsPerFiat = meta.autoUnitsPerFiat;
+    }
+
+    if (!effUnitsPerFiat || !Number.isFinite(effUnitsPerFiat) || effUnitsPerFiat <= 0) {
+      const emptyHint = fiatCur === "USD"
+        ? "预览：已选美元 ($) 结算，请在上方填写「1 美元 = 多少站内单位」后即可实时折算。"
+        : "预览：留空将自动跟随站点换算比例；填写上方任意一项即可实时预览折算结果。";
+      return `<div class="qw-conv-preview-line">${emptyHint}</div>`;
+    }
+
+    const sampleNative = 100;
+    const sampleFiat = sampleNative / effUnitsPerFiat;
+    const sampleAlt = convertFiatValue(sampleFiat, fiatCur, altCur, meta.fxRate);
+    const sampleFiatTxt = `${fiatSym}${sampleFiat.toLocaleString("zh-CN", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
+    const sampleAltTxt = sampleAlt != null
+      ? `（约 ${altSym}${sampleAlt.toLocaleString("zh-CN", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}）`
+      : "";
+    const discNote = discNum != null && Math.abs(discNum - 1) > 1e-6
+      ? ` · 已按 ${formatDiscountZh(discNum)} 计`
+      : "";
+    const balanceLine = meta.balanceNative != null
+      ? `<div class="qw-conv-preview-sub qw-num">当前余额 ${esc(meta.balanceNative.toLocaleString("zh-CN", { maximumFractionDigits: 2 }))} ${esc(unitLbl)} → 卡片将显示 <strong>${esc(fiatSym)}${esc((meta.balanceNative / effUnitsPerFiat).toLocaleString("zh-CN", { minimumFractionDigits: 2, maximumFractionDigits: 2 }))}</strong></div>`
+      : "";
+
+    return `
+      <div class="qw-conv-preview-line qw-num">
+        <span class="qw-conv-preview-tag">预览</span>
+        <span>站内 100 ${esc(unitLbl)} → 折合 <strong>${esc(sampleFiatTxt)}</strong>${esc(sampleAltTxt)}${esc(discNote)}</span>
+      </div>
+      ${balanceLine}
+    `;
+  }
+
+  function renderNewApiConversionCardInner(ctx, d) {
+    const meta = resolveStationAutoMeta(ctx, d);
+    const showInputs = (
+      meta.effectiveDisplayType === "CREDIT"
+      || !meta.hasAuto
+      || meta.hasConvOverride
+    );
+    const fiatLabel = meta.effectiveFiatCur === "USD" ? "1 美元" : "1 元人民币";
+    const unitsPlaceholder = conversionUnitsPlaceholder(meta);
+    const unitSuffix = meta.symbol ? `（${meta.symbol}）` : "";
+
+    return `
+        <div class="qw-conv-summary" data-qw-conv-summary>${renderConversionSummaryMarkup(ctx, d)}</div>
+        ${showInputs ? `
+          <div class="qw-conv-controls" data-qw-conv-controls>
+            <div class="qw-conv-fiat-row">
+              <span class="qw-conv-row-label">折合结算币种</span>
+              <div class="qw-conv-segment" role="radiogroup" aria-label="折合结算币种">
+                <button type="button" role="radio" aria-checked="${!d.fiat_currency}" class="${!d.fiat_currency ? "is-active" : ""}" data-qw-fiat-cur="">自动识别</button>
+                <button type="button" role="radio" aria-checked="${d.fiat_currency === "CNY"}" class="${d.fiat_currency === "CNY" ? "is-active" : ""}" data-qw-fiat-cur="CNY">人民币 ¥</button>
+                <button type="button" role="radio" aria-checked="${d.fiat_currency === "USD"}" class="${d.fiat_currency === "USD" ? "is-active" : ""}" data-qw-fiat-cur="USD">美元 $</button>
+              </div>
+            </div>
+            <div class="qw-field-grid">
+              <label class="qw-field">
+                <span data-qw-conv-units-label>${esc(fiatLabel)} = 多少站内单位${esc(unitSuffix)}</span>
+                <input type="number" min="0" step="any" data-qw-conv-input="conv_units_per_fiat" placeholder="${esc(unitsPlaceholder)}" value="${esc(d.conv_units_per_fiat)}">
+                <span class="qw-field-hint">按站点官方标价换算；正常站点留空自动即可。</span>
+              </label>
+              <label class="qw-field">
+                <span>充值折扣（可选）</span>
+                <input type="number" min="0" step="any" data-qw-conv-input="conv_discount" placeholder="原价留空，如 8 折填 0.8" value="${esc(d.conv_discount)}">
+                <span class="qw-field-hint">按实付折后价估算余额，如 95 折填 0.95。</span>
+              </label>
+            </div>
+            <div class="qw-conv-preview" data-qw-conv-preview>${renderConversionPreviewMarkup(ctx, d)}</div>
+          </div>
+        ` : ""}
+    `;
+  }
+
+  function renderNewApiConversionCard(ctx, d) {
+    if (!isNewApiAdapterId(d.adapter_id)) return "";
+    return `
+      <section class="qw-conv-card" data-qw-conv-card aria-label="币种与法币换算">
+        ${renderNewApiConversionCardInner(ctx, d)}
+      </section>
+    `;
+  }
+
+  function patchConversionSlots(ctx, { syncInputs = false } = {}) {
+    const dom = getLiveDom(ctx);
+    const w = ctx.q.wizard;
+    if (!dom?.modal || !w) {
+      if (!dom) ctx.render();
+      return;
+    }
+    const content = dom.modal.stepContent;
+    const d = w.draft;
+    const meta = resolveStationAutoMeta(ctx, d);
+    const cardEl = content.querySelector?.("[data-qw-conv-card]");
+    const shouldShowControls = Boolean(meta.effectiveDisplayType === "CREDIT" || !meta.hasAuto || meta.hasConvOverride);
+    const hasControls = Boolean(cardEl?.querySelector?.("[data-qw-conv-controls]"));
+    if (cardEl && hasControls !== shouldShowControls) {
+      cardEl.innerHTML = renderNewApiConversionCardInner(ctx, d);
+    } else {
+      const summaryEl = content.querySelector?.("[data-qw-conv-summary]");
+      if (summaryEl) summaryEl.innerHTML = renderConversionSummaryMarkup(ctx, d);
+      const previewEl = content.querySelector?.("[data-qw-conv-preview]");
+      if (previewEl) previewEl.innerHTML = renderConversionPreviewMarkup(ctx, d);
+      const unitsLblEl = content.querySelector?.("[data-qw-conv-units-label]");
+      if (unitsLblEl) {
+        const fiatLabel = meta.effectiveFiatCur === "USD" ? "1 美元" : "1 元人民币";
+        const unitSuffix = meta.symbol ? `（${meta.symbol}）` : "";
+        unitsLblEl.textContent = `${fiatLabel} = 多少站内单位${unitSuffix}`;
+      }
+      const unitsInputEl = content.querySelector?.('[data-qw-conv-input="conv_units_per_fiat"]');
+      if (unitsInputEl) {
+        unitsInputEl.setAttribute?.("placeholder", conversionUnitsPlaceholder(meta));
+      }
+      content.querySelectorAll?.("[data-qw-fiat-cur]").forEach(btn => {
+        const active = (btn.dataset.qwFiatCur || "") === (d.fiat_currency || "");
+        btn.classList.toggle("is-active", active);
+        btn.setAttribute("aria-checked", String(active));
+      });
+      if (syncInputs) {
+        if (unitsInputEl) unitsInputEl.value = d.conv_units_per_fiat;
+        const discInput = content.querySelector?.('[data-qw-conv-input="conv_discount"]');
+        if (discInput) discInput.value = d.conv_discount;
+      }
+    }
+    const protoBadge = content.querySelector?.("[data-qw-protocol-override-badge]");
+    if (protoBadge) {
+      protoBadge.textContent = meta.hasProtocolOverride ? "已覆写" : "仅站点识别异常时使用";
+      protoBadge.className = meta.hasProtocolOverride ? "qw-pill warn" : "qw-details-meta";
+    }
+    if (syncInputs) {
+      const dtSelect = content.querySelector?.('[data-qw-field="display_type"]');
+      if (dtSelect) dtSelect.value = d.display_type;
+      const qpuInput = content.querySelector?.('[data-qw-field="quota_per_unit"]');
+      if (qpuInput) qpuInput.value = d.quota_per_unit;
+    }
+  }
+
   function renderWizardStep2(ctx) {
     const q = ctx.q;
     const w = q.wizard;
@@ -1864,7 +2534,17 @@ window.CompanionQuotaWorkbench = (() => {
     const allFields = adapter?.fields || [];
     const primaryFields = allFields.filter(f => f.group !== "advanced");
     const advancedFields = allFields.filter(f => f.group === "advanced");
+    const isNewApi = isNewApiAdapterId(d.adapter_id);
+    const regularAdvancedFields = isNewApi
+      ? advancedFields.filter(f => !PROTOCOL_OVERRIDE_FIELD_NAMES.has(f.name))
+      : advancedFields;
+    const protocolOverrideFields = isNewApi
+      ? advancedFields.filter(f => PROTOCOL_OVERRIDE_FIELD_NAMES.has(f.name))
+      : [];
     const supportsLogin = Boolean(adapter?.capabilities?.supports_one_time_login);
+    const checkOnly = isKeyCheckDraft(q, d);
+    const walletMode = checkOnly || isWalletDraft(q, d);
+    const autoMeta = isNewApi ? resolveStationAutoMeta(ctx, d) : null;
 
     return `
       <div data-qw-protocol-banner>${renderProtocolBannerMarkup(adapter, d.adapter_id)}</div>
@@ -1907,14 +2587,13 @@ window.CompanionQuotaWorkbench = (() => {
       <div class="qw-login-slot" data-qw-login-slot>${renderLoginNoticeMarkup(w)}</div>
 
       ${(() => {
-        const walletMode = isWalletDraft(q, d);
         const snap = d.id ? q.data?.snapshots?.[d.id] : null;
         const eff = d.id ? q.data?.summary?.effective_thresholds_by_id?.[d.id] : null;
         const draftUnit = eff?.unit || snap?.display_type || d.display_type || (d.adapter_id === "deepseek" || d.adapter_id === "siliconflow" || d.adapter_id === "moonshot" ? "CNY" : (d.adapter_id === "openrouter" || d.adapter_id === "sub2api" || d.adapter_id === "openai_billing" ? "USD" : "CNY"));
         const draftSym = eff?.symbol || snap?.symbol || (draftUnit === "CNY" ? "¥" : draftUnit === "USD" ? "$" : "");
         const unitLabel = draftSym && draftSym !== draftUnit ? `${draftSym} ${draftUnit}` : (draftUnit || "站内单位");
         const presets = thresholdPresetsFor(draftUnit, draftSym, eff?.fiat_per_native || null);
-        if (!walletMode) return "";
+        if (checkOnly || !walletMode) return "";
         const defHint = draftUnit === "USD" ? "留空默认 $2 / $0.5" : draftUnit === "CNY" ? "留空默认 ¥10 / ¥3" : "留空按折合法币默认预警";
         return `
           <section class="qw-threshold-card" data-qw-wallet-thresholds aria-label="余额预警线设置">
@@ -1939,33 +2618,33 @@ window.CompanionQuotaWorkbench = (() => {
         `;
       })()}
 
+      ${renderNewApiConversionCard(ctx, d)}
+
       <details class="qw-details" data-qw-advanced-details ${w.advancedOpen ? "open" : ""}>
-        <summary data-qw-toggle-advanced>高级与告警设置（换算覆盖 / 刷新间隔 / 代理 / 余额感知）</summary>
+        <summary data-qw-toggle-advanced>高级与连接设置（刷新间隔 / 代理${checkOnly ? "" : " / 余额感知"}${protocolOverrideFields.length ? " / 底层覆写" : ""}）</summary>
         <div class="qw-details-body">
-          <div data-qw-advanced-fields>${advancedFields.map(f => renderDynamicField(f, d, w)).join("")}</div>
-          ${(d.adapter_id === "newapi" || d.adapter_id === "newapi_user_id") ? `
+          <div data-qw-advanced-fields>${regularAdvancedFields.map(f => renderDynamicField(f, d, w)).join("")}</div>
+          ${walletMode ? `
             <div class="qw-field-grid">
               <label class="qw-field">
-                <span>自定义币种折算法币</span>
-                <select data-qw-field="fiat_currency">
-                  <option value="" ${!d.fiat_currency ? "selected" : ""}>自动识别（优先按充值渠道）</option>
-                  <option value="CNY" ${d.fiat_currency === "CNY" ? "selected" : ""}>人民币 (CNY ¥)</option>
-                  <option value="USD" ${d.fiat_currency === "USD" ? "selected" : ""}>美元 (USD $)</option>
-                </select>
+                <span>自动刷新间隔（秒）</span>
+                <input type="number" min="60" max="86400" step="1" data-qw-field="interval_sec" value="${esc(d.interval_sec)}">
+                <span class="qw-field-hint">建议 180–600 秒，避免触发站点频控。</span>
               </label>
               <label class="qw-field">
-                <span>每 1 基准单位折合法币（可选）</span>
-                <input type="number" min="0" step="any" data-qw-field="fiat_per_base_unit" placeholder="留空自动读取站内充值价（如 0.8 对应 8 折）" value="${esc(d.fiat_per_base_unit)}">
-                <span class="qw-field-hint">例：10 🍪 = ¥1 站默认填留空；若享 8 折充值可填 0.8（即 12.5 🍪 = ¥1）。</span>
+                <span>站点专用代理（可选）</span>
+                <input type="password" data-qw-field="proxy_url" autocomplete="new-password"
+                  placeholder="${esc(d.has_proxy ? "已保存代理；留空保留，输入可更换" : "http://host:port 或 socks5://...")}"
+                  value="${esc(d.proxy_url)}">
+                <span class="qw-field-hint">留空自动沿用 AstrBot 全局代理或直连。</span>
               </label>
             </div>
-          ` : ""}
-          <div class="qw-field-grid">
-            <label class="qw-field">
-              <span>自动刷新间隔（秒）</span>
-              <input type="number" min="60" max="86400" step="30" data-qw-field="interval_sec" value="${esc(d.interval_sec)}">
-            </label>
-            ${isWalletDraft(q, d) ? "" : `
+          ` : `
+            <div class="qw-field-grid">
+              <label class="qw-field">
+                <span>自动刷新间隔（秒）</span>
+                <input type="number" min="60" max="86400" step="1" data-qw-field="interval_sec" value="${esc(d.interval_sec)}">
+              </label>
               <label class="qw-field">
                 <span>偏低比例阈值（%）</span>
                 <input type="number" min="0" max="100" step="1" data-qw-field="low_percent" value="${esc(d.low_percent)}">
@@ -1978,14 +2657,14 @@ window.CompanionQuotaWorkbench = (() => {
                 <span>告急金额阈值（可选）</span>
                 <input type="number" min="0" step="any" data-qw-field="critical_threshold" placeholder="低于此值标红告急" value="${esc(d.critical_threshold)}">
               </label>
-            `}
-          </div>
-          <label class="qw-field">
-            <span>站点专用代理（可选）</span>
-            <input type="password" data-qw-field="proxy_url" autocomplete="new-password"
-              placeholder="${esc(d.has_proxy ? "已保存代理；留空保留，输入可更换" : "http://host:port 或 socks5://user:pass@host:port")}"
-              value="${esc(d.proxy_url)}">
-          </label>
+            </div>
+            <label class="qw-field">
+              <span>站点专用代理（可选）</span>
+              <input type="password" data-qw-field="proxy_url" autocomplete="new-password"
+                placeholder="${esc(d.has_proxy ? "已保存代理；留空保留，输入可更换" : "http://host:port 或 socks5://user:pass@host:port")}"
+                value="${esc(d.proxy_url)}">
+            </label>
+          `}
           ${d.has_proxy ? `<label class="qw-check-row"><input type="checkbox" data-qw-check="clear_proxy_url" ${d.clear_proxy_url ? "checked" : ""}><span>清除已保存代理，改为直连</span></label>` : ""}
           <label class="qw-check-row">
             <input type="checkbox" data-qw-check="allow_http" ${d.allow_http ? "checked" : ""}>
@@ -1993,12 +2672,24 @@ window.CompanionQuotaWorkbench = (() => {
           </label>
           <label class="qw-check-row">
             <input type="checkbox" data-qw-check="enabled" ${d.enabled ? "checked" : ""}>
-            <span>启用该站点额度监测</span>
+            <span>${checkOnly ? "定期验证 API Key" : "启用该站点额度监测"}</span>
           </label>
-          <label class="qw-check-row">
+          ${checkOnly ? "" : `<label class="qw-check-row">
             <input type="checkbox" data-qw-check="participate_in_awareness" ${d.participate_in_awareness ? "checked" : ""}>
             <span>参与陪伴人格「余额感知」（低余额主动温柔提醒 / 私聊查询）</span>
-          </label>
+          </label>`}
+          ${protocolOverrideFields.length ? `
+            <details class="qw-details qw-details-nested" data-qw-protocol-override-details ${w.protocolOverrideOpen ? "open" : ""}>
+              <summary class="qw-details-summary-row" data-qw-toggle-protocol-override>
+                <span>高级 · 底层协议覆写</span>
+                <span class="${autoMeta?.hasProtocolOverride ? "qw-pill warn" : "qw-details-meta"}" data-qw-protocol-override-badge>${autoMeta?.hasProtocolOverride ? "已覆写" : "仅站点识别异常时使用"}</span>
+              </summary>
+              <div class="qw-details-body">
+                <span class="qw-field-hint">正常站点会自动读取 /api/status 返回的币种与除数，无需修改此处；强制覆写币种类型将关闭自动汇率识别。</span>
+                <div class="qw-field-grid" data-qw-protocol-override-fields>${protocolOverrideFields.map(f => renderDynamicField(f, d, w)).join("")}</div>
+              </div>
+            </details>
+          ` : ""}
         </div>
       </details>
 
@@ -2162,7 +2853,7 @@ window.CompanionQuotaWorkbench = (() => {
       if (!btn) continue;
       const busy = q.refreshingId === st.id || (q.refreshingAll && st.enabled);
       btn.disabled = Boolean(busy || !st.enabled);
-      btn.textContent = busy ? "刷新中…" : "刷新";
+      btn.textContent = busy ? "刷新中…" : st.key_check_only ? "重新验证" : "刷新";
     }
   }
 
@@ -2547,13 +3238,22 @@ window.CompanionQuotaWorkbench = (() => {
     const allFields = adapter?.fields || [];
     const primaryFields = allFields.filter(f => f.group !== "advanced");
     const advancedFields = allFields.filter(f => f.group === "advanced");
+    const isNewApi = isNewApiAdapterId(d.adapter_id);
+    const regularAdvancedFields = isNewApi
+      ? advancedFields.filter(f => !PROTOCOL_OVERRIDE_FIELD_NAMES.has(f.name))
+      : advancedFields;
+    const protocolOverrideFields = isNewApi
+      ? advancedFields.filter(f => PROTOCOL_OVERRIDE_FIELD_NAMES.has(f.name))
+      : [];
 
     const bannerEl = dom.modal.stepContent.querySelector?.("[data-qw-protocol-banner]");
     if (bannerEl) bannerEl.innerHTML = renderProtocolBannerMarkup(adapter, d.adapter_id);
     const primarySlot = dom.modal.stepContent.querySelector?.("[data-qw-primary-fields]");
     if (primarySlot) primarySlot.innerHTML = primaryFields.map(f => renderDynamicField(f, d, w)).join("");
     const advSlot = dom.modal.stepContent.querySelector?.("[data-qw-advanced-fields]");
-    if (advSlot) advSlot.innerHTML = advancedFields.map(f => renderDynamicField(f, d, w)).join("");
+    if (advSlot) advSlot.innerHTML = regularAdvancedFields.map(f => renderDynamicField(f, d, w)).join("");
+    const protoSlot = dom.modal.stepContent.querySelector?.("[data-qw-protocol-override-fields]");
+    if (protoSlot) protoSlot.innerHTML = protocolOverrideFields.map(f => renderDynamicField(f, d, w)).join("");
     dom.modal.renderedAdapterId = d.adapter_id;
     dom.modal.bodyEl.scrollTop = prevScroll;
   }
@@ -2748,13 +3448,17 @@ window.CompanionQuotaWorkbench = (() => {
       q.loading = false;
       bindUnitSyncListener(ctx);
       syncAwarenessDraft(q);
-      if (q.pendingFocus === "awareness") {
+      const pending = q.pendingFocus;
+      let pendingAwarenessField = "";
+      if (pending === "awareness" || (pending && typeof pending === "object" && pending.section === "awareness")) {
         q.awarenessOpen = true;
+        pendingAwarenessField = typeof pending === "object" ? String(pending.field || "") : "";
         q.pendingFocus = "";
       }
       scheduleAutoRefresh(ctx);
       if (data?.background_refresh_scheduled) scheduleBgSync(ctx);
       syncMainDom(ctx, { includeAwareness: true });
+      if (pending) focusAwarenessTarget(ctx, pendingAwarenessField);
       void hydrateLogos(ctx);
     } catch (err) {
       if (!ctx.isCurrent(ticket)) return;
@@ -2807,10 +3511,11 @@ window.CompanionQuotaWorkbench = (() => {
 
   function syncAwarenessDraft(q) {
     const aw = q.data?.awareness || { mode: "primary", primary_station_id: "", target_currency: "" };
-    const participating = (q.data?.stations || []).filter(s => s.participate_in_awareness).map(s => s.id);
+    const stations = balanceStations(q.data);
+    const participating = stations.filter(s => s.participate_in_awareness).map(s => s.id);
     q.awarenessDraft = {
       mode: aw.mode || "primary",
-      primary_station_id: aw.primary_station_id || "",
+      primary_station_id: stations.some(s => s.id === aw.primary_station_id) ? aw.primary_station_id : "",
       target_currency: aw.target_currency || "",
       participating_station_ids: participating,
     };
@@ -2851,23 +3556,50 @@ window.CompanionQuotaWorkbench = (() => {
     }
   }
 
-  function openAwareness(ctx) {
+  function focusAwarenessTarget(ctx, focusField = "") {
+    const q = ctx.q;
+    const run = () => {
+      const container = getLiveDom(ctx)?.heroSlot || ctx.root();
+      const draftMode = q.awarenessDraft?.mode || "primary";
+      const wantsPrimary = focusField === "primary_station_id";
+      let target = null;
+      if (focusField) {
+        const safe = globalThis.CSS?.escape?.(focusField) || String(focusField).replace(/["\\]/g, "\\$&");
+        target = container?.querySelector?.(`[data-qw-aw-field="${safe}"]`) || null;
+      }
+      if (!target && wantsPrimary && draftMode !== "primary") {
+        target = container?.querySelector?.('[data-qw-aw-field="mode"]') || container?.querySelector?.(".qw-awareness-panel");
+        const modeLabel = draftMode === "aggregate_sum" ? "按汇率折算汇总" : draftMode === "any_low" ? "任一站点偏低提醒" : draftMode;
+        const hint = `当前余额感知模式为「${modeLabel}」；请先切换为「指定单个主站点」后即可选择指定主站。`;
+        if (typeof window.CompanionToast === "function") window.CompanionToast(hint);
+        else {
+          q.notice = hint;
+          q.noticeTone = "";
+          patchNoticeDom(ctx);
+        }
+      }
+      if (!target) {
+        target = container?.querySelector?.('[data-qw-aw-field="primary_station_id"]') || container?.querySelector?.(".qw-awareness-panel");
+      }
+      if (!target) return;
+      target.scrollIntoView?.({ behavior: isReducedMotion() ? "auto" : "smooth", block: "center" });
+      if (typeof target.focus === "function") target.focus({ preventScroll: true });
+      window.CompanionSearchHighlight?.(target.closest?.(".qw-field, .qw-awareness-panel") || target);
+    };
+    if (typeof requestAnimationFrame === "function") requestAnimationFrame(run);
+    else run();
+  }
+
+  function openAwareness(ctx, focusField = "") {
     const q = ctx.q;
     if (!q.data) {
-      q.pendingFocus = "awareness";
+      q.pendingFocus = focusField ? { section: "awareness", field: focusField } : "awareness";
       return;
     }
     q.awarenessOpen = true;
     syncAwarenessDraft(q);
     patchAwarenessDom(ctx);
-    const run = () => {
-      const container = getLiveDom(ctx)?.heroSlot || ctx.root();
-      const target = container?.querySelector?.('[data-qw-aw-field="primary_station_id"]') || container?.querySelector?.(".qw-awareness-panel");
-      target?.scrollIntoView?.({ behavior: isReducedMotion() ? "auto" : "smooth", block: "center" });
-      if (target && typeof target.focus === "function") target.focus();
-    };
-    if (typeof requestAnimationFrame === "function") requestAnimationFrame(run);
-    else run();
+    focusAwarenessTarget(ctx, focusField);
   }
 
   async function setPrimaryStation(ctx, stationId) {
@@ -2879,7 +3611,7 @@ window.CompanionQuotaWorkbench = (() => {
     q.awarenessSaving = true;
     const aw = q.data.awareness || {};
     const participating = [...new Set([
-      ...(q.data.stations || []).filter(item => item.participate_in_awareness).map(item => item.id),
+      ...balanceStations(q.data).filter(item => item.participate_in_awareness).map(item => item.id),
       stationId,
     ])];
     try {
@@ -3135,7 +3867,7 @@ window.CompanionQuotaWorkbench = (() => {
         })
       : emptyDraft({
           source_mode: sourceMode,
-          participate_in_awareness: !(q.data?.stations || []).length,
+          participate_in_awareness: !balanceStations(q.data).length,
         });
 
     q.wizard = {
@@ -3152,6 +3884,7 @@ window.CompanionQuotaWorkbench = (() => {
       focusField,
       highlightField,
       advancedOpen: false,
+      protocolOverrideOpen: false,
       loginOpen: false,
       loginUser: "",
       loginPass: "",
@@ -3159,6 +3892,7 @@ window.CompanionQuotaWorkbench = (() => {
       loginMsg: "",
       loginBad: false,
     };
+    initConversionInputsFromDraft(ctx, draft);
     syncModalDom(ctx);
     applyWizardFocus(ctx);
   }
@@ -3226,7 +3960,8 @@ window.CompanionQuotaWorkbench = (() => {
     }
   }
 
-  function buildStationPayload(d) {
+  function buildStationPayload(q, d) {
+    const boundSiliconFlow = d.adapter_id === "siliconflow" && d.source_mode === "astrbot_provider";
     const toOptNum = v => {
       const s = String(v ?? "").trim();
       if (!s) return null;
@@ -3242,7 +3977,7 @@ window.CompanionQuotaWorkbench = (() => {
       astrbot_provider_id: d.source_mode === "astrbot_provider" ? d.astrbot_provider_id : "",
       base_url: d.source_mode === "manual" ? d.base_url.trim() : "",
       allow_http: d.allow_http === true,
-      auth_token: d.auth_token.trim(),
+      auth_token: boundSiliconFlow ? "" : d.auth_token.trim(),
       clear_auth_token: d.clear_auth_token === true,
       user_id: d.user_id.trim(),
       user_id_header: d.user_id_header || "New-Api-User",
@@ -3258,7 +3993,7 @@ window.CompanionQuotaWorkbench = (() => {
       low_threshold: toOptNum(d.low_threshold),
       low_percent: Number(d.low_percent ?? 10),
       critical_threshold: toOptNum(d.critical_threshold),
-      participate_in_awareness: d.participate_in_awareness === true,
+      participate_in_awareness: !isKeyCheckDraft(q, d) && d.participate_in_awareness === true,
     };
   }
 
@@ -3282,7 +4017,7 @@ window.CompanionQuotaWorkbench = (() => {
     }
     try {
       const res = await ctx.api("POST", `${ctx.path}/quota/test`, {
-        station: buildStationPayload(w.draft),
+        station: buildStationPayload(ctx.q, w.draft),
       }, 15000);
       if (!ctx.isCurrent(ticket) || ctx.q.wizard?.openId !== openId) return;
       const snap = res?.snapshot || null;
@@ -3308,6 +4043,10 @@ window.CompanionQuotaWorkbench = (() => {
           patchModalError(ctx);
           if (w.draft.adapter_id !== prevAdapterId) {
             patchDynamicFieldsAfterSelfHeal(ctx);
+          }
+          if (w.testResult?.ok && isNewApiAdapterId(w.draft.adapter_id)) {
+            if (!w.draft.conv_touched) initConversionInputsFromDraft(ctx, w.draft);
+            patchConversionSlots(ctx, { syncInputs: !w.draft.conv_touched });
           }
           patchTestResultSlot(ctx, { fresh: true });
         } else {
@@ -3380,6 +4119,17 @@ window.CompanionQuotaWorkbench = (() => {
       applyWizardFocus(ctx);
       return;
     }
+    if (isNewApiAdapterId(w.draft.adapter_id)) {
+      const unitsRaw = String(w.draft.conv_units_per_fiat ?? "").trim();
+      const discRaw = String(w.draft.conv_discount ?? "").trim();
+      if ((unitsRaw && (!Number.isFinite(Number(unitsRaw)) || Number(unitsRaw) <= 0))
+        || (discRaw && (!Number.isFinite(Number(discRaw)) || Number(discRaw) <= 0))) {
+        w.error = "换算比例与充值折扣必须为大于 0 的有效数字。";
+        patchModalError(ctx);
+        return;
+      }
+      if (w.draft.conv_touched) recomputeFiatPerBaseUnit(ctx);
+    }
     const ticket = ctx.ticket();
     const openId = w.openId;
     w.saving = true;
@@ -3394,7 +4144,7 @@ window.CompanionQuotaWorkbench = (() => {
     try {
       const data = await ctx.api("POST", `${ctx.path}/quota/stations`, {
         edit_token: q.data.edit_token,
-        station: buildStationPayload(w.draft),
+        station: buildStationPayload(q, w.draft),
         probe_after_save: true,
       }, 25000);
       if (!ctx.isCurrent(ticket) || ctx.q.wizard?.openId !== openId) return;
@@ -3495,6 +4245,14 @@ window.CompanionQuotaWorkbench = (() => {
 
     const w = q.wizard;
     if (!w) return;
+    if (t.matches("[data-qw-conv-input]")) {
+      const key = t.dataset.qwConvInput;
+      w.draft[key] = t.value;
+      w.draft.conv_touched = true;
+      recomputeFiatPerBaseUnit(ctx);
+      patchConversionSlots(ctx);
+      return;
+    }
     if (t.matches("[data-qw-field]")) {
       const name = t.dataset.qwField;
       w.draft[name] = t.value;
@@ -3504,6 +4262,10 @@ window.CompanionQuotaWorkbench = (() => {
       }
       if (name === "name" && w.mode === "edit") {
         patchModalTitle(ctx);
+      }
+      if (isNewApiAdapterId(w.draft.adapter_id) && (name === "display_type" || name === "quota_per_unit")) {
+        if (w.draft.conv_touched) recomputeFiatPerBaseUnit(ctx);
+        patchConversionSlots(ctx);
       }
       return;
     }
@@ -3769,6 +4531,28 @@ window.CompanionQuotaWorkbench = (() => {
       w.advancedOpen = !w.advancedOpen;
       return;
     }
+    if (t.closest("[data-qw-toggle-protocol-override]")) {
+      w.protocolOverrideOpen = !w.protocolOverrideOpen;
+      return;
+    }
+    const fiatCurBtn = t.closest("[data-qw-fiat-cur]");
+    if (fiatCurBtn) {
+      w.draft.fiat_currency = fiatCurBtn.dataset.qwFiatCur || "";
+      if (w.draft.conv_touched) recomputeFiatPerBaseUnit(ctx);
+      patchConversionSlots(ctx);
+      return;
+    }
+    if (t.closest("[data-qw-conv-reset]")) {
+      w.draft.fiat_currency = "";
+      w.draft.fiat_per_base_unit = "";
+      w.draft.conv_units_per_fiat = "";
+      w.draft.conv_discount = "";
+      w.draft.conv_touched = true;
+      w.draft.display_type = "";
+      w.draft.quota_per_unit = "";
+      patchConversionSlots(ctx, { syncInputs: true });
+      return;
+    }
     if (t.closest("[data-qw-exchange-token]")) {
       void runOneTimeLogin(ctx);
       return;
@@ -3805,6 +4589,97 @@ window.CompanionQuotaWorkbench = (() => {
   const isDirty = q => Boolean(q?.wizard && (q.wizard.draft.name || q.wizard.draft.base_url || q.wizard.draft.auth_token));
   const isBusy = q => Boolean(q && (q.loading || q.busy || q.refreshingAll || q.refreshingId || q.awarenessSaving || q.wizard?.saving || q.wizard?.testing || q.wizard?.detecting));
   const changedFields = q => (isDirty(q) ? ["额度看板 · 未保存站点草稿"] : []);
+
+  window.CompanionSearchRegistry?.register?.("module.quotaWorkbench", () => [
+    {
+      group: "quota.workbench",
+      groupTitle: "模型与连接 · 额度看板",
+      section: "awareness",
+      sectionTitle: "余额感知联动",
+      field: "target_currency",
+      label: "余额感知目标货币（USD / CNY 等）",
+      help: "指定多站点余额汇总与陪伴余额感知联动使用的结算显示币种。",
+      aliases: ["余额目标货币", "额度币种", "target_currency", "quota.target_currency"],
+      location: { next: "manage", tab: "models", modelsTab: "quota", root: "#modelWorkspace", selector: '[data-qw-aw-field="target_currency"], #modelWorkspace' },
+    },
+    {
+      group: "quota.workbench",
+      groupTitle: "模型与连接 · 额度看板",
+      section: "station",
+      sectionTitle: "站点告警阈值",
+      field: "low_threshold",
+      label: "站点余额偏低告警阈值",
+      help: "中转站或服务商剩余额度低于此数值时标黄提醒。",
+      aliases: ["偏低告警阈值", "余额偏低阈值", "low_threshold", "quota.low_threshold"],
+      location: { next: "manage", tab: "models", modelsTab: "quota", root: "#modelWorkspace", selector: '[data-qw-field="low_threshold"], #modelWorkspace' },
+    },
+    {
+      group: "quota.workbench",
+      groupTitle: "模型与连接 · 额度看板",
+      section: "station",
+      sectionTitle: "站点告警阈值",
+      field: "critical_threshold",
+      label: "站点余额告急标红阈值",
+      help: "中转站或服务商剩余额度低于此数值时标红告急提醒。",
+      aliases: ["告急阈值", "余额标红阈值", "critical_threshold", "quota.critical_threshold"],
+      location: { next: "manage", tab: "models", modelsTab: "quota", root: "#modelWorkspace", selector: '[data-qw-field="critical_threshold"], #modelWorkspace' },
+    },
+    {
+      group: "quota.workbench",
+      groupTitle: "模型与连接 · 额度看板",
+      section: "station",
+      sectionTitle: "站点告警阈值",
+      field: "low_percent",
+      label: "站点剩余比例告警阈值（%）",
+      help: "按剩余额度百分比触发偏低提醒（0–100%）。",
+      aliases: ["比例告警阈值", "剩余百分比阈值", "low_percent", "quota.low_percent"],
+      location: { next: "manage", tab: "models", modelsTab: "quota", root: "#modelWorkspace", selector: '[data-qw-field="low_percent"], #modelWorkspace' },
+    },
+    {
+      group: "quota.workbench",
+      groupTitle: "模型与连接 · 额度看板",
+      section: "station",
+      sectionTitle: "站点轮询与网络",
+      field: "interval_sec",
+      label: "站点余额刷新轮询间隔（秒）",
+      help: "自动拉取各站点余额与订阅窗口状态的时间间隔（60–86400 秒）。",
+      aliases: ["余额轮询间隔", "额度刷新间隔", "interval_sec", "quota.interval_sec"],
+      location: { next: "manage", tab: "models", modelsTab: "quota", root: "#modelWorkspace", selector: '[data-qw-field="interval_sec"], #modelWorkspace' },
+    },
+    {
+      group: "quota.workbench",
+      groupTitle: "模型与连接 · 额度看板",
+      section: "station",
+      sectionTitle: "站点轮询与网络",
+      field: "proxy_url",
+      label: "站点余额查询代理地址",
+      help: "查询海外中转站或服务商余额接口时使用的独立 HTTP / SOCKS 代理。",
+      aliases: ["额度代理", "余额查询代理", "proxy_url", "quota.proxy_url"],
+      location: { next: "manage", tab: "models", modelsTab: "quota", root: "#modelWorkspace", selector: '[data-qw-field="proxy_url"], #modelWorkspace' },
+    },
+    {
+      group: "quota.workbench",
+      groupTitle: "模型与连接 · 额度看板",
+      section: "station",
+      sectionTitle: "站点额度换算",
+      field: "quota_per_unit",
+      label: "站点单单位额度换算率（quota_per_unit）",
+      help: "NewAPI / OneAPI 等站点将内部 Quota 数值换算为美元或元时的比率（如 500000）。",
+      aliases: ["额度换算率", "Quota换算", "quota_per_unit", "quota.quota_per_unit"],
+      location: { next: "manage", tab: "models", modelsTab: "quota", root: "#modelWorkspace", selector: '[data-qw-field="quota_per_unit"], #modelWorkspace' },
+    },
+    {
+      group: "quota.workbench",
+      groupTitle: "模型与连接 · 额度看板",
+      section: "station",
+      sectionTitle: "站点额度换算",
+      field: "display_type",
+      label: "站点额度显示类型（法币 / 积分）",
+      help: "选择站点额度卡片的显示单位样式（法币金额或原始积分）。",
+      aliases: ["额度显示类型", "显示单位样式", "display_type", "quota.display_type"],
+      location: { next: "manage", tab: "models", modelsTab: "quota", root: "#modelWorkspace", selector: '[data-qw-field="display_type"], #modelWorkspace' },
+    },
+  ]);
 
   return {
     ERRORS,

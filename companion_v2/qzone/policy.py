@@ -12,14 +12,17 @@ from __future__ import annotations
 from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime, timedelta
 import json
+from zoneinfo import ZoneInfo
 
 from companion_v2.execution.models import digest, encode, stamp
 from companion_v2.storage.runtime import StorageRuntime
 
+from .configuration import DEFAULTS, parse_life_publish_active_hours
 from .topics import allowed_scenes, normalize_scene, normalize_topic, topic_spec, validate_confidence
 
 
 KIND = "qzone.runtime.v1"
+LOCAL_TIMEZONE = ZoneInfo("Asia/Shanghai")
 COOLDOWN_STEPS = (12.0, 24.0, 24.0 * 7)
 FAILURE_MEMORY_SECONDS = 7 * 24 * 3600
 SIMILARITY_THRESHOLD = 8
@@ -45,6 +48,8 @@ class QzoneRuntimeState:
     topic_publish_count: dict = field(default_factory=dict)
     recent_publish_texts: tuple = ()
     recent_publish_media: tuple = ()
+    last_material_fingerprint: str = ""
+    life_gate: dict = field(default_factory=dict)
 
     @classmethod
     def restore(cls, value):
@@ -69,7 +74,9 @@ class QzoneRuntimeState:
                    recent_publish_texts=tuple(str(item)[:400] for item in
                                                (value.get("recent_publish_texts") or ()))[:RECENT_PUBLISH_TEXTS],
                    recent_publish_media=tuple(str(item) for item in
-                                              (value.get("recent_publish_media") or ()))[-RECENT_PUBLISH_TEXTS:])
+                                              (value.get("recent_publish_media") or ()))[-RECENT_PUBLISH_TEXTS:],
+                   last_material_fingerprint=str(value.get("last_material_fingerprint") or "")[:128],
+                   life_gate=dict(value["life_gate"]) if isinstance(value.get("life_gate"), dict) else {})
 
     def document(self):
         return asdict(self)
@@ -114,6 +121,53 @@ def clear_failure(state):
         return state
     return replace(state, auth_block_until="", auth_failure_count=0, last_auth_failure_reason="",
                    last_auth_failure_source="", last_auth_status="ready")
+
+
+def _resolve_timezone(timezone_name=None):
+    """Resolve an IANA timezone name, falling back cleanly to ``LOCAL_TIMEZONE``."""
+    if isinstance(timezone_name, ZoneInfo):
+        return timezone_name
+    if isinstance(timezone_name, str) and timezone_name.strip():
+        try:
+            return ZoneInfo(timezone_name.strip())
+        except (KeyError, ValueError):
+            return LOCAL_TIMEZONE
+    return LOCAL_TIMEZONE
+
+
+def local_day(at, timezone_name=None):
+    return at.astimezone(_resolve_timezone(timezone_name)).date().isoformat()
+
+
+def life_publish_pause_reason(settings, at, *, timezone_name=None):
+    if not settings.get("enabled"):
+        return "qzone_disabled"
+    if not settings.get("publish_enabled"):
+        return "publish_disabled"
+    if not settings.get("life_publish_enabled"):
+        return "life_publish_disabled"
+    return active_hours_pause_reason(settings, at, timezone_name=timezone_name)
+
+
+def active_hours_pause_reason(settings, at, *, timezone_name=None):
+    key = "life_publish_active_hours"
+    start, end = parse_life_publish_active_hours(settings.get(key, DEFAULTS[key]))
+    local = at.astimezone(_resolve_timezone(timezone_name))
+    minute = local.hour * 60 + local.minute
+    if start < end:
+        inside = start <= minute < end
+    else:
+        inside = minute >= start or minute < end
+    return "" if inside else "out_of_window"
+
+
+def life_publish_daily_limit_reached(state, settings, *, day):
+    try:
+        cap = max(1, int(settings.get("life_publish_max_daily") or 1))
+    except (TypeError, ValueError):
+        cap = 1
+    return (settings.get("daily_limits_enabled", True) and state.publish_day == day
+            and state.publish_count >= cap)
 
 
 def action_reason(state, settings, *, kind, at, day):
@@ -264,9 +318,14 @@ def publish_reason(state, settings, *, text, at, day, topic=None, scene=None,
                                       at=at, day=day)
         if reason:
             return reason
-    if media_key:
-        return "这条说说和刚发过的图文重复" if media_key in state.recent_publish_media else ""
     compact = "".join(str(text or "").split())
+    if media_key:
+        if media_key in state.recent_publish_media:
+            return "这条说说和刚发过的图文重复"
+        if len(compact) >= SIMILARITY_THRESHOLD and any(
+                "".join(previous.split()) == compact for previous in state.recent_publish_texts):
+            return "这条说说和刚发过的重复"
+        return ""
     if not compact:
         return "说说正文是空的"
     for previous in state.recent_publish_texts:
@@ -277,7 +336,7 @@ def publish_reason(state, settings, *, text, at, day, topic=None, scene=None,
     return ""
 
 
-def note_publish(state, *, text, at, day, topic=None, media_key=""):
+def note_publish(state, *, text, at, day, topic=None, media_key="", material_fingerprint=None):
     recent = (tuple([*state.recent_publish_texts, str(text)[:400]])[-RECENT_PUBLISH_TEXTS:]
               if str(text or "").strip() else state.recent_publish_texts)
     count = state.publish_count + 1 if state.publish_day == day else 1
@@ -285,6 +344,8 @@ def note_publish(state, *, text, at, day, topic=None, media_key=""):
                    last_action_at={**state.last_action_at, "publish": stamp(at)})
     if media_key:
         changes["recent_publish_media"] = (*state.recent_publish_media, media_key)[-RECENT_PUBLISH_TEXTS:]
+    if material_fingerprint is not None:
+        changes["last_material_fingerprint"] = str(material_fingerprint)[:128]
     if topic is not None:
         topic_key = normalize_topic(topic).value
         topic_day = dict(state.topic_publish_day)
@@ -295,6 +356,11 @@ def note_publish(state, *, text, at, day, topic=None, media_key=""):
         changes.update(topic_last_action_at={**state.topic_last_action_at, topic_key: stamp(at)},
                        topic_publish_day=topic_day, topic_publish_count=topic_count)
     return replace(state, **changes)
+
+
+def note_material_fingerprint(state, fingerprint):
+    """Record the latest published life-material fingerprint on runtime state."""
+    return replace(state, last_material_fingerprint=str(fingerprint or "")[:128])
 
 
 class QzoneRuntimeStore:
@@ -321,6 +387,25 @@ class QzoneRuntimeStore:
         except (ValueError, TypeError):
             return QzoneRuntimeState()
 
+    def update(self, owner_key, transform, *, at):
+        """Merge a background result into the latest state, including other actions."""
+        with self.runtime.transaction():
+            return self.write(owner_key, transform(self.read(owner_key)), at=at)
+
+    def claim_check(self, owner_key, kind, *, at, interval_minutes=None, timezone_name=None):
+        """Reserve a timed read or a once-per-role-day review before starting I/O."""
+        with self.runtime.transaction():
+            state = self.read(owner_key)
+            last = _moment(state.last_action_at.get(kind))
+            if last is not None:
+                if interval_minutes is not None:
+                    if at - last < timedelta(minutes=interval_minutes):
+                        return False
+                elif local_day(last, timezone_name) >= local_day(at, timezone_name):
+                    return False
+            self.write(owner_key, note_action(state, kind=kind, at=at), at=at)
+            return True
+
     def write(self, owner_key, state, *, at):
         view_id = self.view_id(owner_key)
         with self.runtime.transaction() as connection:
@@ -334,5 +419,5 @@ class QzoneRuntimeStore:
 
 __all__ = ["COOLDOWN_STEPS", "KIND", "QzoneRuntimeState", "QzoneRuntimeStore",
            "SHORT_TEXT_SIMILARITY_CHARS", "SIMILARITY_RATIO", "SIMILARITY_THRESHOLD",
-           "action_reason", "block_reason", "clear_failure", "ngram_shared", "note_action", "note_failure",
-           "note_publish", "publish_reason", "topic_reason"]
+           "action_reason", "active_hours_pause_reason", "block_reason", "clear_failure", "ngram_shared", "note_action", "note_failure",
+           "note_material_fingerprint", "note_publish", "publish_reason", "topic_reason"]

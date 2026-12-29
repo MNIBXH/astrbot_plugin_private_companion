@@ -28,6 +28,8 @@ class ReplyWebAPI:
         return [(PREFIX, self.status, ["GET"], "Read reply settings and recent diagnostics"),
                 (PREFIX + "/preview", self.preview, ["POST"], "Preview reply segmentation without model access"),
                 (PREFIX + "/configure", self.configure, ["POST"], "Save reply settings for subsequent turns"),
+                (PREFIX + "/reset-window", self.reset_window, ["POST"],
+                 "Reset window-layer reply overrides to inherit role defaults"),
                 (PREFIX + "/expression", self.expression, ["GET"], "Read the expression-learning bounds"),
                 (PREFIX + "/expression/configure", self.expression_configure, ["POST"],
                  "Save the expression-learning bounds"),
@@ -81,7 +83,7 @@ class ReplyWebAPI:
         return session, runtime, controller.now()
 
     def _attach_status_capabilities(self, session, observed_at, result, action):
-        if result.is_success and action in ("status", "configure"):
+        if result.is_success and action in ("status", "configure", "reset_window"):
             status = result.value if action == "status" else result.value["status"]
             status["tts"] = self._tts_catalog()
             # 附件解析器与视频工具是否装好，直接随设置一起下发，理解页不用另开接口。
@@ -106,7 +108,41 @@ class ReplyWebAPI:
                     "onnx": {"ready": False, "reason": "unavailable"},
                     "laya": {"ready": False, "mode": "", "model": "", "reason": "unavailable"},
                 }
+            try:
+                from .core_reply_cadence import passive_cadence_status
+                status["passive_cadence_status"] = passive_cadence_status(
+                    data_root=getattr(self.controller, "data_root", None),
+                    router=getattr(session.application, "router", None),
+                )
+            except Exception:
+                status["passive_cadence_status"] = {
+                    "laya": {"ready": False, "mode": "", "model": "", "reason": "unavailable"},
+                    "llm": {"ready": False, "task_kind": "", "task_label": ""},
+                }
         return result
+
+    @staticmethod
+    def _layer_query(query, *, allow_layer):
+        keys = set(query.keys()) if query else set()
+        if not allow_layer:
+            if keys:
+                raise TaskError("reply_request_invalid", "reply routes do not accept target overrides")
+            return ConfigLayer.ROLE, False
+        if keys - {"layer"}:
+            raise TaskError("reply_request_invalid", "reply routes do not accept target overrides")
+        if "layer" not in keys:
+            return ConfigLayer.ROLE, False
+        getlist = getattr(query, "getlist", None)
+        if callable(getlist):
+            values = getlist("layer")
+            if len(values) != 1:
+                raise TaskError("reply_request_invalid", "select role defaults or this conversation window")
+            raw_layer = values[0]
+        else:
+            raw_layer = query.get("layer")
+        if raw_layer not in ("role", "window"):
+            raise TaskError("reply_request_invalid", "select role defaults or this conversation window")
+        return ConfigLayer(raw_layer), True
 
     async def _run(self, action):
         from .web_api import outcome_response
@@ -114,12 +150,12 @@ class ReplyWebAPI:
             username = request.username
             if type(username) is not str or not username.strip() or username.startswith("api_key:"):
                 raise TaskError("dashboard_identity_required", "sign in to the AstrBot Dashboard")
-            if request.query:
-                raise TaskError("reply_request_invalid", "reply routes do not accept target overrides")
+            allow_layer = action in ("status", "preview", "configure", "reset_window")
+            layer, query_explicit = self._layer_query(request.query, allow_layer=allow_layer)
             data = None
             if action not in ("status", "expression"):
                 raw = await request.body()
-                if len(raw) > 300000:
+                if len(raw) > (16384 if action == "reset_window" else 300000):
                     raise ValueError("reply request is too large")
                 def unique(pairs):
                     result = {}
@@ -131,15 +167,29 @@ class ReplyWebAPI:
                 def finite(value):
                     raise ValueError("nonfinite value")
                 data = json.loads(raw.decode("utf-8"), object_pairs_hook=unique, parse_constant=finite)
-                expected = {"settings", "text"} if action == "preview" else {"operation_key", "edit_token", "changes"}
-                optional = {"image_count"} if action == "preview" else {"reset_to_inherit"} if action == "configure" else set()
+                if action == "preview":
+                    expected, optional = {"settings", "text"}, {"image_count"}
+                elif action == "configure":
+                    expected, optional = {"operation_key", "edit_token", "changes"}, {"reset_to_inherit", "layer"}
+                elif action == "reset_window":
+                    expected, optional = {"operation_key"}, {"fields", "edit_token", "layer"}
+                else:
+                    expected, optional = {"operation_key", "edit_token", "changes"}, set()
                 if (type(data) is not dict or not expected <= set(data)
                         or set(data) - expected - optional):
                     raise ValueError("unexpected or missing reply fields")
+                if "layer" in data:
+                    raw_body_layer = data.pop("layer")
+                    if raw_body_layer not in ("role", "window"):
+                        raise TaskError("reply_request_invalid", "select role defaults or this conversation window")
+                    body_layer = ConfigLayer(raw_body_layer)
+                    if query_explicit and body_layer is not layer:
+                        raise TaskError("reply_request_invalid", "conflicting configuration layer selection")
+                    layer = body_layer
 
             def execute(session, runtime, observed_at):
                 operator = dashboard_operator(runtime, username, at=observed_at)
-                manager = ReplyManagement(session.application, session.profile.target, layer=ConfigLayer.ROLE)
+                manager = ReplyManagement(session.application, session.profile.target, layer=layer)
                 if action == "status":
                     result = manager.status(operator)
                 elif action == "preview":
@@ -148,6 +198,8 @@ class ReplyWebAPI:
                     result = manager.expression_status(operator)
                 elif action == "expression_configure":
                     result = manager.expression_configure(operator, data)
+                elif action == "reset_window":
+                    result = manager.reset_window_overrides(operator, data)
                 else:
                     result = manager.configure(operator, data)
                 return self._attach_status_capabilities(session, observed_at, result, action)
@@ -173,7 +225,16 @@ class ReplyWebAPI:
         return await self._run("preview")
 
     async def configure(self):
-        return await self._run("configure")
+        result = await self._run("configure")
+        from .perception_summary_cache import invalidate_perception_cache
+        invalidate_perception_cache(self.controller, "model", "native_perception")
+        return result
+
+    async def reset_window(self):
+        result = await self._run("reset_window")
+        from .perception_summary_cache import invalidate_perception_cache
+        invalidate_perception_cache(self.controller, "model", "native_perception")
+        return result
 
     async def expression(self):
         return await self._run("expression")
@@ -418,17 +479,27 @@ class ReplyWebAPI:
 
     # ---- 防骚扰：判断、处置与黑名单目录 ----
 
-    def _harassment_runtime(self):
-        controller = self.controller
-        if getattr(controller, "_terminated", False):
-            raise TaskError("staging_host_terminated", "plugin is stopped")
-        runtime = getattr(controller, "runtime", None)
-        if runtime is None:
-            raise TaskError("staging_not_initialized", "load the V2 profile first")
+    async def _harassment_runtime(self):
+        from .management_identity import authorize_dashboard_request, current_request_username
+
+        username = current_request_username(request)
+        async with self.controller._control_lock:
+            controller = self.controller
+            if getattr(controller, "_terminated", False):
+                raise TaskError("staging_host_terminated", "plugin is stopped")
+            runtime = getattr(controller, "runtime", None)
+            if runtime is None:
+                raise TaskError("staging_not_initialized", "load the V2 profile first")
+        await authorize_dashboard_request(
+            controller,
+            username=username,
+            allow_api_key=False,
+            require_runtime=True,
+        )
         return runtime
 
     @staticmethod
-    async def _harassment_body(fields):
+    async def _harassment_body(fields, *, optional=()):
         raw = await request.body()
         if len(raw) > 200000:
             raise ValueError("harassment request is too large")
@@ -442,12 +513,16 @@ class ReplyWebAPI:
             return values
 
         data = json.loads(raw.decode("utf-8"), object_pairs_hook=unique)
-        if type(data) is not dict or set(data) != set(fields):
+        required = set(fields)
+        allowed = required | set(optional)
+        if type(data) is not dict or not (required <= set(data) <= allowed):
             raise ValueError("unexpected or missing harassment fields")
         return data
 
     def _harassment_snapshot(self, runtime, policy):
-        return {"settings": policy.read_settings(runtime),
+        settings, edit_token = policy.read_settings_with_token(runtime)
+        return {"settings": settings,
+                "edit_token": edit_token,
                 "entries": policy.entries(runtime),
                 "audit": policy.audit(runtime),
                 "reasons": policy.REASONS,
@@ -457,8 +532,7 @@ class ReplyWebAPI:
         from .web_api import outcome_response
         from companion_v2.relationships import harassment as policy
         try:
-            async with self.controller._control_lock:
-                runtime = self._harassment_runtime()
+            runtime = await self._harassment_runtime()
             snapshot = await asyncio.to_thread(self._harassment_snapshot, runtime, policy)
             return outcome_response(Outcome.success(snapshot))
         except TaskError as error:
@@ -470,13 +544,19 @@ class ReplyWebAPI:
         from .web_api import outcome_response
         from companion_v2.relationships import harassment as policy
         try:
-            data = await self._harassment_body({"changes"})
+            runtime = await self._harassment_runtime()
+            data = await self._harassment_body({"changes"}, optional=("edit_token",))
             if type(data["changes"]) is not dict:
                 raise ValueError("harassment changes must be an object")
-            async with self.controller._control_lock:
-                runtime = self._harassment_runtime()
-                policy.save_settings(runtime, data["changes"])
-                return outcome_response(Outcome.success(self._harassment_snapshot(runtime, policy)))
+            expected_token = data.get("edit_token")
+            if expected_token is not None and type(expected_token) is not str:
+                raise ValueError("harassment edit_token must be a string")
+
+            def _save():
+                policy.save_settings(runtime, data["changes"], expected_edit_token=expected_token)
+                return self._harassment_snapshot(runtime, policy)
+
+            return outcome_response(Outcome.success(await asyncio.to_thread(_save)))
         except TaskError as error:
             return outcome_response(Outcome.failed(error.code, str(error)))
         except (ValueError, TypeError, KeyError, UnicodeError, RecursionError, OverflowError):
@@ -486,19 +566,22 @@ class ReplyWebAPI:
         from .web_api import outcome_response
         from companion_v2.relationships import harassment as policy
         try:
+            runtime = await self._harassment_runtime()
             data = await self._harassment_body({"scope", "user_id", "hours", "note"})
             scope, user_id = data["scope"], data["user_id"]
             if type(scope) is not str or not scope or type(user_id) is not str or not user_id:
                 raise ValueError("block needs scope and user")
             hours = data["hours"] if type(data["hours"]) is int and 0 <= data["hours"] <= 8760 else 0
             note = data["note"] if type(data["note"]) is str else ""
-            async with self.controller._control_lock:
-                runtime = self._harassment_runtime()
+
+            def _apply():
                 policy.add_entry(runtime, scope=scope, user_id=user_id, kind="block",
                                  reasons=("manual",), evidence=note[:200], hours=hours)
                 policy.record_audit(runtime, scope=scope, user_id=user_id, action="manual_block",
                                     reasons=("manual",), evidence=note[:200])
-                return outcome_response(Outcome.success(self._harassment_snapshot(runtime, policy)))
+                return self._harassment_snapshot(runtime, policy)
+
+            return outcome_response(Outcome.success(await asyncio.to_thread(_apply)))
         except TaskError as error:
             return outcome_response(Outcome.failed(error.code, str(error)))
         except (ValueError, TypeError, KeyError, UnicodeError, RecursionError, OverflowError):
@@ -508,16 +591,19 @@ class ReplyWebAPI:
         from .web_api import outcome_response
         from companion_v2.relationships import harassment as policy
         try:
+            runtime = await self._harassment_runtime()
             data = await self._harassment_body({"scope", "user_id"})
             scope, user_id = data["scope"], data["user_id"]
             if type(scope) is not str or not scope or type(user_id) is not str or not user_id:
                 raise ValueError("unblock needs scope and user")
-            async with self.controller._control_lock:
-                runtime = self._harassment_runtime()
+
+            def _apply():
                 policy.remove_entry(runtime, scope=scope, user_id=user_id)
                 policy.record_audit(runtime, scope=scope, user_id=user_id, action="unblock",
                                     reasons=())
-                return outcome_response(Outcome.success(self._harassment_snapshot(runtime, policy)))
+                return self._harassment_snapshot(runtime, policy)
+
+            return outcome_response(Outcome.success(await asyncio.to_thread(_apply)))
         except TaskError as error:
             return outcome_response(Outcome.failed(error.code, str(error)))
         except (ValueError, TypeError, KeyError, UnicodeError, RecursionError, OverflowError):
@@ -527,18 +613,21 @@ class ReplyWebAPI:
         from .web_api import outcome_response
         from companion_v2.relationships import harassment as policy
         try:
+            runtime = await self._harassment_runtime()
             data = await self._harassment_body({"scope", "user_id", "hours"})
             scope, user_id, hours = data["scope"], data["user_id"], data["hours"]
             if type(scope) is not str or not scope or type(user_id) is not str or not user_id:
                 raise ValueError("extend needs scope and user")
             if type(hours) is not int or not 0 <= hours <= 8760:
                 raise ValueError("extend hours is invalid")
-            async with self.controller._control_lock:
-                runtime = self._harassment_runtime()
+
+            def _apply():
                 policy.extend_entry(runtime, scope=scope, user_id=user_id, hours=hours)
                 policy.record_audit(runtime, scope=scope, user_id=user_id, action="extend",
                                     reasons=(), evidence=f"{hours} 小时" if hours else "永久")
-                return outcome_response(Outcome.success(self._harassment_snapshot(runtime, policy)))
+                return self._harassment_snapshot(runtime, policy)
+
+            return outcome_response(Outcome.success(await asyncio.to_thread(_apply)))
         except TaskError as error:
             return outcome_response(Outcome.failed(error.code, str(error)))
         except (ValueError, TypeError, KeyError, UnicodeError, RecursionError, OverflowError):
@@ -548,19 +637,22 @@ class ReplyWebAPI:
         from .web_api import outcome_response
         from companion_v2.relationships import harassment as policy
         try:
+            runtime = await self._harassment_runtime()
             data = await self._harassment_body({"scope", "user_id", "note"})
             scope, user_id = data["scope"], data["user_id"]
             if type(scope) is not str or not scope or type(user_id) is not str or not user_id:
                 raise ValueError("false positive needs scope and user")
             note = data["note"] if type(data["note"]) is str else ""
-            async with self.controller._control_lock:
-                runtime = self._harassment_runtime()
+
+            def _apply():
                 entry = policy.entry_for(runtime, scope, user_id)
                 reasons = tuple(entry.get("reasons") or ()) if entry else ()
                 policy.remove_entry(runtime, scope=scope, user_id=user_id)
                 policy.record_audit(runtime, scope=scope, user_id=user_id, action="false_positive",
                                     reasons=reasons, evidence=note[:200])
-                return outcome_response(Outcome.success(self._harassment_snapshot(runtime, policy)))
+                return self._harassment_snapshot(runtime, policy)
+
+            return outcome_response(Outcome.success(await asyncio.to_thread(_apply)))
         except TaskError as error:
             return outcome_response(Outcome.failed(error.code, str(error)))
         except (ValueError, TypeError, KeyError, UnicodeError, RecursionError, OverflowError):
@@ -570,9 +662,8 @@ class ReplyWebAPI:
         from .web_api import outcome_response
         from companion_v2.relationships import harassment as policy
         try:
+            runtime = await self._harassment_runtime()
             await self._harassment_body({"scope"})
-            async with self.controller._control_lock:
-                runtime = self._harassment_runtime()
 
             def load_export():
                 return {
@@ -593,6 +684,7 @@ class ReplyWebAPI:
         from .web_api import outcome_response
         from companion_v2.relationships import harassment as policy
         try:
+            runtime = await self._harassment_runtime()
             data = await self._harassment_body({"document"})
             document = data["document"]
             if type(document) is not dict:
@@ -603,13 +695,14 @@ class ReplyWebAPI:
                 raise ValueError("import settings must be an object")
             if entries is not None and type(entries) is not list:
                 raise ValueError("import entries must be a list")
-            async with self.controller._control_lock:
-                runtime = self._harassment_runtime()
+
+            def _apply():
                 if settings:
                     policy.save_settings(runtime, {key: settings[key] for key in settings
                                                    if key in policy.DEFAULTS})
                 for item in (entries or [])[:policy.MAX_ENTRIES]:
-                    if type(item) is not dict or type(item.get("scope")) is not str                             or type(item.get("user_id")) is not str:
+                    if type(item) is not dict or type(item.get("scope")) is not str \
+                            or type(item.get("user_id")) is not str:
                         continue
                     policy.add_entry(runtime, scope=item["scope"], user_id=item["user_id"],
                                      kind="block" if item.get("kind") != "cooldown" else "cooldown",
@@ -620,7 +713,9 @@ class ReplyWebAPI:
                                          1, int((item["until"] - policy.now_value()) / 3600)))
                 policy.record_audit(runtime, scope="(import)", user_id="(import)", action="import",
                                     reasons=(), evidence=f"{len(entries or [])} 条")
-                return outcome_response(Outcome.success(self._harassment_snapshot(runtime, policy)))
+                return self._harassment_snapshot(runtime, policy)
+
+            return outcome_response(Outcome.success(await asyncio.to_thread(_apply)))
         except TaskError as error:
             return outcome_response(Outcome.failed(error.code, str(error)))
         except (ValueError, TypeError, KeyError, UnicodeError, RecursionError, OverflowError):

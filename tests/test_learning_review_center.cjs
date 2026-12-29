@@ -391,8 +391,9 @@ test("learning-hub.css 清理串扰、非法 -var()、双栏独立滚动、对�
   assert.match(hubCss, /\.learning-review-workspace \.lh-review-empty-state\{/);
   assert.match(hubCss, /@container learning-hub \(max-width:820px\)/);
 
-  // 选中行与三色语义徽章对比度分离（无伪装融合）
-  assert.match(hubCss, /\.learning-review-workspace \.lh-review-row-wrap\.is-selected\{[^}]*border-color:var\(--t-accent\);background:var\(--t-surface-raised\);box-shadow:inset 3px 0 0 var\(--t-accent-solid\)/);
+  // 选中行与三色语义徽章对比度分离（无伪装融合），且使用圆角防裁切内缩 ::before 胶囊竖条
+  assert.match(hubCss, /\.learning-review-workspace \.lh-review-row-wrap\.is-selected\{[^}]*border-color:var\(--t-accent\);background:var\(--t-surface-raised\)/);
+  assert.match(hubCss, /\.learning-review-workspace \.lh-review-row-wrap\.is-selected::before\{[^}]*border-radius:var\(--r-pill\);background:var\(--t-accent-solid\)/);
   assert.match(hubCss, /\.learning-review-workspace \.lh-review-meta-grid\{[^}]*grid-template-columns:minmax\(0,1\.8fr\) minmax\(0,0\.9fr\) minmax\(0,0\.9fr\)/);
   assert.match(hubCss, /\.learning-review-workspace \.lh-review-type\.is-growth\{background:var\(--t-accent-quiet\);color:var\(--t-accent-ink\)\}/);
   assert.match(hubCss, /\.learning-review-workspace \.lh-review-type\.is-style\{background:var\(--t-warn-quiet\);color:var\(--t-warn-ink\)\}/);
@@ -400,9 +401,9 @@ test("learning-hub.css 清理串扰、非法 -var()、双栏独立滚动、对�
 
   // 学习工作台通用响应式修复：外框圆角与内层单行滚动轨解耦 + 窄容器尾部柔和渐隐 + 5 列看板 auto-fit 防挤压
   assert.match(hubCss, /\.learning-hub\{[^}]*container-type:inline-size;container-name:learning-hub/);
-  assert.match(hubCss, /\.learning-hub-nav\{[^}]*border:1px solid var\(--t-line\);border-radius:var\(--r-md\)/);
+  assert.match(hubCss, /\.learning-hub-nav\{[^}]*border:1px solid var\(--t-line\);border-radius:var\(--t-tab-track-radius\)/);
   assert.match(hubCss, /\.learning-hub-tabs\{[^}]*display:flex;flex-wrap:nowrap[^}]*overflow-x:auto/);
-  assert.match(hubCss, /\.learning-hub-tab\.is-active,\.learning-hub-tab\.is-active:hover\{[^}]*background:var\(--t-accent-solid\);color:var\(--t-on-solid\)/);
+  assert.match(hubCss, /\.learning-hub-tab\.is-active,\.learning-hub-tab\.is-active:hover\{[^}]*background:var\(--t-tab-active-bg\);color:var\(--t-tab-active-fg\)/);
   assert.match(hubCss, /@container learning-hub \(max-width:740px\)\{[\s\S]*?\.learning-hub-tabs\{[\s\S]*?mask-image:linear-gradient\(to right,black 0,black calc\(100% - 22px\),transparent 100%\)/);
   assert.match(hubCss, /\.lh-overview-lanes\{[^}]*grid-template-columns:repeat\(auto-fit,minmax\(min\(220px,100%\),1fr\)\)/);
   const posMedia1320 = hubCss.indexOf("@media(max-width:1320px)");
@@ -413,4 +414,218 @@ test("learning-hub.css 清理串扰、非法 -var()、双栏独立滚动、对�
     posMedia1320 > 0 && posMedia1320 < posMedia880 && posMedia880 < posContainer740 && posContainer740 < posMedia520,
     "学习导航断点必须按 1320 -> 880 -> 740 -> 520 严格降序排列，避免宽断点覆盖窄容器",
   );
+});
+
+test("审阅中心按 unavailable_reason 准确展示文案，不将窗口轮换误报为依据不可读取", async () => {
+  const h = createHarness({
+    style: [
+      {
+        signal_id: "s-rotated",
+        source_kind: "conversation_input",
+        proposal: "窗口轮换条目",
+        created_at: "2026-11-30T10:00:00+08:00",
+        actions: ["reject"],
+        unavailable_reason: "expression_rule_window_rotated",
+        view_token: "t-rot",
+        evidence: [],
+      },
+      {
+        signal_id: "s-revoked",
+        source_kind: "conversation_input",
+        proposal: "样本已撤回条目",
+        created_at: "2026-11-30T09:00:00+08:00",
+        actions: ["reject"],
+        unavailable_reason: "expression_rule_review_revoked",
+        view_token: "t-rev",
+        evidence: [],
+      },
+      {
+        signal_id: "s-damaged",
+        source_kind: "conversation_input",
+        proposal: "依据损坏条目",
+        created_at: "2026-11-30T08:00:00+08:00",
+        actions: ["reject"],
+        unavailable_reason: "expression_sample_changed",
+        view_token: "t-dmg",
+        evidence: [],
+      },
+      {
+        signal_id: "s-unknown",
+        source_kind: "conversation_input",
+        proposal: "未知原因条目",
+        created_at: "2026-11-30T07:00:00+08:00",
+        actions: ["reject"],
+        unavailable_reason: "some_legacy_reason",
+        view_token: "t-unk",
+        evidence: [],
+      },
+    ],
+  });
+  await h.mount();
+
+  const detailHtml = () => h.root.innerHTML.slice(h.root.innerHTML.indexOf('<article class="lh-review-detail">'));
+
+  h.click("[data-review-select]", {reviewSelect: "role-a::style::s-rotated"});
+  assert.match(detailHtml(), /该条目所属会话窗口已轮换，无法在当前窗口采纳。/);
+  assert.doesNotMatch(detailHtml(), /依据已不可读取，只能驳回。/);
+
+  h.click("[data-review-select]", {reviewSelect: "role-a::style::s-revoked"});
+  assert.match(detailHtml(), /相关样本审批已撤回或驳回，无法采纳。/);
+
+  h.click("[data-review-select]", {reviewSelect: "role-a::style::s-damaged"});
+  assert.match(detailHtml(), /依据原文已不可读取，无法采纳，只能驳回。/);
+
+  h.click("[data-review-select]", {reviewSelect: "role-a::style::s-unknown"});
+  assert.match(detailHtml(), /依据已不可读取，只能驳回。/);
+
+  h.page.unmount();
+});
+
+test("进展核实因目标升版过期时展示真实标题与清晰版本提示，仅目标真不可读时兜底目标已不可读取", async () => {
+  const h = createHarness({
+    growth: [
+      {
+        review_id: "g-stale-v3",
+        growth_id: "goal-water",
+        growth_title: "每天喝水 2000ml",
+        base_revision: 2,
+        current_revision: 3,
+        current_state: "active",
+        progress_note: null,
+        created_at: "2026-12-01T12:00:00+08:00",
+        actions: ["reject"],
+        unavailable_reason: "growth_revision_conflict",
+        view_token: "t-v3",
+        evidence: [],
+      },
+      {
+        review_id: "g-stale-legacy",
+        growth_id: "goal-sleep",
+        growth_title: "规律作息",
+        base_revision: 2,
+        progress_note: null,
+        created_at: "2026-12-01T11:30:00+08:00",
+        actions: ["reject"],
+        unavailable_reason: "growth_revision_conflict",
+        view_token: "t-leg",
+        evidence: [],
+      },
+      {
+        review_id: "g-stale-achieved",
+        growth_id: "goal-done",
+        growth_title: "完成水彩初阶练习",
+        base_revision: 2,
+        current_revision: 3,
+        current_state: "achieved",
+        progress_note: null,
+        created_at: "2026-12-01T11:00:00+08:00",
+        actions: ["reject"],
+        unavailable_reason: "growth_revision_conflict",
+        view_token: "t-ach",
+        evidence: [],
+      },
+      {
+        review_id: "g-receipt-changed",
+        growth_id: "goal-water",
+        growth_title: "每天喝水 2000ml",
+        base_revision: 2,
+        current_revision: 2,
+        current_state: "active",
+        progress_note: null,
+        created_at: "2026-12-01T10:30:00+08:00",
+        actions: ["reject"],
+        unavailable_reason: "growth_progress_receipt_changed",
+        view_token: "t-rcpt",
+        evidence: [],
+      },
+      {
+        review_id: "g-review-gone",
+        growth_id: "goal-water",
+        growth_title: "每天喝水 2000ml",
+        base_revision: 2,
+        progress_note: null,
+        created_at: "2026-12-01T10:00:00+08:00",
+        actions: ["reject"],
+        unavailable_reason: "growth_progress_review_unavailable",
+        view_token: "t-gone",
+        evidence: [],
+      },
+      {
+        review_id: "g-scope-mismatch",
+        growth_id: "goal-water",
+        growth_title: "每天喝水 2000ml",
+        base_revision: 2,
+        progress_note: null,
+        created_at: "2026-12-01T09:30:00+08:00",
+        actions: ["reject"],
+        unavailable_reason: "source_scope_mismatch",
+        view_token: "t-scope",
+        evidence: [],
+      },
+      {
+        review_id: "g-deleted",
+        growth_id: "goal-missing",
+        growth_title: null,
+        base_revision: 2,
+        progress_note: null,
+        created_at: "2026-12-01T09:00:00+08:00",
+        actions: ["reject"],
+        unavailable_reason: "growth_record_unavailable",
+        view_token: "t-del",
+        evidence: [],
+      },
+      {
+        review_id: "g-unknown",
+        growth_id: "goal-unknown",
+        growth_title: null,
+        base_revision: 2,
+        progress_note: null,
+        created_at: "2026-12-01T08:30:00+08:00",
+        actions: ["reject"],
+        unavailable_reason: "some_unknown_growth_reason",
+        view_token: "t-unk-g",
+        evidence: [],
+      },
+    ],
+  });
+  await h.mount();
+
+  const detailHtml = () => h.root.innerHTML.slice(h.root.innerHTML.indexOf('<article class="lh-review-detail">'));
+
+  h.click("[data-review-select]", {reviewSelect: "role-a::growth::g-stale-v3"});
+  assert.match(detailHtml(), /<h2>每天喝水 2000ml<\/h2>/);
+  assert.doesNotMatch(detailHtml(), /目标已不可读取/);
+  assert.match(detailHtml(), /该成长目标已更新至第 3 版，这条基于第 2 版的进展建议已过期，直接驳回清理即可。/);
+  assert.doesNotMatch(detailHtml(), /依据已不可读取，只能驳回。/);
+  assert.doesNotMatch(detailHtml(), /data-review-stage="accept"/);
+  assert.match(detailHtml(), /data-review-stage="reject"/);
+
+  h.click("[data-review-select]", {reviewSelect: "role-a::growth::g-stale-legacy"});
+  assert.match(detailHtml(), /<h2>规律作息<\/h2>/);
+  assert.doesNotMatch(detailHtml(), /目标已不可读取/);
+  assert.match(detailHtml(), /该成长目标已更新至新版本，这条基于旧版本的进展建议已过期，直接驳回清理即可。/);
+
+  h.click("[data-review-select]", {reviewSelect: "role-a::growth::g-stale-achieved"});
+  assert.match(detailHtml(), /<h2>完成水彩初阶练习<\/h2>/);
+  assert.match(detailHtml(), /该成长目标已达成（当前第 3 版），这条基于第 2 版的进展建议已过期，直接驳回清理即可。/);
+
+  h.click("[data-review-select]", {reviewSelect: "role-a::growth::g-receipt-changed"});
+  assert.match(detailHtml(), /<h2>每天喝水 2000ml<\/h2>/);
+  assert.match(detailHtml(), /这条进展对应的原始经历记录已变更或撤回，无法再采纳，只能驳回。/);
+
+  h.click("[data-review-select]", {reviewSelect: "role-a::growth::g-review-gone"});
+  assert.match(detailHtml(), /这条进展审阅记录已失效，请刷新列表或驳回清理。/);
+
+  h.click("[data-review-select]", {reviewSelect: "role-a::growth::g-scope-mismatch"});
+  assert.match(detailHtml(), /原始依据所属会话范围与当前视图不一致，无法采纳，只能驳回。/);
+
+  h.click("[data-review-select]", {reviewSelect: "role-a::growth::g-deleted"});
+  assert.match(detailHtml(), /<h2>目标已不可读取<\/h2>/);
+  assert.match(detailHtml(), /对应的成长目标已不存在或不在当前授权范围内，无法采纳，只能驳回。/);
+
+  h.click("[data-review-select]", {reviewSelect: "role-a::growth::g-unknown"});
+  assert.match(detailHtml(), /<h2>目标已不可读取<\/h2>/);
+  assert.match(detailHtml(), /依据已不可读取，只能驳回。/);
+
+  h.page.unmount();
 });

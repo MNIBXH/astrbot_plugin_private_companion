@@ -36,8 +36,13 @@
     voice_group_ja_provider_id: "群聊 · 日语语音扩展",
     voice_group_en_provider_id: "群聊 · 英语语音扩展",
     voice_probability: "语音触发概率", voice_cooldown_seconds: "语音冷却（秒）",
+    voice_min_speech_chars: "极短纯文字免配音字数阈值",
     voice_max_speech_chars: "单段朗读上限", voice_timeout_seconds: "合成超时（秒）",
     voice_trigger_keywords: "语音触发词", voice_extra_prompt: "语音表达偏好",
+    voice_asmr_enabled: "启用 ASMR 语音适配", voice_asmr_mode: "ASMR 触发方式",
+    voice_asmr_reference_id: "ASMR 专属轻声音色 ID", voice_asmr_dsp_profile: "声学贴耳处理",
+    voice_asmr_ear_motion: "双耳声像方位", voice_asmr_qq_stereo_mode: "QQ 端双耳发送方式",
+    voice_asmr_room_tone: "静室氛围微底噪",
     enable_private_image_self_recognition: "启用图片转述增强",
     private_image_self_recognition_hint: "图片自我识别线索",
     enable_private_image_vision_cache: "复用重复图片转述", private_image_vision_cache_max_items: "图片转述缓存上限",
@@ -73,8 +78,17 @@
     voice_position: {before_text: "文字前", after_text: "文字后", after_media: "所有组件后"},
     voice_language: {zh: "中文", ja: "日语", en: "英语"},
     voice_foreign_text_mode: {original: "原文", translation: "中文译文", bilingual: "双语"},
+    voice_asmr_mode: {auto: "自动感知", always: "始终开启", manual: "仅主动要求"},
+    voice_asmr_dsp_profile: {off: "关闭", close_whisper: "贴耳温润降齿音（兼容 QQ 语音条）", binaural_ear: "双耳 3D 空间立体声（耳机最佳）"},
+    voice_asmr_ear_motion: {auto: "由角色自动决定", gentle_sway: "轻柔左右耳移动", center_close: "正中贴耳"},
+    voice_asmr_qq_stereo_mode: {voice_bubble_mono_safe: "QQ 语音条（自动转单声道防刺耳）", stereo_file: "立体声 MP3 文件（保留真双耳）"},
+    voice_asmr_room_tone: {off: "关闭", night_quiet: "静谧夜室微风（-52 dB）"},
     image_position: {after_text: "文字后", before_text: "文字前"},
     video_understanding_oversize_action: {compress: "自动压缩后再发送", truncate: "截断至最大时长并压缩", reject: "超出限制时直接拒收"},
+  };
+  const replyHelps = {
+    streaming: "开启后会边生成边逐条发气泡；开启整段语音或表情包时文字照常先发，语音和表情包在文字发完后顺手补发，不再整轮干等。",
+    streaming_mode: "默认推荐「边生成边发送」：边生成边逐条发气泡，整段语音与文字后表情包会在文字发完后顺手补发；仅语音或文字前发语音/表情包时会自动收齐。",
   };
   /* 主回复页已经停用「整段回复」，并把旧值 all 视为句中去重。
      成员页复用同一份回复设置，历史值读回时也要先归一，否则下拉框会
@@ -107,8 +121,11 @@
       "voice_delivery_mode", "voice_position", "voice_language", "voice_foreign_text_mode", "voice_provider_id",
       "voice_zh_provider_id", "voice_ja_provider_id", "voice_en_provider_id",
       "voice_private_zh_provider_id", "voice_private_ja_provider_id", "voice_private_en_provider_id",
-      "voice_probability", "voice_cooldown_seconds", "voice_max_speech_chars", "voice_timeout_seconds",
-      "voice_trigger_keywords", "voice_extra_prompt"]},
+      "voice_probability", "voice_cooldown_seconds", "voice_min_speech_chars", "voice_max_speech_chars", "voice_timeout_seconds",
+      "voice_trigger_keywords", "voice_extra_prompt",
+      "voice_asmr_enabled", "voice_asmr_mode", "voice_asmr_reference_id",
+      "voice_asmr_dsp_profile", "voice_asmr_ear_motion",
+      "voice_asmr_qq_stereo_mode", "voice_asmr_room_tone"]},
     {title: "图片理解", fields: ["image_understanding_private_enabled", "astrbot_animated_image_understanding_enabled",
       "enable_private_image_self_recognition", "private_image_self_recognition_hint",
       "enable_private_image_vision_cache", "private_image_vision_cache_max_items",
@@ -442,6 +459,9 @@
     const input = element(rows ? "textarea" : options ? "select" : "input");
     input.name = name;
     input.setAttribute("aria-label", label);
+    if (section === "person_learning") {
+      input.setAttribute("data-search-key", `person.learning.${name}`);
+    }
     input.disabled = state.busy || state.loading || !!state.sectionErrors[section] || !!state.settingsError
       || !!state.pendingSave || !state.sections[section];
     if (boolean) { input.type = "checkbox"; input.checked = value; input.setAttribute("role", "switch"); }
@@ -641,21 +661,13 @@
       ["关系", profile.role_relation || "未设置"],
       ["称呼", profile.default_nickname || "未设置"],
     ], state.authorization?.identity_tier || person.identity_tier));
-    const factsBlock = block("关系设定", "");
-    if (core) {
-      factsBlock.body.append(facts([
-        ["对用户的称呼", profile.default_nickname], ["关系定位", profile.role_relation],
-        ["性别", profile.user_gender], ["生日/纪念日", profile.user_birthday],
-        ["职业", profile.user_occupation], ["相处方式", profile.interaction], ["其他补充", profile.extra],
-      ]));
-    } else {
-      const naming = element("div", undefined, "member-fields");
-      for (const name of ["default_nickname", "role_relation", "user_gender", "user_birthday", "user_occupation"])
-        naming.append(field(state, "profile", name, fieldLabels[name]));
-      factsBlock.body.append(naming,
-        field(state, "profile", "interaction", fieldLabels.interaction, {rows: 4}),
-        field(state, "profile", "extra", fieldLabels.extra, {rows: 3}));
-    }
+    const factsBlock = block("关系设定", core ? "选择同一 Bot、角色和私聊用户时，此处与陪伴小屋「与我的关系」共享资料。" : "");
+    const naming = element("div", undefined, "member-fields");
+    for (const name of ["default_nickname", "role_relation", "user_gender", "user_birthday", "user_occupation"])
+      naming.append(field(state, "profile", name, fieldLabels[name]));
+    factsBlock.body.append(naming,
+      field(state, "profile", "interaction", fieldLabels.interaction, {rows: 4}),
+      field(state, "profile", "extra", fieldLabels.extra, {rows: 3}));
     pane.append(factsBlock.root);
     return pane;
   }
@@ -851,6 +863,18 @@
       ["每日实际联系上限", contact.max_contacts_24h != null ? contact.max_contacts_24h + " 条" : "跟随全局"],
       ["最小间隔", contact.interval_seconds != null ? Math.round(contact.interval_seconds / 60) + " 分钟" : "跟随全局"],
     ]));
+    const agreement = state.sections?.contact?.contact_agreement;
+    if (agreement) {
+      const section = element("section", undefined, "member-schedule-diagnostic");
+      const condition = agreement.mode === "until_message" ? "等对方下次发消息"
+        : "暂停至 " + diagnosticTime(agreement.until);
+      const resume = element("button", "解除约定", "secondary");
+      resume.type = "button";
+      resume.disabled = state.busy || state.loading || Boolean(state.pendingSave);
+      resume.addEventListener("click", () => resumeContact(activePerson(), state, agreement.revision));
+      section.append(element("h4", "本次私聊的暂停约定"), element("p", condition), resume);
+      pane.append(section);
+    }
     pane.append(contactScheduleDiagnostic(state));
     const switchesBlock = block("主动联系", "仅此用户");
     const switches = element("div", undefined, "member-switches");
@@ -985,6 +1009,26 @@
     return Number.isNaN(date.getTime()) ? "时间无法解析" : new Intl.DateTimeFormat("zh-CN", {
       month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit",
     }).format(date);
+  }
+  async function resumeContact(person, state, revision) {
+    if (state.busy || state.loading || state.pendingSave) return;
+    const services = current.services;
+    state.busy = true;
+    redraw(state);
+    try {
+      const result = unwrap(await services.bridge.apiPost(ROOT + "/settings", {
+        subject_id: person.subject_id, route: routeOf(person), operation_key: operation(),
+        sections: {contact: {resume_agreement: revision}},
+      }, {timeoutMs: MEMBER_SETTINGS_TIMEOUT_MS}));
+      adoptSettings(state, result, true);
+      notify(state, "已解除本次暂停约定。后续联系按现有设置安排。");
+    } catch (error) {
+      await load(person);
+      notify(state, errorText(error, "解除结果待核对，请查看最新的暂停约定。"), true);
+    } finally {
+      state.busy = false;
+      redraw(state);
+    }
   }
   function contactScheduleDiagnostic(state) {
     const section = element("section", undefined, "member-schedule-diagnostic");
@@ -1121,6 +1165,9 @@
         [item.id, [item.id, item.model, item.voice].filter(Boolean).join(" · ")])),
     } : null;
     wrapper.append(field(state, "reply", name, label, {rows, choices: providerChoices}));
+    if (replyHelps[name]) {
+      wrapper.append(element("small", replyHelps[name], "detail-subtitle member-reply-hint"));
+    }
     const source = element("small", provenance.explicit ? "此用户覆盖" : "跟随角色默认", "member-reply-source");
     wrapper.append(source);
     if (provenance.explicit) {
@@ -1725,7 +1772,7 @@
     }
     panel.append(body);
     if (canConfigure && (state.pendingSave || state.pane === "contact" || state.pane === "reply"
-        || state.pane === "relationship" && !isCore
+        || state.pane === "relationship"
         || [...state.dirty].some(token => token.startsWith("person.") || token.startsWith("person_learning.")))) {
       panel.append(savebar(state));
     }
