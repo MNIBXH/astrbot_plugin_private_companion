@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
+from pathlib import Path
 
 from astrbot.api.web import request
 
@@ -13,8 +15,12 @@ from companion_v2.foundation.refs import ScopeKind, ScopeRef
 from companion_v2.identity_policy.object_access import ObjectAccessPolicy
 
 from ..management_identity import dashboard_operator
-from .service import ensure_huawei_health_service
+from ..native_extensions.settings import ExtensionSettings
+from ..perception_summary_cache import cache_get, cache_set, invalidate_perception_cache
+from ..unified_health import UnifiedHealthStore
+from .service import HealthDataEmpty, ensure_huawei_health_service
 from .vendor.hw_auth import HuaweiAuthError
+from .vendor.hw_client import AuthExpired
 
 
 PREFIX = "/astrbot_plugin_private_companion/huawei-health"
@@ -40,27 +46,29 @@ class HuaweiHealthWebAPI:
             (PREFIX + "/refresh", self.refresh, ["POST"], "Refresh Huawei health summary"),
         ]
 
-    def _authorize(self):
+    @staticmethod
+    def _authorize(runtime, username, at):
+        operator = dashboard_operator(runtime, username, at=at)
+        require(ObjectAccessPolicy(runtime).feature_access(
+            operator,
+            scope=ScopeRef(runtime.installation_id, "companion", ScopeKind.SYSTEM, "page.management"),
+            action="memory.manage", observed_at=at,
+        ))
+
+    async def _service(self):
         controller = self.controller
         if controller._terminated:
             raise TaskError("staging_host_terminated", "plugin is stopped")
         username = request.username
         if type(username) is not str or not username.strip() or username.startswith("api_key:"):
             raise TaskError("dashboard_identity_required", "sign in to the AstrBot Dashboard")
-        if controller.runtime is None:
+        runtime = controller.runtime
+        if runtime is None:
             raise TaskError("staging_not_initialized", "load the V2 profile first")
-        operator = dashboard_operator(controller.runtime, username, at=controller.now())
-        require(ObjectAccessPolicy(controller.runtime).feature_access(
-            operator,
-            scope=ScopeRef(controller.runtime.installation_id, "companion", ScopeKind.SYSTEM,
-                           "page.management"),
-            action="memory.manage", observed_at=controller.now(),
-        ))
-        return operator
-
-    async def _service(self):
-        self._authorize()
-        return await ensure_huawei_health_service(self.controller, logger=logger)
+        await asyncio.to_thread(self._authorize, runtime, username, controller.now())
+        if controller._terminated or controller.runtime is not runtime:
+            raise TaskError("staging_host_terminated", "plugin changed while resolving dashboard access")
+        return await ensure_huawei_health_service(controller, logger=logger)
 
     @staticmethod
     def _selected_scope(body):
@@ -104,11 +112,59 @@ class HuaweiHealthWebAPI:
             "huawei_health_request_invalid", str(error) or "Huawei Health request failed")
         return outcome_response(Outcome.failed(normalized.code, str(normalized)))
 
+    @staticmethod
+    async def _read_mobile_snapshots_summary(controller) -> dict:
+        registry = getattr(controller, "native_extensions", None)
+        service = registry.service("reality") if registry is not None else None
+        directory = getattr(service, "data_dir", None)
+        if directory is None:
+            runtime = getattr(controller, "runtime", None)
+            root = getattr(runtime, "data_root", None) or getattr(controller, "data_root", None)
+            if root is not None:
+                directory = ExtensionSettings.data_directory(root, "reality")
+        path = Path(directory) / UnifiedHealthStore.DATABASE_FILENAME if directory is not None else None
+        return await asyncio.to_thread(UnifiedHealthStore.read_dashboard_summary, path)
+
+    @classmethod
+    async def read_cached_status(cls, controller, *, bypass_cache: bool = False):
+        from .service import _SERVICES, get_huawei_health_service
+        if not bypass_cache:
+            hit, cached = cache_get(controller, "huawei_health", "status")
+            if hit:
+                return cached
+        runtime = getattr(controller, "runtime", None)
+        root = getattr(runtime, "data_root", None) or getattr(controller, "data_root", None)
+        if root is not None:
+            data_dir = Path(root) / "huawei_health"
+            if str(data_dir) not in _SERVICES and not data_dir.exists():
+                unconfigured = {
+                    "bound": False,
+                    "cookie": {"exists": False, "count": 0, "mtime": ""},
+                    "token": {"cached": False, "valid": False, "left": 0, "obtained_at": ""},
+                    "credentials": {"state": "absent"},
+                    "login": {"state": "IDLE"},
+                    "browser": {"path": "", "found": False},
+                    "latest": None,
+                    "summary_available": False,
+                    "data_dir": str(data_dir),
+                    "mobile_snapshots": await cls._read_mobile_snapshots_summary(controller),
+                }
+                cache_set(controller, "huawei_health", "status", unconfigured)
+                return unconfigured
+        service = await asyncio.to_thread(get_huawei_health_service, controller, logger=logger)
+        await service.initialize()
+        data = dict(await service.status())
+        data["mobile_snapshots"] = await cls._read_mobile_snapshots_summary(controller)
+        cache_set(controller, "huawei_health", "status", data)
+        return data
+
     async def status(self):
         from ..web_api import outcome_response
         try:
-            service = await self._service()
-            return outcome_response(self._ok(await service.status()))
+            await self._service()
+            data = await self.read_cached_status(
+                self.controller, bypass_cache=request.query.get("refresh") == "1")
+            return outcome_response(self._ok(data))
         except (TaskError, ValueError, RuntimeError) as error:
             return self._failure(error)
         except Exception as error:
@@ -128,6 +184,7 @@ class HuaweiHealthWebAPI:
                 raise ValueError("cookie 内容为空")
             service = await self._service()
             count = await service.import_cookie(text, fields)
+            invalidate_perception_cache(self.controller, "huawei_health")
             return outcome_response(self._ok({"imported": count, "status": await service.status()}))
         except HuaweiAuthError as error:
             # Keep the specific reason (missing CASTGC/sid, mixed formats, bad
@@ -144,6 +201,7 @@ class HuaweiHealthWebAPI:
         try:
             service = await self._service()
             await service.clear_cookie()
+            invalidate_perception_cache(self.controller, "huawei_health")
             return outcome_response(self._ok({"cleared": True, "status": await service.status()}))
         except (TaskError, ValueError, RuntimeError, OSError) as error:
             return self._failure(error)
@@ -159,6 +217,7 @@ class HuaweiHealthWebAPI:
                 raise ValueError("invalid credential request")
             service = await self._service()
             saved = await service.save_credentials(body.get("account"), body.get("password"))
+            invalidate_perception_cache(self.controller, "huawei_health")
             return outcome_response(self._ok({"saved": saved, "status": await service.status()}))
         except (TaskError, ValueError, RuntimeError, OSError) as error:
             return self._failure(error)
@@ -171,6 +230,7 @@ class HuaweiHealthWebAPI:
         try:
             service = await self._service()
             cleared = await service.clear_credentials()
+            invalidate_perception_cache(self.controller, "huawei_health")
             return outcome_response(self._ok({"cleared": cleared, "status": await service.status()}))
         except (TaskError, ValueError, RuntimeError, OSError) as error:
             return self._failure(error)
@@ -190,6 +250,7 @@ class HuaweiHealthWebAPI:
                 prefer_auto=body.get("prefer_auto", False) is True,
                 visible_fallback=body.get("visible_fallback", False) is True,
             )
+            invalidate_perception_cache(self.controller, "huawei_health")
             return outcome_response(self._ok(result))
         except (TaskError, ValueError, RuntimeError, OSError) as error:
             return self._failure(error)
@@ -211,10 +272,13 @@ class HuaweiHealthWebAPI:
         from ..web_api import outcome_response
         try:
             body = await self._json_body()
+            self._selected_scope(body)
             if set(body) != {"code"} or type(body.get("code")) is not str:
                 raise ValueError("invalid SMS code request")
             service = await self._service()
-            return outcome_response(self._ok(await service.submit_sms(body["code"])))
+            result = await service.submit_sms(body["code"])
+            invalidate_perception_cache(self.controller, "huawei_health")
+            return outcome_response(self._ok(result))
         except (TaskError, ValueError, RuntimeError, OSError) as error:
             return self._failure(error)
         except Exception:
@@ -224,10 +288,13 @@ class HuaweiHealthWebAPI:
         from ..web_api import outcome_response
         try:
             body = await self._json_body()
+            self._selected_scope(body)
             if set(body) != {"choice"} or body.get("choice") not in ("true", "false", "later"):
                 raise ValueError("invalid trust choice")
             service = await self._service()
-            return outcome_response(self._ok(await service.submit_trust(body["choice"])))
+            result = await service.submit_trust(body["choice"])
+            invalidate_perception_cache(self.controller, "huawei_health")
+            return outcome_response(self._ok(result))
         except (TaskError, ValueError, RuntimeError, OSError) as error:
             return self._failure(error)
         except Exception:
@@ -237,7 +304,9 @@ class HuaweiHealthWebAPI:
         from ..web_api import outcome_response
         try:
             service = await self._service()
-            return outcome_response(self._ok(await service.cancel_login()))
+            result = await service.cancel_login()
+            invalidate_perception_cache(self.controller, "huawei_health")
+            return outcome_response(self._ok(result))
         except (TaskError, ValueError, RuntimeError, OSError) as error:
             return self._failure(error)
         except Exception:
@@ -247,8 +316,15 @@ class HuaweiHealthWebAPI:
         from ..web_api import outcome_response
         try:
             service = await self._service()
-            latest = await service.refresh_summary(force=True)
+            try:
+                latest = await service.refresh_summary(force=True)
+            finally:
+                invalidate_perception_cache(self.controller, "huawei_health")
             return outcome_response(self._ok({"latest": latest, "status": await service.status()}))
+        except (AuthExpired, HuaweiAuthError):
+            return self._failure(TaskError("huawei_health_auth_required", "请在健康感知页完成华为账号验证"))
+        except HealthDataEmpty:
+            return self._failure(TaskError("huawei_health_no_data", "华为运动健康暂无可用记录"))
         except (TaskError, ValueError, RuntimeError, OSError) as error:
             return self._failure(error)
         except Exception:

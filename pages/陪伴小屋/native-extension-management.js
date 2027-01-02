@@ -1,6 +1,8 @@
-/* Explicit management actions; background refreshes only read local snapshots. */
+/* Visible MiHome cards refresh read-only power states. Writes require an explicit action. */
 "use strict";
 window.CompanionNativeExtensionManagement = (() => {
+  const MIHOME_REFRESH_MS = 30000;
+  const stalePower = status => status?.stale || (status?.observedAt && Date.now() - status.observedAt > 3 * MIHOME_REFRESH_MS);
   const escape = value => String(value ?? "").replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
   const qrSource = value => /^data:image\/(png|jpeg|webp);base64,[A-Za-z0-9+/=]+$/.test(String(value || "")) ? value : "";
   const cameraPreviewSource = value => /^data:image\/jpeg;base64,[A-Za-z0-9+/=]+$/.test(String(value || "")) ? value : "";
@@ -8,10 +10,9 @@ window.CompanionNativeExtensionManagement = (() => {
     scan_camera:"扫描摄像头", consent_camera:"更新摄像头确认", update_camera_policy:"保存摄像头策略", connect:"连接 VTube Studio", request_auth:"请求 VTS 授权", list_hotkeys:"读取热键",
     scan_audio:"扫描音频设备", select_audio:"保存音频输出", test_audio:"播放设备测试音", request_audio_consent:"准备本人音频授权", revoke_audio_consent:"撤销音频授权",
     update_audio_policy:"保存语音策略", save:"保存早晨照料", disable:"关闭早晨照料", stop_session:"停止本次叫醒", test:"试听一次", cancel_reminder:"取消提醒",
-    xiangqi_install:"下载 Pikafish 引擎", xiangqi_check:"检测象棋引擎",
-    cloudflared_install:"下载 cloudflared", cloudflared_check:"检测 cloudflared",
-    tunnel_start:"启动临时公网", tunnel_stop:"停止临时公网"};
+  };
   actionNames.test_camera = "测试摄像头调用";
+  actionNames.mihome_control_power = "切换设备电源";
   const errors = {
     native_extension_inactive:"模块已暂停，请先启用模块再操作。",
     native_management_unavailable:"管理操作尚未就绪，请重新读取状态。",
@@ -33,16 +34,6 @@ window.CompanionNativeExtensionManagement = (() => {
     native_vts_authorization_required:"请在 VTube Studio 开启 API，并点击请求 VTS 授权。",
     native_vts_action_timeout:"操作超时，请核对 VTube Studio 连接，并在授权弹窗中点允许后重新连接。",
     native_vts_action_failed:"VTube Studio 操作未完成，请检查连接和设备状态。",
-    native_game_download_disabled:"当前配置已禁止自动下载，请先在下方设置中开启允许下载或填写本地路径。",
-    native_game_configured_path_active:"已配置自定义象棋引擎路径，请先清空自定义路径再执行托管下载，或直接核对本地文件。",
-    native_game_xiangqi_install_failed:"Pikafish 象棋引擎下载或解压失败，请检查网络、py7zr 依赖或改填本地引擎路径。",
-    native_game_xiangqi_check_failed:"Pikafish 象棋引擎自检未通过，请确认可执行文件与 pikafish.nnue 在同一目录且可执行。",
-    native_game_cloudflared_install_failed:"cloudflared 下载失败，请检查网络，或改用局域网 / 固定 HTTPS 地址。",
-    native_game_tunnel_failed:"临时公网通道启动失败，请确认 cloudflared 可用且网络可访问 Cloudflare。",
-    native_game_server_disabled:"游戏网页服务尚未启用，请先在下方设置中启用网页服务并保存。",
-    native_game_external_url_configured:"已配置固定外部访问地址，无需启动临时公网通道。",
-    native_game_active_games_exist:"当前仍有进行中的对局，请等待对局结束后再停止公网通道。",
-    native_game_action_failed:"游戏管理操作未完成，请刷新状态核对配置后再试。",
   };
   class Management {
     constructor(root, options) {
@@ -54,18 +45,36 @@ window.CompanionNativeExtensionManagement = (() => {
       this.audioOpen = saved?.audioOpen || false; this.audioDraft = saved?.audioDraft || null;
       this.cameraTestResult = saved?.cameraTestResult || null; this.cameraPreview = saved?.cameraPreview || null;
       this.mihomeFeedback = null;
-      this.mihomeManage = false;
+      const home = saved?.mihome || {};
+      this.mihomeManage = home.manage === true;
+      this.mihomeEdits = home.edits || new Map();
+      this.mihomeEditRevision = home.revision;
+      this.mihomeFilter = home.filter || "all";
+      this.mihomeQuery = home.query || "";
+      this.mihomeRoom = home.room || "";
+      this.mihomeType = home.type || "";
+      this.mihomePrefsKey = `companion.mihome.view.${window.CompanionProduct?.scopeKey?.() || "local"}`;
+      let preferences;
+      try { preferences = JSON.parse(window.safeLocalGet?.(this.mihomePrefsKey) || "{}"); } catch {}
+      this.mihomeView = preferences?.view === "list" ? "list" : "cards";
+      this.mihomeFavorites = new Set(Array.isArray(preferences?.favorites) ? preferences.favorites : []);
+      this.mihomeDrafts = new Map();
       this.mihomeOpen = new Set();
-      this.mihomeProfiles = {};
-      this.mihomeStatus = {};
+      this.mihomeProfiles = Object.create(null);
+      this.mihomeStatus = Object.create(null);
+      this.mihomeBindings = new Map();
       this.click = event => this.onClick(event);
       this.change = event => this.onChange(event);
+      this.input = event => this.mihomeInput(event.target);
+      root.addEventListener("input", this.input);
       root.addEventListener("click", this.click); root.addEventListener("change", this.change);
       this.render();
     }
-    current() { return this.alive && this.root.isConnected !== false; }
+    current() { return this.alive && this.root.isConnected !== false && this.options.isCurrent?.() !== false; }
     stop() {
       this.alive = false; clearTimeout(this.timer); this.timer = null;
+      clearTimeout(this.mihomeTimer);
+      this.root.removeEventListener("input", this.input);
       this.root.removeEventListener("click", this.click); this.root.removeEventListener("change", this.change);
     }
     update(record) { this.saveCameraDraft(); this.record = record; if (this.current()) this.render(); }
@@ -78,26 +87,39 @@ window.CompanionNativeExtensionManagement = (() => {
       this.message = message; this.failed = failed;
       const node = this.root.querySelector("[data-native-action-notice]");
       if (node) { node.textContent = message; node.classList.toggle("is-error", failed); }
+      const editNotice = this.root.querySelector("[data-mihome-edit-notice]");
+      if (editNotice) editNotice.textContent = failed ? message : "";
     }
     render() {
-      if (!["reality", "live", "game"].includes(this.name)) { this.root.innerHTML = ""; return; }
+      if (!["reality", "live"].includes(this.name)) { this.root.innerHTML = ""; return; }
       if (!this.record.management) {
-        const heading = this.name === "game" ? "游戏引擎与公网访问管理" : "连接与设备管理";
+        const heading = "连接与设备管理";
         this.root.innerHTML = `<section class="native-management"><h4>${heading}</h4><p>管理状态尚未读取。</p><button class="button small" type="button" data-native-management-refresh>重新读取管理状态</button><p data-native-action-notice role="status" aria-live="polite"></p></section>`;
-      } else this.root.innerHTML = this.name === "reality" ? this.reality() : this.name === "game" ? this.game() : this.live();
+      } else this.root.innerHTML = this.name === "reality" ? this.reality() : this.live();
       const icons = this.root.querySelectorAll?.("[data-lucide]");
       if (icons?.length && window.lucide?.createIcons) {
         window.lucide.createIcons({ nodes: [...icons], attrs: { "aria-hidden": "true" } });
       }
-      if (this.name === "reality") {
-        const cameraBody = this.root.querySelector("[data-native-camera-details] .native-management-body");
-        if (cameraBody) cameraBody.insertAdjacentHTML("beforeend",
-          `<div class="native-management-actions">${this.button("test_camera")}</div>${this.cameraTestMarkup()}`);
-      }
       this.updateButtons(); this.notice(this.message || "", this.failed);
+      this.filterMihome();
       this.scheduleRead();
+      this.scheduleMihomeRefresh();
     }
     reality() {
+      const data = this.record.management;
+      const cameraOnly = this.options.device === "camera";
+      const homeOnly = this.options.device === "mihome";
+      return `<div class="native-management">
+        ${homeOnly ? '<p class="mihome-notice" data-native-action-notice role="status" aria-live="polite"></p>' : ""}
+        ${cameraOnly ? "" : this.homeManagement()}
+        ${homeOnly ? "" : this.camera(data)}
+        ${cameraOnly || homeOnly ? "" : this.audio(data)}
+        <div class="native-management-bottom">
+          ${cameraOnly ? "" : '<button class="button small" type="button" data-native-management-refresh>刷新管理状态</button>'}
+          ${homeOnly ? "" : '<p data-native-action-notice role="status" aria-live="polite"></p>'}
+        </div></div>`;
+    }
+    homeManagement() {
       const data = this.record.management, mi = data.mihome || {}, auth = mi.auth || {}, login = mi.login || {};
       const available = mi.available !== false && (mi.available === true || !!mi.auth || !!mi.login);
       const logged = auth.logged_in === true || login.credential_present === true;
@@ -113,15 +135,51 @@ window.CompanionNativeExtensionManagement = (() => {
       const qrNoticeMarkup = available && !logged && login.status === "waiting_scan" && !login.qr_available
         ? `<p class="native-management-login-detail">二维码图片未能显示或已过期，请重新发起扫码登录。</p>` : "";
       const devicesMarkup = this.mihomeDevices(mi, logged, available);
-      return `<div class="native-management"><details open><summary>米家账号与设备 <span>${escape(state)}</span></summary><div class="native-management-body"><div class="native-management-actions">${this.button("mihome_start_login", logged ? "重新扫码登录" : "扫码登录")}${this.button("mihome_login_status")}${this.button("mihome_sync_devices", undefined, logged ? "" : "data-native-requires-login")}${this.button("mihome_logout", undefined, logged ? "" : "data-native-requires-login")}</div>${qrMarkup}<p class="native-management-muted">${escape(!available ? mi.reason || "米家管理状态暂不可读取，请刷新核对。" : login.message || auth.last_login_error || "")}</p>${loginDetailMarkup}${qrNoticeMarkup}${devicesMarkup}${mi.snapshot_at ? `<small class="native-management-muted">最近同步：${escape(mi.snapshot_at)}</small>` : ""}</div></details>${this.camera(data)}${this.audio(data)}<div class="native-management-bottom"><button class="button small" type="button" data-native-management-refresh>刷新管理状态</button><p data-native-action-notice role="status" aria-live="polite"></p></div></div>`;
+      const message = !available ? mi.reason || "米家管理状态暂不可读取，请刷新核对。"
+        : logged && !login.running ? auth.last_login_error : login.message || auth.last_login_error;
+      if (this.options.device === "mihome" && logged && available) {
+        return `<div class="mihome-account-bar">
+          <details>
+            <summary aria-label="米家账号，${escape(state)}"><i data-lucide="circle-user-round"></i><span class="mihome-account-name">米家账号</span><span>${escape(state)}</span><i data-lucide="chevron-down"></i></summary>
+            <div class="mihome-account-menu">
+              ${this.button("mihome_login_status")}
+              ${this.button("mihome_logout")}
+            </div>
+          </details>
+          ${mi.snapshot_at ? `<small>同步于 ${escape(mi.snapshot_at)}</small>`
+            : mi.devices?.length && !mi.devices.some(device => device.room_name) ? "<small>同步设备可获取房间信息</small>" : ""}
+          ${this.button("mihome_sync_devices")}
+        </div>${devicesMarkup}`;
+      }
+      return `<details open><summary>米家账号与设备 <span>${escape(state)}</span></summary>
+        <div class="native-management-body">
+          <div class="native-management-actions mihome-account">
+            ${this.button("mihome_start_login", logged ? "重新扫码登录" : "扫码登录")}
+            ${this.button("mihome_login_status")}
+            ${this.button("mihome_sync_devices", undefined, logged ? "" : "data-native-requires-login")}
+            ${this.button("mihome_logout", undefined, logged ? "" : "data-native-requires-login")}
+          </div>
+          ${qrMarkup}${message ? `<p class="native-management-muted">${escape(message)}</p>` : ""}
+          ${loginDetailMarkup}${qrNoticeMarkup}${devicesMarkup}
+          ${mi.snapshot_at ? `<small class="native-management-muted">最近同步：${escape(mi.snapshot_at)}</small>` : ""}
+        </div></details>`;
     }
     mihomeStringList(value) {
       if (Array.isArray(value)) return value.map(item => String(item || "").trim()).filter(Boolean);
       if (typeof value === "string") return value.split(/[\r\n,，]+/).map(item => item.trim()).filter(Boolean);
       return [];
     }
+    mihomePolicy(mi) {
+      const settings = this.record.settings?.mihome || {}, managed = mi.tool_settings || {};
+      const control = {...settings.control_tool, ...managed.control_tool};
+      const allowed = new Set(this.mihomeStringList(control.allowed_devices));
+      const readonly = (managed.enable_readonly_tool ?? settings.enable_readonly_tool) === true;
+      return {control, allowed, readonly};
+    }
     mihomeDevices(mi, logged, available) {
       const devices = Array.isArray(mi.devices) ? mi.devices : [];
+      const policy = this.mihomePolicy(mi);
+      this.restoreMihomeReadings(mi, logged && available ? devices : [], policy);
       if (!devices.length) {
         const title = !available ? "米家还在准备" : logged ? "还没有同步到设备" : "先登录米家账号";
         const note = !available ? "米家运行时暂不可用，稍后刷新管理状态。"
@@ -130,13 +188,7 @@ window.CompanionNativeExtensionManagement = (() => {
         return `<div class="mihome-empty"><span class="mihome-empty-icon"><i data-lucide="house-plug"></i></span>
           <strong>${title}</strong><p>${note}</p></div>`;
       }
-      const settings = this.record.settings?.mihome || {}, managed = mi.tool_settings || {};
-      const storedControl = settings.control_tool && typeof settings.control_tool === "object" ? settings.control_tool : {};
-      const managedControl = managed.control_tool && typeof managed.control_tool === "object" ? managed.control_tool : {};
-      const control = {...managedControl, ...storedControl};
-      const allowed = new Set(this.mihomeStringList(control.allowed_devices));
-      const readonly = settings.enable_readonly_tool === true
-        || settings.enable_readonly_tool === undefined && managed.enable_readonly_tool === true;
+      const {control, allowed, readonly} = policy;
       const controlEnabled = control.enable === true;
       const categories = Array.isArray(mi.categories) && mi.categories.length ? mi.categories : ["无类别"];
       const mappingRows = Array.isArray(mi.mappings) ? mi.mappings : [];
@@ -148,19 +200,21 @@ window.CompanionNativeExtensionManagement = (() => {
         const alias = (Array.isArray(device.aliases) ? device.aliases : [])[0] || "";
         const configured = categoryFor(alias);
         if (configured && configured !== "无类别") return configured;
+        const effective = device.mappings?.[0]?.effective_category;
+        if (effective && effective !== "无类别") return effective;
         const model = String(device.model || "").toLowerCase();
-        if (/acpartner|aircondition|lumi\.ac/.test(model)) return "空调类别";
+        if (/acpartner|aircondition|lumi\.ac|\.airc\./.test(model)) return "空调类别";
         if (/plug|socket|adswb|switch/.test(model)) return "开关类别";
         if (/speaker|sound|wifispeaker/.test(model)) return "音箱类别";
         if (/lamp|light|yeelink/.test(model)) return "灯";
-        if (/diffuser/.test(model)) return "香薰机";
+        if (/diffuser/.test(model)) return "香薰机类别";
         if (/vacuum|sweep/.test(model)) return "扫地机类别";
         if (/sensor_ht|thermo/.test(model)) return "温湿度计类别";
         return configured || "无类别";
       };
       const glyphFor = category => ({"空调类别":"snowflake", "净化器类别":"wind", "风扇类别":"fan",
         "扫地机类别":"bot", "音箱类别":"speaker", "开关类别":"toggle-left", "灯":"lightbulb",
-        "香薰机":"droplets", "温湿度计类别":"thermometer", "体脂秤类别":"scale",
+        "香薰机类别":"droplets", "温湿度计类别":"thermometer", "体脂秤类别":"scale",
         "热水器类别":"flame", "路由器":"router", "门磁传感器类别":"door-open",
         "燃气传感器类别":"flame-kindling"}[category] || "cpu");
       const roomOf = device => String(device.room_name || "").trim() || "未分组";
@@ -174,133 +228,478 @@ window.CompanionNativeExtensionManagement = (() => {
       rooms.sort((left, right) => (left.room === "未分组" ? 1 : 0) - (right.room === "未分组" ? 1 : 0));
       const online = devices.filter(device => device.online === true).length;
       const offline = devices.filter(device => device.online === false).length;
-      const named = devices.filter(device => (device.aliases || []).length > 0);
-      const controllable = named.filter(device => (device.aliases || []).some(alias => allowed.has(alias))).length;
-      const locked = named.filter(device => !(device.aliases || []).some(alias => allowed.has(alias))).length;
+      const unknown = devices.length - online - offline;
+      const summary = [online ? `${online} 台在线` : "", offline ? `${offline} 台离线` : "",
+        unknown ? `${unknown} 台待同步在线状态` : ""].filter(Boolean).join(" · ");
       const manage = this.mihomeManage === true;
+      const types = [...new Set(devices.map(categoryOf))];
+      const roomNames = rooms.map(group => group.room);
+      if (!roomNames.includes(this.mihomeRoom)) this.mihomeRoom = "";
+      if (!types.includes(this.mihomeType)) this.mihomeType = "";
+      const choices = (values, selected) => values.map(value =>
+        `<option value="${escape(value)}"${value === selected ? " selected" : ""}>${escape(value)}</option>`).join("");
       const roomGlyph = room => ({"卧室":"bed-double", "客厅":"sofa", "书房":"book-open",
         "餐厅":"utensils", "厨房":"cooking-pot", "浴室":"bath", "阳台":"sun",
         "玄关":"door-open", "儿童房":"baby", "衣帽间":"shirt"}[room] || "door-closed");
-      const roomMarkup = rooms.map(group => `<section class="mihome-room">
+      const roomMarkup = rooms.map(group => `<section class="mihome-room" data-room="${escape(group.room)}">
         <header class="mihome-room-head"><i class="mihome-room-icon" data-lucide="${roomGlyph(group.room)}"></i><h4>${escape(group.room)}</h4><span class="mihome-room-rule"></span><small>${group.devices.length} 台</small></header>
-        <div class="mihome-cards">${group.devices.map(device => this.mihomeCard(device, {
-          allowed, readonly, controlEnabled, manage, categories, room: group.room, category: categoryOf(device),
-          glyph: glyphFor(categoryOf(device)), categoryOptions: categories
-            .map(name => `<option value="${escape(name)}"${name === categoryOf(device) ? " selected" : ""}>${escape(name)}</option>`).join(""),
-        })).join("")}</div></section>`).join("");
-      const pendingAliases = devices.flatMap(device => Array.isArray(device.aliases) ? device.aliases : [])
-        .filter(alias => typeof alias === "string" && alias.trim() && !allowed.has(alias));
+        <div class="mihome-cards">${group.devices.map(device => {
+          const category = categoryOf(device);
+          const info = {allowed, readonly, controlEnabled, room:group.room, category, glyph:glyphFor(category)};
+          if (!manage) return this.mihomeCard(device, info);
+          const aliases = device.aliases?.length ? device.aliases : [""];
+          return aliases.map(alias => this.mihomeEditor(device, alias, info, categories, categoryFor(alias))).join("");
+        }).join("")}</div></section>`).join("");
       const notes = [];
       if (!readonly) notes.push(`<span>状态读取未开启。</span><button class="button small" type="button" data-native-mihome-readonly>启用状态读取</button>`);
-      if (pendingAliases.length && !locked) notes.push(`<button class="button small" type="button" data-native-mihome-allow-all>允许全部设备 · ${pendingAliases.length}</button>`);
+      if (!controlEnabled) notes.push(`<span>设备控制已关闭。</span><button class="button small" type="button" data-native-mihome-enable-control>启用设备控制</button>`);
       if (controlEnabled && control.admin_only !== false) notes.push(`<span class="mihome-note"><i data-lucide="shield-check"></i>控制只允许核心管理员发起</span>`);
-      const feedback = this.mihomeFeedback ? `<div class="mihome-feedback${this.mihomeFeedback.failed ? " is-error" : ""}" role="status"><strong>${escape(this.mihomeFeedback.alias || "设备")}</strong><span>${escape(this.mihomeFeedback.message || "")}</span></div>` : "";
-      return `<section class="mihome-home">
+      const filters = [["all", "全部"], ["favorite", "常用"], ["on", "已开启"], ["allowed", "已授权"], ["locked", "待授权"], ["offline", "离线"]];
+      const canRefresh = logged && readonly && devices.some(device => device.power_supported !== false
+        && !device.missing_from_cloud && device.online !== false && device.aliases?.some(alias => allowed.has(alias)));
+      return `<section class="mihome-home" data-view="${manage ? "manage" : this.mihomeView}">
         <header class="mihome-hero">
           <div class="mihome-hero-copy">
-            <span class="mihome-eyebrow">小米智能家居</span>
-            <h3>家里现在 <em>${online}</em> 台在线</h3>
-            <p>共 ${devices.length} 台设备${locked ? ` · ${locked} 台等待授权` : ""}${offline ? ` · ${offline} 台离线` : ""}</p>
+            <h3>${manage ? "管理设备" : "我的设备"} <em>${devices.length}</em></h3>
+            <p>${manage ? "清空别名移除映射，改名需重新授权。" : summary}</p>
           </div>
-          <div class="mihome-hero-side">
-            <div class="mihome-stats">
-              <span><i class="mihome-stat-dot is-online"></i>在线<strong>${online}</strong></span>
-              <span><i class="mihome-stat-dot is-control"></i>可控<strong>${controllable}</strong></span>
-              <span><i class="mihome-stat-dot is-locked"></i>待授权<strong>${locked}</strong></span>
+          ${manage ? "" : `<div class="mihome-hero-side">
+            <div class="mihome-tools">
+              ${canRefresh ? '<button class="mihome-manage" type="button" data-native-mihome-refresh><i data-lucide="refresh-cw"></i>刷新开关</button>' : ""}
+              <button class="mihome-manage is-primary" type="button" data-native-mihome-manage><i data-lucide="list-checks"></i>管理设备</button>
             </div>
-            <button class="mihome-manage" type="button" data-native-mihome-manage aria-pressed="${manage}"><i data-lucide="${manage ? "check" : "pencil"}"></i>${manage ? "完成纠正" : "纠正设备"}</button>
-          </div>
+            ${canRefresh ? `<small data-mihome-refresh-info>${escape(this.mihomeRefreshInfo || "每 30 秒更新开关状态")}</small>` : ""}
+          </div>`}
         </header>
+        <div class="mihome-toolbar">
+          <label class="mihome-search"><i data-lucide="search"></i><input type="search" data-native-mihome-search value="${escape(this.mihomeQuery)}" aria-label="搜索米家设备、别名或型号" placeholder="搜索设备或别名"></label>
+          <select data-mihome-room aria-label="筛选房间"><option value="">全部房间</option>${choices(roomNames, this.mihomeRoom)}</select>
+          <select data-mihome-type aria-label="筛选类别"><option value="">全部类别</option>${types.map(type =>
+            `<option value="${escape(type)}"${this.mihomeType === type ? " selected" : ""}>${escape(type === "无类别" ? "其他" : type.replace(/类别$/, ""))}</option>`).join("")}</select>
+          ${manage ? "" : `<div class="mihome-views" role="group" aria-label="设备布局">${[["cards","layout-grid","卡片"],["list","list","列表"]].map(([view, icon, label]) =>
+            `<button type="button" data-mihome-view="${view}" title="${label}视图" aria-label="${label}视图" aria-pressed="${this.mihomeView === view}"><i data-lucide="${icon}"></i></button>`).join("")}</div>`}
+        </div>
+        <div class="mihome-filters" role="group" aria-label="筛选设备">${filters.map(([key, label]) =>
+          `<button type="button" data-mihome-filter="${key}" aria-pressed="${this.mihomeFilter === key}">${label}<span></span></button>`).join("")}
+          <button type="button" data-mihome-reset hidden>清除筛选</button>
+        </div>
+        ${manage ? `<div class="mihome-savebar">
+          <div class="mihome-batch">
+            <span data-mihome-match-count></span>
+            <button type="button" data-mihome-batch="true">批量授权</button>
+            <button type="button" data-mihome-batch="false">批量撤销</button>
+          </div>
+          <div class="mihome-tools">
+            <span data-mihome-dirty role="status"></span>
+            <button class="mihome-manage" type="button" data-native-mihome-manage>取消</button>
+            <button class="mihome-manage is-primary" type="button" data-native-mihome-save-mappings>保存修改</button>
+          </div>
+          <span data-mihome-edit-notice role="alert"></span>
+        </div>` : ""}
+        <div class="mihome-empty" data-mihome-no-results hidden><span data-mihome-empty-text></span></div>
         ${roomMarkup}
-        ${manage ? `<div class="mihome-savebar"><span>改完别名或类别后保存；清空别名等于停止控制这台设备。</span><button class="button small" type="button" data-native-mihome-save-mappings>保存映射</button></div>` : ""}
-        ${notes.length ? `<div class="mihome-policy">${notes.join("")}</div>` : ""}${feedback}</section>`;
+        ${!manage && notes.length ? `<div class="mihome-policy">${notes.join("")}</div>` : ""}</section>`;
     }
-    mihomeCard(device, {allowed, readonly, controlEnabled, manage, room, category, glyph, categoryOptions}) {
+    filterMihome() {
+      const empty = this.root.querySelector("[data-mihome-no-results]");
+      if (!empty) return;
+      const query = this.mihomeQuery.trim().toLowerCase();
+      const counts = {all:0, favorite:0, allowed:0, on:0, locked:0, offline:0};
+      let visible = 0;
+      for (const group of this.root.querySelectorAll(".mihome-room")) {
+        let shown = 0;
+        const inRoom = !this.mihomeRoom || group.dataset.room === this.mihomeRoom;
+        for (const card of group.querySelectorAll("[data-native-mihome-row]")) {
+          const match = inRoom && (!this.mihomeType || card.dataset.category === this.mihomeType)
+            && card.dataset.search.includes(query);
+          const flags = {all:true, favorite:this.mihomeFavorites.has(card.dataset.did),
+            allowed:card.dataset.allowed === "true", on:card.dataset.tone === "on",
+            locked:card.dataset.allowed === "false", offline:card.dataset.tone === "offline"};
+          if (match) {
+            for (const key of Object.keys(counts)) {
+              if (flags[key]) counts[key]++;
+            }
+          }
+          card.hidden = !match || !flags[this.mihomeFilter];
+          if (!card.hidden) shown++;
+        }
+        group.hidden = !shown;
+        group.querySelector(".mihome-room-head small").textContent = `${shown} ${this.mihomeManage ? "项" : "台"}`;
+        visible += shown;
+      }
+      empty.hidden = visible > 0;
+      const tip = this.root.querySelector("[data-mihome-empty-text]");
+      if (tip) tip.textContent = this.mihomeFilter === "favorite" && !this.mihomeFavorites.size
+        ? "点设备名称旁的星标，就能在这里快速找到它。" : "没有匹配的设备";
+      const reset = this.root.querySelector("[data-mihome-reset]");
+      if (reset) reset.hidden = this.mihomeFilter === "all" && !query && !this.mihomeRoom && !this.mihomeType;
+      for (const button of this.root.querySelectorAll("[data-mihome-filter]")) {
+        const key = button.dataset.mihomeFilter;
+        button.setAttribute("aria-pressed", String(this.mihomeFilter === key));
+        button.querySelector("span").textContent = counts[key];
+      }
+      if (this.mihomeManage) this.updateMihomeEditBar();
+    }
+    setMihomeView(view) {
+      this.mihomeView = view;
+      this.root.querySelector(".mihome-home").dataset.view = view;
+      for (const button of this.root.querySelectorAll("[data-mihome-view]")) {
+        button.setAttribute("aria-pressed", String(button.dataset.mihomeView === view));
+      }
+      this.saveMihomePreferences();
+    }
+    favoriteMihome(button) {
+      const did = button.dataset.mihomeFavorite;
+      if (this.mihomeFavorites.has(did)) this.mihomeFavorites.delete(did);
+      else this.mihomeFavorites.add(did);
+      button.setAttribute("aria-pressed", String(this.mihomeFavorites.has(did)));
+      this.saveMihomePreferences();
+      this.filterMihome();
+    }
+    saveMihomePreferences() {
+      window.safeLocalSet?.(this.mihomePrefsKey, JSON.stringify({
+        view:this.mihomeView, favorites:[...this.mihomeFavorites],
+      }));
+    }
+    restoreMihomeReadings(mi, devices, {allowed, readonly}) {
+      const bindings = new Map();
+      for (const device of devices) {
+        if (device.missing_from_cloud) continue;
+        const binding = JSON.stringify([mi.auth?.last_login_at, device.did, device.model, device.mappings, readonly]);
+        for (const alias of device.aliases || []) {
+          if (allowed.has(alias)) bindings.set(alias, binding);
+        }
+      }
+      for (const [alias, previous] of this.mihomeBindings) {
+        if (bindings.get(alias) === previous) continue;
+        delete this.mihomeStatus[alias];
+        delete this.mihomeProfiles[alias];
+        this.mihomeDrafts.delete(alias);
+        this.mihomeOpen.delete(alias);
+        if (this.mihomeFeedback?.alias === alias) this.mihomeFeedback = null;
+      }
+      this.mihomeBindings = bindings;
+      if (!readonly) return;
+      for (const device of devices) {
+        const power = device.power_state;
+        if (!power) continue;
+        for (const alias of device.aliases || []) {
+          if (!bindings.has(alias)) continue;
+          const previous = this.mihomeStatus[alias];
+          if (typeof power.on !== "boolean" || !Number.isFinite(power.observed_at)) {
+            if (power.readable === false) {
+              this.mihomeStatus[alias] = {...previous, stale:true, powerUnavailable:true,
+                readable:false, writable:power.writable};
+            } else if (power.stale) this.mihomeStatus[alias] = {...previous, stale:true};
+            continue;
+          }
+          const observedAt = power.observed_at * 1000;
+          if (previous?.observedAt > observedAt) continue;
+          const stale = power.stale || (previous?.observedAt === observedAt && previous.stale);
+          this.mihomeStatus[alias] = {
+            properties:{...previous?.properties, on:power.on}, observedAt, stale,
+            powerUnavailable:stale && previous?.powerUnavailable,
+          };
+        }
+      }
+    }
+    mihomeReadout(primary, offline, locked, supportsPower = true, adjustable = true) {
+      const reading = this.mihomeStatus[primary];
+      const status = reading?.properties || {};
+      const on = status.on;
+      const stale = typeof on === "boolean" && stalePower(reading);
+      const known = typeof on === "boolean";
+      const tone = offline ? "offline" : locked ? "locked" : stale || !known ? "unknown" : on ? "on" : "off";
+      const metaParts = [];
+      if (stale && reading.observedAt) metaParts.push(`上次确认 ${new Date(reading.observedAt).toLocaleTimeString("zh-CN")}`);
+      const profile = this.mihomeProfiles[primary];
+      for (const field of profile?.writable_properties || []) {
+        if (field.key === "on" || status[field.key] == null || metaParts.length >= 3) continue;
+        metaParts.push(`${field.name} ${this.mihomeValue(field, status[field.key])}`);
+      }
+      if (known && !metaParts.length && reading.observedAt) {
+        metaParts.push(`${new Date(reading.observedAt).toLocaleTimeString("zh-CN")} 确认`);
+      }
+      let powerText = "未读";
+      if (!supportsPower) {
+        powerText = adjustable ? "可调节" : "仅场景";
+        if (!metaParts.length) metaParts.push(adjustable ? "无独立电源开关" : "请使用米家场景");
+      } else if (known) powerText = (stale ? "上次" : "") + (on ? "开" : "关");
+      else if (reading?.readable === false) {
+        powerText = "不可读";
+        metaParts.push("设备不支持读取开关状态");
+      } else if (reading?.stale) {
+        powerText = "暂未读到";
+        metaParts.push("请检查设备是否在线");
+      }
+      const stateText = offline ? "离线" : locked ? "待授权" : powerText;
+      const meta = locked ? "允许后即可控制" : metaParts.join(" · ") || (primary
+        ? (Object.keys(status).length ? "状态可读取" : "状态未读取") : "还没有别名");
+      return {tone, on:stale ? undefined : on,
+        html:`<span class="mihome-value">${stateText}</span><span class="mihome-meta">${escape(meta)}</span>`};
+    }
+    mihomeEditor(device, alias, {allowed, room, category, glyph}, categories, configured) {
+      const did = String(device.did || "");
+      const original = configured || "无类别";
+      const edit = this.mihomeEdits.get(JSON.stringify([did, alias]));
+      const name = edit?.alias ?? alias;
+      const selected = edit?.category ?? original;
+      const granted = allowed.has(alias);
+      const canGrant = !device.missing_from_cloud && (device.power_supported !== false || device.adjustable !== false);
+      const checked = edit?.allowed ?? granted;
+      const state = this.mihomeReadout(alias, device.online === false, !granted);
+      const label = device.name || alias || "设备";
+      const sub = device.missing_from_cloud ? "已移出目录" : !canGrant ? "仅支持场景" :
+        [device.online === false ? "离线" : "", device.model].filter(Boolean).join(" · ");
+      const search = [label, alias, room, category, device.model].join(" ").toLowerCase();
+      return `<article class="mihome-edit" data-native-mihome-row data-did="${escape(did)}" data-native-mihome-alias="${escape(alias)}"
+        data-category="${escape(category)}" data-original-category="${escape(original)}" data-allowed="${granted}"
+        data-search="${escape(search)}" data-tone="${state.tone}" data-can-grant="${canGrant}" data-edited="${!!edit}">
+        <div class="mihome-card-head">
+          <span class="mihome-glyph" aria-hidden="true"><i data-lucide="${glyph}"></i></span>
+          <div class="mihome-card-id"><strong>${escape(label)}</strong><small>${escape(sub)}</small></div>
+        </div>
+        <label>别名<input type="text" maxlength="64" value="${escape(name)}" placeholder="填写设备别名" data-native-mihome-alias-input></label>
+        <label>类别<select data-native-mihome-category>${categories.map(item =>
+          `<option value="${escape(item)}"${item === selected ? " selected" : ""}>${escape(item === "无类别" ? "自动识别" : item.replace(/类别$/, ""))}</option>`).join("")}</select></label>
+        <label class="mihome-permission"><input type="checkbox" data-mihome-grant ${checked ? "checked" : ""} aria-label="允许控制${escape(name || label)}">允许控制</label>
+      </article>`;
+    }
+    mihomeCard(device, {allowed, readonly, controlEnabled, room, category, glyph}) {
       const aliases = (Array.isArray(device.aliases) ? device.aliases : [])
         .filter(alias => typeof alias === "string" && alias.trim());
-      const primary = aliases[0] || "";
+      const primary = aliases.find(alias => allowed.has(alias)) || aliases[0] || "";
       const open = primary && this.mihomeOpen.has(primary);
-      const status = primary ? (this.mihomeStatus[primary]?.properties || {}) : {};
-      const locked = aliases.length > 0 && !aliases.some(alias => allowed.has(alias));
       const offline = device.online === false;
-      const on = status.on;
-      const tone = offline ? "offline" : locked ? "locked" : on === true ? "on" : on === false ? "off" : "unknown";
-      const metaParts = [];
-      if (status.mode != null) metaParts.push(String(status.mode));
-      if (status.target_temperature != null) metaParts.push(`${status.target_temperature}°C`);
-      if (status.brightness != null) metaParts.push(`亮度 ${status.brightness}`);
-      if (status.fan_level != null) metaParts.push(`风速 ${status.fan_level}`);
-      const stateText = offline ? "离线" : locked ? "待授权" : on === true ? "开" : on === false ? "关" : "未读";
-      const meta = metaParts.join(" · ") || (aliases.length
-        ? (locked ? "允许后即可控制" : Object.keys(status).length ? "状态可读取" : "状态未读取")
-        : "还没有别名");
-      const switchMarkup = controlEnabled && !locked && aliases.length
-        ? `<button class="mihome-switch" type="button" role="switch" aria-checked="${on === true}" data-native-mihome-power-toggle="${escape(primary)}"${offline ? " disabled" : ""}><span class="mihome-switch-track"><span class="mihome-switch-thumb"></span></span><span class="mihome-switch-text">${on === true ? "开" : on === false ? "关" : "开关"}</span></button>`
-        : "";
+      const supportsPower = device.power_supported !== false;
+      const adjustable = device.adjustable !== false;
+      const authorized = allowed.has(primary);
+      const locked = (supportsPower || adjustable) && aliases.length > 0 && !authorized;
+      const {tone, on, html} = this.mihomeReadout(primary, offline, locked, supportsPower, adjustable);
+      const switchMarkup = supportsPower && controlEnabled && !locked && primary
+        ? `<div data-native-mihome-switch>${this.mihomePowerControl(primary, on, readonly, offline)}</div>` : "";
       const allowMarkup = locked
         ? `<button class="mihome-allow" type="button" data-native-mihome-allow="${escape(primary)}"><i data-lucide="unlock"></i>允许此设备</button>`
         : "";
-      const detailMarkup = aliases.length && !locked
-        ? `<button class="mihome-link" type="button" data-native-mihome-detail="${escape(primary)}">${open ? "收起" : "调节"}</button>`
+      const detailMarkup = adjustable && primary && !locked
+        ? `<button class="mihome-link" type="button" aria-expanded="${!!open}" data-native-mihome-detail="${escape(primary)}">${open ? "收起" : "调节"}</button>`
         : "";
-      const editor = manage ? `<div class="mihome-edit"><label><span>别名</span><input type="text" maxlength="64" value="${escape(primary)}" placeholder="如 卧室灯" data-native-mihome-alias-input></label><label><span>类别</span><select data-native-mihome-category>${categoryOptions}</select></label></div>` : "";
-      const sheet = open ? `<div class="mihome-sheet"><div class="mihome-sheet-head"><span>调节</span><button class="mihome-icon-button" type="button" data-native-mihome-status="${escape(primary)}" title="刷新状态" aria-label="刷新状态"><i data-lucide="refresh-cw"></i></button></div>${this.mihomeControls(primary)}</div>` : "";
-      const categoryLabel = String(category || "").replace(/类别$/, "") || "设备";
-      return `<article class="mihome-card" data-native-mihome-row data-native-mihome-alias="${escape(primary)}" data-did="${escape(device.did || "")}" data-tone="${tone}">
+      const refresh = readonly && primary && !locked && (supportsPower || adjustable)
+        ? `<button class="mihome-icon-button" type="button" data-native-mihome-status="${escape(primary)}" title="刷新状态" aria-label="刷新${escape(primary)}状态"><i data-lucide="refresh-cw"></i></button>` : "";
+      const sheet = open ? `<div class="mihome-sheet">${this.mihomeControls(primary, controlEnabled && !offline)}</div>` : "";
+      const categoryLabel = category === "无类别" ? "设备" : category.replace(/类别$/, "");
+      const title = primary || device.name || "设备";
+      const subtitle = [title !== device.name && device.name, categoryLabel !== title && categoryLabel].filter(Boolean).join(" · ");
+      const search = [device.name, ...aliases, room, categoryLabel, device.model].join(" ").toLowerCase();
+      const feedback = this.mihomeFeedback?.alias === primary ? this.mihomeFeedback : null;
+      const actions = device.missing_from_cloud ? '<span class="mihome-hint">设备已移出目录，请重新同步</span>'
+        : switchMarkup + allowMarkup + detailMarkup + refresh;
+      return `<article class="mihome-card" data-native-mihome-row data-native-mihome-alias="${escape(primary)}" data-did="${escape(device.did || "")}" data-tone="${tone}"
+        data-search="${escape(search)}" data-category="${escape(category)}" data-allowed="${authorized || locked ? authorized : ""}" data-power="${supportsPower}">
         <header class="mihome-card-head"><span class="mihome-glyph" aria-hidden="true"><i data-lucide="${glyph}"></i></span>
-          <div class="mihome-card-id"><strong>${escape(device.name || "设备")}</strong><small>${escape(room || "未分组")} · ${escape(categoryLabel)}</small></div>
+          <div class="mihome-card-id"><strong>${escape(title)}</strong>${subtitle ? `<small>${escape(subtitle)}</small>` : ""}</div>
+          ${device.did ? `<button class="mihome-star" type="button" data-mihome-favorite="${escape(device.did)}" aria-pressed="${this.mihomeFavorites.has(device.did)}" title="常用设备" aria-label="常用设备，${escape(title)}"><i data-lucide="star"></i></button>` : ""}
           <span class="mihome-dot" data-online="${device.online === true ? "true" : device.online === false ? "false" : "unknown"}" title="${device.online === true ? "在线" : device.online === false ? "离线" : "未读取"}"></span></header>
-        <div class="mihome-readout"><span class="mihome-value">${stateText}</span><span class="mihome-meta">${escape(meta)}</span></div>
-        <div class="mihome-card-actions">${switchMarkup}${allowMarkup}${detailMarkup}</div>
-        ${editor}${sheet}
+        <div class="mihome-readout">${html}</div>
+        ${actions ? `<div class="mihome-card-actions">${actions}</div>` : ""}
+        <div class="mihome-feedback${feedback?.failed ? " is-error" : ""}" role="status"${feedback ? "" : " hidden"}>${escape(feedback?.message)}</div>
+        ${sheet}
       </article>`;
     }
-    mihomeControls(alias) {
-      const profile = this.mihomeProfiles[alias];
-      if (!profile) return `<p class="mihome-loading">正在读取设备能力…</p>`;
-      const status = this.mihomeStatus[alias]?.properties || {};
-      const labels = [...(profile.writable_properties || []), ...(profile.readable_properties || [])]
-        .reduce((map, item) => ({...map, [item.key]: item.name}), {});
-      const chips = Object.entries(status).slice(0, 6)
-        .filter(([, value]) => ["string", "number", "boolean"].includes(typeof value))
-        .map(([key, value]) => `<span class="mihome-chip">${escape(labels[key] || key)}<strong>${escape(typeof value === "boolean" ? (value ? "开" : "关") : String(value))}</strong></span>`).join("");
-      const fields = (profile.writable_properties || []).filter(item => item.key !== "on").map(item => {
-        const current = status[item.key];
-        const label = `<span class="mihome-field-label">${escape(item.name)}</span>`;
-        if (item.kind === "select" && (item.options || []).length) {
-          return `<div class="mihome-field">${label}<div class="mihome-segment">${item.options.map(option =>
-            `<button type="button" class="${String(current) === option ? "is-active" : ""}" data-native-mihome-set="${escape(item.key)}" data-native-mihome-set-alias="${escape(alias)}" data-native-mihome-value="${escape(option)}">${escape(option)}</button>`).join("")}</div></div>`;
-        }
-        return `<div class="mihome-field">${label}<div class="mihome-stepper">
-          <button type="button" data-native-mihome-step="-1" data-native-mihome-step-alias="${escape(alias)}" data-native-mihome-step-key="${escape(item.key)}" aria-label="减小">−</button>
-          <input type="number" data-native-mihome-prop="${escape(item.key)}" value="${escape(current ?? item.examples?.[0] ?? "")}"${item.minimum != null ? ` min="${item.minimum}"` : ""}${item.maximum != null ? ` max="${item.maximum}"` : ""}>
-          <button type="button" data-native-mihome-step="1" data-native-mihome-step-alias="${escape(alias)}" data-native-mihome-step-key="${escape(item.key)}" aria-label="增大">+</button>
-          <button class="mihome-apply" type="button" data-native-mihome-apply="${escape(item.key)}" data-native-mihome-apply-alias="${escape(alias)}">应用</button></div></div>`;
-      }).join("");
-      const reason = profile.unsupported_reason ? `<p class="mihome-hint">${escape(profile.unsupported_reason)}</p>` : "";
-      return `<div class="mihome-controls">${chips ? `<div class="mihome-chips">${chips}</div>` : ""}${reason}${fields || (!reason ? `<p class="mihome-hint">这台设备只支持开关，没有可调属性。</p>` : "")}</div>`;
+    mihomePowerControl(alias, on, readonly, offline) {
+      if (this.mihomeStatus[alias]?.writable === false) return "";
+      const target = escape(alias);
+      const known = typeof on === "boolean";
+      if (!known && !offline && (!readonly || this.mihomeStatus[alias]?.powerUnavailable)) {
+        return `<div class="mihome-segment">${[true, false].map(value =>
+          this.button("mihome_control_power", value ? "开启" : "关闭",
+            `data-native-mihome-alias="${target}" data-native-mihome-power="${value}" data-native-requires-login`)
+        ).join("")}</div>`;
+      }
+      const role = known ? `role="switch" aria-checked="${on}"` : "";
+      const label = known ? (on ? "开" : "关") : "读取并切换";
+      return `<button class="mihome-switch" type="button" ${role} aria-label="${target}${known ? "电源" : "，读取并切换电源"}" data-native-mihome-power-toggle="${target}"${offline ? " disabled data-native-disabled" : ""}>
+        ${known ? '<span class="mihome-switch-track"><span class="mihome-switch-thumb"></span></span>' : ""}
+        <span class="mihome-switch-text">${label}</span></button>`;
     }
-    async saveMihomeMappings() {
-      if (this.busy || this.blocked || !this.current()) return;
-      const rows = [];
-      this.root.querySelectorAll("[data-native-mihome-row]").forEach(row => {
-        const alias = String(row.querySelector("[data-native-mihome-alias-input]")?.value || "").trim();
-        const category = String(row.querySelector("[data-native-mihome-category]")?.value || "无类别");
-        rows.push({alias, did: String(row.dataset.did || ""), category});
-      });
-      if (rows.some(row => row.alias.length > 64)) {
-        this.notice("设备别名最多 64 个字，请缩短后再保存。", true);
+    mihomeValue(field, value) {
+      const label = field.value_labels?.[String(value)];
+      if (typeof label === "string") return label;
+      if (typeof value === "boolean") return value ? "开" : "关";
+      return `${value}${field.unit || ""}`;
+    }
+    mihomeInput(input) {
+      if (input.hasAttribute?.("data-native-mihome-search")) {
+        this.mihomeQuery = input.value;
+        this.filterMihome();
+        this.publishState();
         return;
       }
+      const row = input.closest?.(".mihome-edit");
+      if (row && this.mihomeManage) {
+        this.editMihomeRow(row);
+        this.updateMihomeEditBar();
+        return;
+      }
+      const field = input.closest?.(".mihome-field");
+      if (!field) return;
+      const alias = field.closest("[data-native-mihome-row]").dataset.nativeMihomeAlias;
+      const editor = field.querySelector("[data-native-mihome-prop]");
+      const slider = field.querySelector('input[type="range"]');
+      if (input === slider) editor.value = slider.value;
+      else if (slider && editor.validity.valid && editor.value !== "") slider.value = editor.value;
+      if (!this.mihomeDrafts.has(alias)) this.mihomeDrafts.set(alias, new Map());
+      this.mihomeDrafts.get(alias).set(editor.dataset.nativeMihomeProp, editor.value);
+    }
+    mihomeControls(alias, canWrite) {
+      const profile = this.mihomeProfiles[alias];
+      if (profile === null) return `<p class="mihome-hint">设备能力读取失败，请收起后重试。</p>`;
+      if (!profile) return `<p class="mihome-loading">正在读取设备能力…</p>`;
+      const status = this.mihomeStatus[alias]?.properties || {};
+      const writable = profile.writable_properties || [];
+      const fields = new Map([...(profile.readable_properties || []), ...writable].map(item => [item.key, item]));
+      const chips = Object.entries(status).filter(([key, value]) =>
+        key !== "on" && !(canWrite && writable.some(item => item.key === key))
+        && ["string", "number", "boolean"].includes(typeof value)).slice(0, 6)
+        .map(([key, value]) => {
+          const field = fields.get(key) || {name:key};
+          return `<span class="mihome-chip">${escape(field.name)}<strong>${escape(this.mihomeValue(field, value))}</strong></span>`;
+        }).join("");
+      const controls = canWrite ? writable.filter(item => item.key !== "on")
+        .map(item => this.mihomeField(alias, item, status[item.key])).join("") : "";
+      const reason = !canWrite ? "当前仅可查看状态，请检查设备在线状态和控制设置。" : profile.unsupported_reason;
+      const hint = reason || (!controls && !chips ? "这台设备只支持开关。" : "");
+      return `<div class="mihome-controls">${chips ? `<div class="mihome-chips">${chips}</div>` : ""}
+        ${hint ? `<p class="mihome-hint">${escape(hint)}</p>` : ""}${controls}</div>`;
+    }
+    mihomeField(alias, item, current) {
+      const key = escape(item.key), target = escape(alias), name = escape(item.name);
+      const draft = this.mihomeDrafts.get(alias)?.get(item.key);
+      const value = draft ?? current ?? "";
+      const attr = `data-native-mihome-prop="${key}" aria-label="${target}${name}"`;
+      const apply = `<button class="mihome-apply" type="button" data-native-mihome-apply="${key}" data-native-mihome-apply-alias="${target}">应用</button>`;
+      let editor;
+      if (item.kind === "select" && item.options?.length) {
+        const selected = draft ?? (current == null ? "" : this.mihomeValue(item, current));
+        if (item.options.length <= 5) {
+          editor = `<div class="mihome-segment">${item.options.map(option =>
+            `<button type="button" aria-pressed="${selected === option}" class="${selected === option ? "is-active" : ""}" data-native-mihome-set="${key}" data-native-mihome-set-alias="${target}" data-native-mihome-value="${escape(option)}">${escape(option)}</button>`).join("")}</div>`;
+        } else {
+          editor = `<div class="mihome-stepper"><select ${attr}><option value="">请选择${name}</option>${item.options.map(option =>
+            `<option${selected === option ? " selected" : ""}>${escape(option)}</option>`).join("")}</select>${apply}</div>`;
+        }
+      } else if (item.kind === "text") {
+        editor = `<div class="mihome-stepper"><input type="text" maxlength="256" ${attr} value="${escape(value)}">${apply}</div>`;
+      } else {
+        const low = item.minimum, high = item.maximum;
+        const bounds = `${low != null ? ` min="${escape(low)}"` : ""}${high != null ? ` max="${escape(high)}"` : ""} step="${escape(item.step || 1)}"`;
+        const slider = low != null && high != null && ["brightness", "volume", "color_temperature", "target_temperature"].includes(item.key)
+          ? `<input class="mihome-range" type="range" aria-label="调节${target}${name}"${bounds} value="${escape(value === "" ? item.examples?.[0] ?? low : value)}">` : "";
+        editor = `${slider}<div class="mihome-stepper">
+          <button type="button" data-native-mihome-step="-1" aria-label="减小${name}">−</button>
+          <input type="number" data-native-mihome-prop="${key}" value="${escape(value)}" aria-label="${target}${name}" placeholder="${escape(item.examples?.[0] || "")}"${bounds}>
+          <button type="button" data-native-mihome-step="1" aria-label="增大${name}">+</button>${apply}</div>`;
+      }
+      const unit = item.unit ? `（${escape(item.unit)}）` : "";
+      return `<div class="mihome-field"><span class="mihome-field-label">${name}${unit}</span>${editor}</div>`;
+    }
+    editMihomeRow(row) {
+      const {did, nativeMihomeAlias:original, originalCategory} = row.dataset;
+      const key = JSON.stringify([did, original]);
+      const alias = row.querySelector("[data-native-mihome-alias-input]").value.trim();
+      const category = row.querySelector("[data-native-mihome-category]").value;
+      const grant = row.querySelector("[data-mihome-grant]");
+      const wasAllowed = row.dataset.allowed === "true";
+      if (alias !== (this.mihomeEdits.get(key)?.alias ?? original)) {
+        grant.checked = alias === original && wasAllowed;
+      }
+      const changed = alias !== original || category !== originalCategory || grant.checked !== wasAllowed;
+      row.dataset.edited = String(changed);
+      if (changed) this.mihomeEdits.set(key, {did, alias, category, allowed:grant.checked});
+      else this.mihomeEdits.delete(key);
+    }
+    updateMihomeEditBar() {
+      const count = this.root.querySelector("[data-mihome-match-count]");
+      if (!count) return;
+      const busy = this.busy || this.blocked;
+      let visible = 0, grants = 0, revokes = 0;
+      for (const row of this.root.querySelectorAll(".mihome-edit")) {
+        const grant = row.querySelector("[data-mihome-grant]");
+        const alias = row.querySelector("[data-native-mihome-alias-input]").value.trim();
+        grant.disabled = busy || !alias || (row.dataset.canGrant === "false" && !grant.checked && row.dataset.allowed !== "true");
+        if (row.hidden) continue;
+        visible++;
+        if (!grant.disabled && grant.checked) revokes++;
+        if (!grant.disabled && !grant.checked && row.dataset.canGrant === "true") grants++;
+      }
+      count.textContent = `当前 ${visible} 项`;
+      for (const button of this.root.querySelectorAll("[data-mihome-batch]")) {
+        const enable = button.dataset.mihomeBatch === "true";
+        const size = enable ? grants : revokes;
+        button.disabled = !size || busy;
+        button.textContent = `${enable ? "批量授权" : "批量撤销"} ${size}`;
+      }
+      const dirty = this.mihomeEdits.size;
+      this.root.querySelector("[data-mihome-dirty]").textContent = dirty ? `已改 ${dirty} 项` : "";
+      this.root.querySelector("[data-native-mihome-save-mappings]").disabled = busy || !dirty;
+    }
+    batchMihomeAccess(allowed) {
+      if (!this.mihomeManage || this.busy || this.blocked) return;
+      for (const row of this.root.querySelectorAll(".mihome-edit")) {
+        if (row.hidden || (allowed && row.dataset.canGrant !== "true")) continue;
+        const grant = row.querySelector("[data-mihome-grant]");
+        if (grant.disabled || grant.checked === allowed) continue;
+        grant.checked = allowed;
+        this.editMihomeRow(row);
+      }
+      this.updateMihomeEditBar();
+    }
+    async saveMihomeMappings() {
+      if (!this.mihomeManage || this.busy || this.blocked || !this.current()) return;
+      const mi = this.record.management.mihome;
+      if (!Array.isArray(mi.mappings) || mi.mapping_revision !== this.mihomeEditRevision || mi.mapping_errors?.length) {
+        this.notice("设备配置已改变或存在错误，请取消编辑并重新读取后核对。", true);
+        return;
+      }
+      const rows = [];
+      const names = new Set();
+      const {allowed} = this.mihomePolicy(mi);
+      const mappings = [...mi.mappings];
+      for (const device of mi.devices) {
+        if (!device.aliases?.length) mappings.push({did:device.did, alias:"", category:"无类别"});
+      }
+      for (const mapping of mappings) {
+        const edit = this.mihomeEdits.get(JSON.stringify([mapping.did, mapping.alias]));
+        const {did, alias, category} = edit || mapping;
+        if (!alias) continue;
+        if (names.has(alias)) {
+          this.notice(`别名“${alias}”重复，请使用不同的名称。`, true);
+          return;
+        }
+        if (alias.length > 64) {
+          this.notice("设备别名最多 64 个字，请缩短后再保存。", true);
+          return;
+        }
+        names.add(alias);
+        const row = {did, alias, category};
+        if (edit && edit.allowed !== (alias === mapping.alias && allowed.has(alias))) row.allowed = edit.allowed;
+        rows.push(row);
+      }
       this.mihomeFeedback = null;
-      await this.run("mihome_save_mappings", {mappings: rows});
+      await this.run("mihome_save_mappings", {mappings:rows, mapping_revision:this.mihomeEditRevision});
     }
     toggleMihomeManage() {
+      clearTimeout(this.mihomeTimer);
+      this.mihomeTimer = null;
       this.mihomeManage = !this.mihomeManage;
+      this.mihomeEdits.clear();
+      this.mihomeEditRevision = this.mihomeManage ? this.record.management.mihome.mapping_revision : undefined;
+      this.publishState();
+      this.notice("");
       this.render();
     }
     async toggleMihomeCard(alias) {
-      if (!alias || this.busy) return;
+      if (!alias || this.busy || this.blocked) return;
       if (this.mihomeOpen.has(alias)) {
         this.mihomeOpen.delete(alias);
         this.render();
@@ -309,53 +708,140 @@ window.CompanionNativeExtensionManagement = (() => {
       this.mihomeOpen.add(alias);
       this.render();
       if (!this.mihomeProfiles[alias]) await this.run("mihome_device_profile", {alias});
-      await this.run("mihome_device_status", {alias});
+      const mi = this.record.management?.mihome;
+      if (this.current() && this.mihomeOpen.has(alias) && this.mihomeProfiles[alias] && this.mihomePolicy(mi).readonly) {
+        await this.run("mihome_device_status", {alias});
+      }
       if (this.current()) this.render();
     }
     async toggleMihomePower(alias) {
-      if (!alias || this.busy) return;
-      const on = this.mihomeStatus[alias]?.properties?.on === true;
+      if (!alias || this.busy || this.blocked) return;
+      const binding = this.mihomeBindings.get(alias);
+      const reading = this.mihomeStatus[alias];
+      let on = stalePower(reading) ? undefined : reading?.properties?.on;
+      if (typeof on !== "boolean") {
+        const status = await this.run("mihome_device_status", {alias});
+        on = status?.properties?.on;
+        if (!this.current() || binding !== this.mihomeBindings.get(alias) || stalePower(status) || typeof on !== "boolean") return;
+      }
       await this.run("mihome_control_power", {alias, is_on: !on});
     }
     async applyMihomeProperty(alias, key, explicitValue) {
-      if (!alias || !key || this.busy) return;
+      if (!alias || !key || this.busy || this.blocked) return;
       let value = explicitValue;
       if (value == null) {
         const card = [...this.root.querySelectorAll("[data-native-mihome-alias]")]
           .find(node => node.dataset.nativeMihomeAlias === alias);
         const input = card ? [...card.querySelectorAll("[data-native-mihome-prop]")]
           .find(node => node.dataset.nativeMihomeProp === key) : null;
+        if (input && !input.reportValidity()) return;
         value = input ? String(input.value || "").trim() : "";
       }
       if (!value) {
         this.notice("先填写要设置的值。", true);
         return;
       }
-      await this.run("mihome_device_action", {alias, action: key, value});
-      if (this.current()) await this.run("mihome_device_status", {alias});
+      await this.run("mihome_device_action", {alias, property:key, value});
     }
     adjustMihomeStep(button) {
       const input = button.closest?.(".mihome-stepper")?.querySelector("input");
       if (!input) return;
-      const step = Number(button.dataset.nativeMihomeStep) || 1;
-      const current = Number(input.value);
-      const next = (Number.isFinite(current) ? current : 0) + step;
-      const minimum = input.min === "" ? -Infinity : Number(input.min);
-      const maximum = input.max === "" ? Infinity : Number(input.max);
-      input.value = String(Math.min(maximum, Math.max(minimum, next)));
+      const direction = Number(button.dataset.nativeMihomeStep);
+      if (!input.value) input.value = input.placeholder || input.min || "0";
+      const distance = input.dataset.nativeMihomeProp === "color_temperature" && Number(input.max) >= 1000 ? 100 : 1;
+      input.stepUp(direction * distance);
+      this.mihomeInput(input);
     }
     camera(data) {
       const users = Array.isArray(data.users) ? data.users : [], camera = data.camera || {};
       const selected = window.CompanionProduct?.target?.();
-      if (!this.cameraUser) this.cameraUser = selected?.scope_kind === "private" ? String(selected.participant_id || "") : String(users[0]?.user_id || "");
+      const focused = this.options.device === "camera";
+      const participant = selected?.scope_kind === "private" ? String(selected.participant_id || "").trim() : "";
+      if (focused && (!participant || participant === "*")) {
+        return '<p role="status">选择一个已绑定的私聊后，可以管理该用户的授权、主动读取策略和单帧测试。</p>';
+      }
+      if (focused && this.cameraUser !== participant) {
+        this.cameraUser = participant;
+        this.cameraConsent = false;
+        this.cameraDraft = null;
+        this.cameraTestResult = null;
+        this.cameraPreview = null;
+      } else if (!this.cameraUser) this.cameraUser = participant || String(users[0]?.user_id || "");
       const user = users.find(row => String(row.user_id) === this.cameraUser), policy = {...(user?.camera || {}), ...(this.cameraDraft || {})};
       const eligible = user?.camera?.eligible, consented = user?.camera?.consented === true;
       const state = !Array.isArray(data.users) ? "授权状态未读取" : !user?.camera ? "尚无摄像头授权记录"
-        : eligible === false ? "当前用户不可用" : consented ? "已确认授权" : "尚未确认";
+        : eligible === false ? "当前用户不可用"
+          : consented && user.camera.confirmed_at === 0 ? "管理员默认授权" : consented ? "已确认授权" : "尚未确认";
       const modes = [["off","仅明确请求"],["ask","主动前先询问"],["auto","按授权主动"]];
       const cameras = Array.isArray(camera.devices) ? camera.devices : [];
-      const list = cameras.length ? `<ul class="native-management-camera-devices">${cameras.map(device => `<li>${escape(device.name || device.label || "摄像头")} <span>索引 ${escape(device.index ?? device.camera_index ?? "—")}</span></li>`).join("")}</ul>` : `<p class="native-management-muted">尚未发现摄像头，点击扫描摄像头读取设备目录。</p>`;
-      return `<details data-native-camera-details ${this.cameraOpen ? "open" : ""}><summary>摄像头确认与策略 <span>${state}</span></summary><div class="native-management-body"><p class="native-management-muted">${escape(camera.boundary || "按明确任务读取摄像头单帧，画面可能发送给所选视觉模型；默认不保存原图。")}</p><label class="native-management-field">用户 QQ / ID<input type="text" data-native-camera-user list="native-camera-users-${this.options.instance}" value="${escape(this.cameraUser)}" placeholder="选择或填写要管理的用户"><datalist id="native-camera-users-${this.options.instance}">${users.map(row => `<option value="${escape(row.user_id)}">${escape(row.label || row.user_id)}</option>`).join("")}</datalist></label><p class="native-management-camera-state">${escape(user?.label || this.cameraUser || "尚未选择用户")} · ${state}</p><label class="native-management-consent"><input type="checkbox" data-native-camera-consent ${this.cameraConsent ? "checked" : ""}><span>我已了解单帧读取和视觉模型处理方式，确认给此用户授权。</span></label><div class="native-management-actions">${this.button("consent_camera", "确认摄像头授权", "data-native-consent=\"true\" data-native-requires-consent")}${this.button("consent_camera", "撤销摄像头授权", "data-native-consent=\"false\"")}</div><fieldset class="native-management-policy"><legend>此用户的使用策略</legend><label class="native-management-consent"><input type="checkbox" data-native-camera-enabled ${policy.enabled ? "checked" : ""}>允许使用摄像头</label><label class="native-management-field">主动读取方式<select data-native-camera-mode>${modes.map(([value, title]) => `<option value="${value}" ${value === (policy.proactive_mode || "off") ? "selected" : ""}>${title}</option>`).join("")}</select></label><label class="native-management-field">每天主动读取次数<input type="number" data-native-camera-daily min="-1" max="10" step="1" value="${escape(policy.proactive_max_daily ?? -1)}"><small>-1 跟随全局设置，0 关闭主动读取。</small></label>${this.button("update_camera_policy")}</fieldset><div class="native-management-actions">${this.button("scan_camera")}</div>${list}${camera.devices_error ? `<p class="native-management-muted">${escape(camera.devices_error)}</p>` : ""}</div></details>`;
+      const selector = focused
+        ? `<input type="hidden" data-native-camera-user value="${escape(this.cameraUser)}">
+           <header class="device-user-heading"><strong>当前用户 · ${escape(user?.label || selected?.display_name || this.cameraUser)}</strong>
+             <span>${state}</span><button class="button small" type="button" data-native-management-refresh>刷新</button></header>`
+        : `<label class="native-management-field">用户 QQ / ID
+            <input type="text" data-native-camera-user list="native-camera-users-${this.options.instance}" value="${escape(this.cameraUser)}" placeholder="选择或填写要管理的用户">
+            <datalist id="native-camera-users-${this.options.instance}">${users.map(row => `<option value="${escape(row.user_id)}">${escape(row.label || row.user_id)}</option>`).join("")}</datalist>
+          </label><p class="native-management-camera-state">${escape(user?.label || this.cameraUser || "尚未选择用户")} · ${state}</p>`;
+      const grant = `<label class="native-management-consent"><input type="checkbox" data-native-camera-consent ${this.cameraConsent ? "checked" : ""}>
+          <span>我已了解单帧读取和视觉模型处理方式，确认给此用户授权。</span></label>
+        ${this.button("consent_camera", "确认摄像头授权", 'data-native-consent="true" data-native-requires-consent')}`;
+      const revoke = this.button("consent_camera", "撤销摄像头授权", 'data-native-consent="false"');
+      const access = focused && eligible === false
+        ? '<p class="native-management-muted">仅管理员或主要用户可以使用主机摄像头。</p>'
+        : `<div class="native-management-actions">${focused && consented ? "" : grant}${focused && !consented ? "" : revoke}</div>`;
+      const proactive = user?.camera?.proactive;
+      const activity = focused && proactive
+        ? `<p class="device-camera-activity">今日主动单帧 ${escape(proactive.used_today)} / ${escape(proactive.daily_limit)}
+          <span>${escape(proactive.direct_reason || proactive.reason || "可按授权主动读取")}</span></p>` : "";
+      const dailyLimit = policy.proactive_max_daily ?? -1;
+      const daily = focused ? `<select data-native-camera-daily>
+        ${Array.from({length:12}, (_, i) => {
+          const count = i - 1;
+          const label = count < 0 ? `跟随全局（${this.record.settings?.camera?.proactive_max_daily ?? 1} 次）`
+            : count === 0 ? "只可先询问" : `${count} 次`;
+          return `<option value="${count}" ${count === dailyLimit ? "selected" : ""}>${label}</option>`;
+        }).join("")}</select>`
+        : `<input type="number" data-native-camera-daily min="-1" max="10" step="1" value="${escape(dailyLimit)}">
+          <small>-1 跟随全局设置，0 关闭直接主动读取。</small>`;
+      const rules = `<fieldset class="native-management-policy"><legend>此用户的使用策略</legend>
+        <label class="native-management-consent"><input type="checkbox" data-native-camera-enabled ${policy.enabled ? "checked" : ""}>允许使用摄像头</label>
+        <label class="native-management-field">主动读取方式<select data-native-camera-mode>
+          ${modes.map(([value, title]) => `<option value="${value}" ${value === (policy.proactive_mode || "off") ? "selected" : ""}>${title}</option>`).join("")}
+        </select></label>
+        <label class="native-management-field">每天主动读取次数${daily}</label>
+        ${activity}${focused ? "" : this.button("update_camera_policy")}
+      </fieldset>`;
+      const canTest = !focused || (consented && user.camera.enabled && this.record.settings?.camera?.enabled && this.record.settings?.enabled !== false);
+      const test = `<div class="native-management-actions">
+        ${focused ? this.button("update_camera_policy", "保存用户策略") : ""}
+        ${canTest ? this.button("test_camera", focused ? "测试单帧" : undefined) : ""}
+        ${this.cameraTestResult ? '<button type="button" class="button small" data-clear-camera-preview>清除本次预览</button>' : ""}
+        </div>${this.cameraTestMarkup()}`;
+      if (focused) {
+        return `<section data-native-camera-details>
+          ${selector}<p class="native-management-muted">单帧会交给当前视觉模型处理，默认不保存原图。</p>${access}
+          ${consented ? rules + test : ""}
+        </section>`;
+      }
+      const list = cameras.length ? `<ul class="native-management-camera-devices">${cameras.map(device => `<li>${escape(device.name || device.label || "摄像头")} <span>索引 ${escape(device.index ?? device.camera_index ?? "—")}</span></li>`).join("")}</ul>`
+        : `<p class="native-management-muted">尚未发现摄像头，点击扫描摄像头读取设备目录。</p>`;
+      return `<details data-native-camera-details ${this.cameraOpen ? "open" : ""}><summary>摄像头确认与策略 <span>${state}</span></summary>
+        <div class="native-management-body"><p class="native-management-muted">${escape(camera.boundary || "按明确任务读取摄像头单帧，画面可能发送给所选视觉模型；默认不保存原图。")}</p>
+          ${selector}${access}${rules}
+          <div class="native-management-actions">${this.button("scan_camera")}</div>${list}
+          ${camera.devices_error ? `<p class="native-management-muted">${escape(camera.devices_error)}</p>` : ""}${test}
+        </div></details>`;
+    }
+    clearPreview() {
+      if (this.options.device !== "camera" && !this.cameraTestResult) return;
+      this.saveCameraDraft();
+      this.previewEpoch = (this.previewEpoch || 0) + 1;
+      this.cameraTestResult = null;
+      this.cameraPreview = null;
+      this.cameraConsent = false;
+      this.message = "";
+      this.publishState();
+      this.render();
     }
     cameraTestMarkup() {
       const test = this.cameraTestResult;
@@ -403,59 +889,16 @@ window.CompanionNativeExtensionManagement = (() => {
       const table = hotkeys.length ? `<div class="native-management-table"><table><thead><tr><th>热键</th><th>ID</th><th>表情配置</th></tr></thead><tbody>${hotkeys.map((hotkey, index) => `<tr><td>${escape(hotkey.name || "未命名热键")}</td><td><code>${escape(hotkey.hotkeyID || hotkey.hotkey_id || hotkey.id || "")}</code></td><td><button class="button small" type="button" data-native-use-hotkey="${index}">添加到表情</button></td></tr>`).join("")}</tbody></table></div>` : `<p class="native-management-muted">连接并授权后，点击读取热键查看当前模型的可用表情。</p>`;
       return `<section class="native-management"><header><h4>VTube Studio</h4><span>${label}</span></header><p class="native-management-muted">先在 VTube Studio 开启 API。请求授权后，在 VTS 弹窗中点“允许”，再读取当前模型的热键。</p>${data.error_code ? `<p class="native-management-muted">${escape(errors[data.error_code] || "连接尚未就绪，请核对设备状态。")}</p>` : ""}<div class="native-management-actions">${this.button("connect", connected ? "重新连接" : "连接 VTube Studio")}${this.button("request_auth", "请求 VTS 授权")}${this.button("list_hotkeys", "读取热键", authenticated ? "" : "data-native-requires-auth")}</div>${table}<div class="native-management-bottom"><button class="button small" type="button" data-native-management-refresh>刷新管理状态</button><p data-native-action-notice role="status" aria-live="polite"></p></div></section>`;
     }
-    game() {
-      const data = this.record.management || {};
-      const server = data.server || {}, engine = data.xiangqi_engine || {}, tunnel = data.tunnel || {};
-      const engineState = engine.available
-        ? (engine.version ? `已就绪 · ${engine.version}` : "已就绪")
-        : engine.configured_missing ? "自定义路径不存在"
-          : engine.path ? "缺少神经网络文件" : "未安装";
-      const engineSource = engine.configured ? "自定义路径" : engine.managed ? "托管安装" : "未检测到";
-      const enginePath = engine.path || engine.configured_path || engine.install_root || "未配置";
-      const engineInstallDisabled = engine.allow_download === false ? "data-native-disabled" : "";
-      const configuredBase = String(server.public_base_url || server.external_base_url || "").trim();
-      const tunnelSourceLabels = {configured:"自定义路径", managed:"托管目录", system:"系统 PATH", bundled:"插件目录"};
-      const tunnelState = configuredBase ? "已配固定地址"
-        : tunnel.ready && tunnel.url ? "公网通道运行中"
-          : tunnel.installed ? "cloudflared 已就绪"
-            : tunnel.configured_missing ? "自定义路径不存在" : "未安装 cloudflared";
-      const serverLine = server.running
-        ? `网页服务运行中（${server.local_base_url || `${server.host || "0.0.0.0"}:${server.port || 8765}`}）`
-        : server.enabled ? "网页服务已启用，等待模块就绪" : "网页服务未启用";
-      const externalLine = configuredBase ? `固定外部地址：${configuredBase}`
-        : tunnel.url ? `当前公网地址：${tunnel.url}`
-          : server.access_host ? `局域网访问主机：${server.access_host}` : "";
-      const tunnelPath = tunnel.path || tunnel.binary_path || tunnel.configured_path || tunnel.download_dir || "未检测到";
-      const tunnelSource = tunnelSourceLabels[tunnel.source] || (tunnel.installed ? "已检测到" : "未检测到");
-      const tunnelInstallDisabled = tunnel.allow_download === false ? "data-native-disabled" : "";
-      const tunnelStartDisabled = configuredBase || server.enabled === false || tunnel.running === true ? "data-native-disabled" : "";
-      const tunnelStopDisabled = tunnel.running === true ? "" : "data-native-disabled";
-      const activeCount = (Array.isArray(data.native_games) ? data.native_games.length : 0)
-        + (Array.isArray(data.rooms) ? data.rooms.length : 0);
-      return `<div class="native-management">
-        <details open data-native-game-xiangqi><summary>中国象棋引擎（Pikafish）<span>${escape(engineState)}</span></summary><div class="native-management-body">
-          <p class="native-management-muted">来源：${escape(engineSource)} · 路径：<code>${escape(enginePath)}</code>${engine.nnue_path ? " · 神经网络文件已就绪" : ""}</p>
-          ${engine.guidance ? `<p class="native-management-muted">${escape(engine.guidance)}</p>` : ""}
-          ${engine.error ? `<p class="native-management-login-detail">${escape(engine.error)}</p>` : ""}
-          <div class="native-management-actions">${this.button("xiangqi_install", engine.managed && engine.available ? "重新下载 Pikafish 引擎" : "下载 Pikafish 引擎", engineInstallDisabled)}${this.button("xiangqi_check")}</div>
-        </div></details>
-        <details open data-native-game-tunnel><summary>网页房间与临时公网（cloudflared）<span>${escape(tunnelState)}</span></summary><div class="native-management-body">
-          <p class="native-management-muted">${escape(serverLine)}${externalLine ? ` · ${escape(externalLine)}` : ""}</p>
-          <p class="native-management-muted">cloudflared 来源：${escape(tunnelSource)} · 路径：<code>${escape(tunnelPath)}</code></p>
-          ${tunnel.guidance ? `<p class="native-management-muted">${escape(tunnel.guidance)}</p>` : ""}
-          ${tunnel.error ? `<p class="native-management-login-detail">${escape(tunnel.error)}</p>` : ""}
-          <div class="native-management-actions">${this.button("cloudflared_install", tunnel.installed && tunnel.source === "managed" ? "重新下载 cloudflared" : "下载 cloudflared", tunnelInstallDisabled)}${this.button("cloudflared_check")}${this.button("tunnel_start", undefined, tunnelStartDisabled)}${this.button("tunnel_stop", undefined, tunnelStopDisabled)}</div>
-        </div></details>
-        <p class="native-management-muted">当前活动对局：${activeCount} 局</p>
-        <div class="native-management-bottom"><button class="button small" type="button" data-native-management-refresh>刷新管理状态</button><p data-native-action-notice role="status" aria-live="polite"></p></div>
-      </div>`;
-    }
     updateButtons() {
       const mi = this.record.management?.mihome, logged = mi?.auth?.logged_in === true || mi?.login?.credential_present === true;
       const mihomeAvailable = mi?.available !== false && (mi?.available === true || !!mi?.auth || !!mi?.login);
       const consent = this.root.querySelector("[data-native-camera-consent]")?.checked === true;
-      this.root.querySelectorAll("[data-native-action], [data-native-use-hotkey]").forEach(button => {
+      this.root.querySelectorAll("[data-native-action], [data-native-use-hotkey], [data-clear-camera-preview]").forEach(button => {
+        const test = button.dataset.nativeAction === "test_camera" && this.options.device === "camera";
+        const needsSave = test && (this.options.hasSettingsDraft?.() || this.cameraDraft);
+        if (test) button.textContent = needsSave ? "保存修改后测试单帧" : "测试单帧";
         button.disabled = this.busy || this.blocked
+          || Boolean(needsSave)
           || button.hasAttribute("data-native-disabled")
           || button.hasAttribute("data-native-requires-login") && !logged
           || button.hasAttribute("data-native-requires-mihome") && !mihomeAvailable
@@ -464,16 +907,21 @@ window.CompanionNativeExtensionManagement = (() => {
       });
       const refresh = this.root.querySelector("[data-native-management-refresh]");
       if (refresh) refresh.disabled = this.busy || this.blocked;
+      this.root.querySelectorAll(".mihome-card button, .mihome-tools button").forEach(button => {
+        button.disabled = this.busy || this.blocked || !logged || button.hasAttribute("data-native-disabled");
+      });
       this.root.querySelectorAll("input, select").forEach(node => { node.disabled = this.busy || this.blocked; });
+      if (this.mihomeManage) this.updateMihomeEditBar();
       this.root.setAttribute("aria-busy", String(this.busy));
     }
     saveCameraDraft() {
       this.saveAudioDraft();
       const node = this.root.querySelector("[data-native-camera-enabled]");
-      if (!node) return;
+      if (!node) { this.publishState(); return; }
       this.cameraOpen = this.root.querySelector("[data-native-camera-details]").open;
       const draft = {enabled:node.checked, proactive_mode:this.root.querySelector("[data-native-camera-mode]").value,
-        proactive_max_daily:Number(this.root.querySelector("[data-native-camera-daily]").value)};
+        proactive_max_daily:this.root.querySelector("[data-native-camera-daily]").value};
+      if (draft.proactive_max_daily !== "") draft.proactive_max_daily = Number(draft.proactive_max_daily);
       const stored = this.record.management?.users?.find(row => String(row.user_id) === this.cameraUser)?.camera;
       this.cameraDraft = this.differences(draft, {enabled:stored?.enabled === true,
         proactive_mode:stored?.proactive_mode || "off", proactive_max_daily:stored?.proactive_max_daily ?? -1});
@@ -523,7 +971,15 @@ window.CompanionNativeExtensionManagement = (() => {
       this.publishState();
       return values;
     }
-    publishState() { this.options.onState?.({user:this.cameraUser, draft:this.cameraDraft, open:this.cameraOpen, consent:this.cameraConsent, audioOpen:this.audioOpen, audioDraft:this.audioDraft, cameraTestResult:this.cameraTestResult, cameraPreview:this.cameraPreview}); }
+    publishState() {
+      this.options.onState?.({
+        user:this.cameraUser, draft:this.cameraDraft, open:this.cameraOpen, consent:this.cameraConsent,
+        audioOpen:this.audioOpen, audioDraft:this.audioDraft,
+        cameraTestResult:this.cameraTestResult, cameraPreview:this.cameraPreview,
+        mihome:{manage:this.mihomeManage, revision:this.mihomeEditRevision, edits:this.mihomeEdits,
+          query:this.mihomeQuery, filter:this.mihomeFilter, room:this.mihomeRoom, type:this.mihomeType},
+      });
+    }
     async read({quiet = false} = {}) {
       if (!this.current() || this.reading || this.busy && !quiet) return;
       this.reading = true;
@@ -535,41 +991,148 @@ window.CompanionNativeExtensionManagement = (() => {
         if (!record?.management) throw {code:"native_management_unavailable"};
         this.saveCameraDraft(); this.record.management = record.management;
         this.options.onRead?.(record); this.render();
-        if (!quiet) this.notice("管理状态已刷新。");
+        if (!quiet) {
+          this.notice("管理状态已刷新。");
+          await this.refreshMihomeStates(true);
+        }
       } catch (error) { if (this.current() && operation === this.operation && !quiet) this.notice(errors[error?.code] || "管理状态暂时读取不到，请重新刷新。", true); }
       finally { this.reading = false; }
     }
     scheduleRead() {
+      if (this.options.device === "camera") return;
       const login = this.record.management?.mihome?.login;
       if (this.name !== "reality" || !login?.running || this.timer || this.reads >= 75) return;
       this.timer = setTimeout(async () => { this.timer = null; this.reads++; if (this.current()) await this.read(); }, 2000);
     }
+    canRefreshMihome() {
+      const mi = this.record.management?.mihome;
+      if (this.name !== "reality" || this.mihomeManage || !mi?.auth?.logged_in || mi.available === false
+          || this.record.settings?.mihome?.enabled === false
+          || !this.root.querySelector(".mihome-home")) return false;
+      const {allowed, readonly} = this.mihomePolicy(mi);
+      return readonly && mi.devices?.some(device => device.online !== false && device.power_supported !== false && !device.missing_from_cloud
+        && device.aliases?.some(alias => allowed.has(alias)));
+    }
+    scheduleMihomeRefresh(delay = 300) {
+      if (!this.current() || this.mihomeTimer || this.mihomeRefreshing || !this.canRefreshMihome()) return;
+      this.mihomeTimer = setTimeout(() => this.refreshMihomeStates(), delay);
+    }
+    mihomeRefreshNotice(message, loading = false) {
+      const info = this.root.querySelector("[data-mihome-refresh-info]");
+      const button = this.root.querySelector("[data-native-mihome-refresh]");
+      if (!loading) this.mihomeRefreshInfo = message;
+      if (info) info.textContent = message;
+      if (button) {
+        button.disabled = loading || this.busy || this.blocked;
+        button.setAttribute("aria-busy", String(loading));
+      }
+    }
+    async refreshMihomeStates(manual = false) {
+      clearTimeout(this.mihomeTimer);
+      this.mihomeTimer = null;
+      if (!this.current() || this.mihomeRefreshing || !this.canRefreshMihome()) return;
+      const operation = this.operation;
+      const management = this.record.management;
+      const active = () => this.current() && this.record.management === management && this.operation === operation
+        && !this.busy && !this.blocked && !this.mihomeManage && !document.hidden
+        && this.root.querySelector(".mihome-home")?.getClientRects?.().length;
+      this.mihomeRefreshing = true;
+      try {
+        if (!active()) return;
+        this.mihomeRefreshNotice("正在读取开关状态…", true);
+        const response = await window.CompanionProduct.request("POST", "extensions/action", {
+          extension_id:"reality", action:"mihome_refresh_states", payload:{},
+        }, {timeoutMs:50000});
+        if (!active()) return;
+        const mi = response?.management?.mihome;
+        if (!Array.isArray(mi?.devices)) throw {code:"invalid_response"};
+        if (response.revision !== this.record.revision) {
+          this.record = response;
+          this.options.onRecord?.(response);
+          if (this.current()) this.render();
+          return;
+        }
+        const previous = management.mihome;
+        management.mihome = mi;
+        if (!mi.auth?.logged_in || mi.auth.last_login_at !== previous.auth?.last_login_at
+            || mi.snapshot_at !== previous.snapshot_at) {
+          this.render();
+          return;
+        }
+        this.restoreMihomeReadings(mi, mi.devices, this.mihomePolicy(mi));
+        const updated = response.result?.updated || 0;
+        this.mihomeRefreshInfo = updated ? `${new Date().toLocaleTimeString("zh-CN")} 更新了 ${updated} 台设备` : "暂未读到新状态，稍后自动重试";
+        if (manual) this.notice(this.mihomeRefreshInfo, !updated);
+      } catch (_) {
+        if (!active()) return;
+        for (const alias of this.mihomeBindings.keys()) {
+          this.mihomeStatus[alias] = {...this.mihomeStatus[alias], stale:true};
+        }
+        this.mihomeRefreshInfo = "读取失败，稍后自动重试";
+        if (manual) this.notice("本次读取失败，保留上次确认的状态。", true);
+      } finally {
+        this.mihomeRefreshing = false;
+        if (this.current()) this.mihomeRefreshNotice(this.mihomeRefreshInfo || "每 30 秒更新开关状态");
+        this.scheduleMihomeRefresh(MIHOME_REFRESH_MS);
+      }
+      // 只更新读数和开关，保留展开的调节面板和正在编辑的数值。
+      for (const card of this.root.querySelectorAll("[data-native-mihome-row]")) {
+        if (card.dataset.power === "false" || ["offline", "locked"].includes(card.dataset.tone)) continue;
+        const alias = card.dataset.nativeMihomeAlias;
+        const {tone, on, html} = this.mihomeReadout(alias, false, false);
+        card.dataset.tone = tone;
+        card.querySelector(".mihome-readout").innerHTML = html;
+        const control = card.querySelector("[data-native-mihome-switch]");
+        if (control && !control.querySelector(`[role="switch"][aria-checked="${on}"]`)) {
+          control.innerHTML = this.mihomePowerControl(alias, on, true, false);
+        }
+      }
+      this.filterMihome();
+    }
     async run(action, payload) {
       if (this.busy || this.blocked || !this.current()) return;
       this.operation = (this.operation || 0) + 1;
+      const previewEpoch = this.previewEpoch;
       this.saveCameraDraft(); this.busy = true; this.options.onBusy?.(true); this.updateButtons();
       const waiting = action === "request_auth" ? "请在 VTube Studio 弹窗中点“允许”，正在等待授权结果…" : `正在${actionNames[action] || "执行操作"}…`;
       if (action.startsWith("mihome_")) this.mihomeFeedback = null;
-      this.notice(waiting);
+      const deviceAction = action.startsWith("mihome_") && payload.alias;
+      if (deviceAction) {
+        for (const card of this.root.querySelectorAll("[data-native-mihome-row]")) {
+          const feedback = card.querySelector(".mihome-feedback");
+          if (!feedback) continue;
+          feedback.hidden = card.dataset.nativeMihomeAlias !== payload.alias;
+          feedback.className = "mihome-feedback is-pending";
+          feedback.textContent = waiting;
+        }
+      }
+      this.notice(deviceAction ? "" : waiting);
       try {
-        const timeoutMs = ["xiangqi_install", "cloudflared_install"].includes(action) ? 245000
-          : action === "test_camera" ? 130000 : 65000;
-        const record = await window.CompanionProduct.request("POST", "extensions/action", {extension_id:this.name, action, payload}, {timeoutMs});
+        const timeoutMs = action === "test_camera" ? 130000 : 65000;
+        const response = await window.CompanionProduct.request("POST", "extensions/action", {extension_id:this.name, action, payload}, {timeoutMs});
         if (!this.current()) return;
-        if (!record?.management) throw {code:"invalid_response"};
+        if (!response?.management) throw {code:"invalid_response"};
+        const {camera_preview:preview, ...record} = response;
         this.record = record;
-        if (action === "test_camera") {
+        if (action === "test_camera" && previewEpoch === this.previewEpoch) {
           const result = record.result || {}, observation = result.observation || {};
           this.cameraTestResult = {status:result.captured === true ? result.status || "success" : "error",
             message:result.message || (result.captured === true ? "已完成摄像头单帧测试。" : "摄像头测试没有取得有效画面。"),
             summary:observation.summary || observation.purpose_answer || observation.scene_description || ""};
-          const preview = record.camera_preview;
           this.cameraPreview = result.captured === true && preview?.ephemeral === true
             && String(preview.user_id) === String(payload.user_id) && cameraPreviewSource(preview.data_url) ? preview : null;
           this.publishState();
         }
         if (action === "update_camera_policy") this.cameraDraft = null;
-        if (action === "consent_camera" && this.cameraDraft) delete this.cameraDraft.enabled;
+        if ((action === "consent_camera" && !payload.confirmed) || (action === "update_camera_policy" && !payload.camera_enabled)) {
+          this.cameraPreview = null;
+          this.cameraTestResult = null;
+          this.cameraDraft = null;
+        }
+        if (action === "consent_camera" && this.cameraDraft) {
+          delete this.cameraDraft.enabled;
+          if (!Object.keys(this.cameraDraft).length) this.cameraDraft = null;
+        }
         if (action === "consent_camera" || action === "update_camera_policy") { this.cameraConsent = false; this.publishState(); }
         if (this.audioDraft) {
           if (action === "select_audio") { delete this.audioDraft.device_id; delete this.audioDraft.output_volume; }
@@ -579,8 +1142,25 @@ window.CompanionNativeExtensionManagement = (() => {
           if (action === "revoke_audio_consent" && this.audioDraft.policy) delete this.audioDraft.policy.proactive_voice_enabled;
           this.publishState();
         }
+        if (action === "mihome_save_mappings" || action === "mihome_logout") {
+          this.mihomeManage = false;
+          this.mihomeEdits.clear();
+          this.mihomeEditRevision = undefined;
+        }
+        if (action === "mihome_logout") {
+          this.mihomeQuery = "";
+          this.mihomeFilter = "all";
+          this.mihomeRoom = "";
+          this.mihomeType = "";
+          this.mihomeRefreshInfo = "";
+        }
+        if (action.startsWith("mihome_")) this.publishState();
         this.options.onRecord?.(record);
         if (!this.current()) return;
+        if (["mihome_logout", "mihome_sync_devices", "mihome_save_mappings"].includes(action)) {
+          clearTimeout(this.mihomeTimer);
+          this.mihomeTimer = null;
+        }
         if (action === "mihome_device_profile") {
           const alias = String(payload?.alias || "");
           if (alias && record.result) this.mihomeProfiles[alias] = record.result;
@@ -588,50 +1168,73 @@ window.CompanionNativeExtensionManagement = (() => {
         if (action === "mihome_device_status") {
           const alias = String(payload?.alias || "");
           const result = record.result || {};
-          if (alias && result) this.mihomeStatus[alias] = result;
-          const propertyLabels = {on:"开关", power:"功率", brightness:"亮度", color_temperature:"色温",
-            mode:"模式", temperature:"温度", humidity:"湿度", battery:"电量"};
-          const properties = Object.entries(result.properties || {})
-            .filter(([key, value]) => typeof key === "string" && ["string", "number", "boolean"].includes(typeof value))
-            .map(([key, value]) => `${propertyLabels[key] || key}：${typeof value === "boolean" ? (value ? "开" : "关") : String(value)}`).join(" · ");
-          this.mihomeFeedback = {alias:String(payload?.alias || "设备"), failed:result.available !== true,
-            message:result.available ? (properties || "已读取，但设备没有返回公开属性。") : "设备没有返回可用状态，请确认设备在线。"};
+          const values = result.available ? {...result.properties} : {};
+          // 旧版运行档会把开关状态序列化为 "True" 或 "False"。
+          const power = String(values.on).trim().toLowerCase();
+          if (["true", "1", "false", "0"].includes(power)) values.on = power === "true" || power === "1";
+          const powerUnavailable = typeof values.on !== "boolean";
+          if (powerUnavailable) delete values.on;
+          if (powerUnavailable && this.mihomeStatus[alias]) {
+            const previous = this.mihomeStatus[alias];
+            this.mihomeStatus[alias] = {...previous, properties:{...previous.properties, ...values}, stale:true, powerUnavailable};
+          } else this.mihomeStatus[alias] = {properties:values, powerUnavailable};
+          if (!result.available) this.mihomeFeedback = {alias, failed:true, message:"暂未读到设备状态，请核对连接后重试。"};
         }
         if (action === "mihome_control_power") {
+          const {alias, is_on} = payload;
           const confirmed = record.result?.confirmed === true;
-          this.mihomeFeedback = {alias:String(payload?.alias || "设备"), failed:!confirmed,
-            message:`${payload?.is_on === true ? "开机" : "关机"}${confirmed ? "已确认执行。" : "已发出，但设备未确认；请刷新状态核对。"}`};
+          const previous = this.mihomeStatus[alias];
+          this.mihomeStatus[alias] = confirmed
+            ? {properties:{...previous?.properties, on:is_on}}
+            : {...previous, stale:true, powerUnavailable:true};
+          this.mihomeFeedback = {alias, failed:!confirmed, message:confirmed
+            ? (is_on ? "已确认开启。" : "已确认关闭。")
+            : "已下发，暂未确认设备状态。请核对实际开关状态。"};
         }
         if (action === "mihome_device_action") {
+          const {alias, property} = payload;
           const confirmed = record.result?.confirmed === true;
-          this.mihomeFeedback = {alias:String(payload?.alias || "设备"), failed:!confirmed,
-            message:`${payload?.action || "设置"}：${confirmed ? "已确认执行。" : "已发出，但设备未确认；请刷新状态核对。"}`};
+          const status = this.mihomeStatus[alias] ??= {};
+          status.properties ??= {};
+          if (confirmed) {
+            status.properties[property] = record.result.value ?? payload.value;
+            this.mihomeDrafts.get(alias)?.delete(property);
+          } else delete status.properties[property];
+          const field = this.mihomeProfiles[alias]?.writable_properties?.find(item => item.key === property);
+          const label = field?.name || "设置";
+          this.mihomeFeedback = {alias, failed:!confirmed,
+            message:confirmed ? `${label}已调至 ${this.mihomeValue(field || {}, status.properties[property])}`
+              : `${label}已下发，请刷新状态核对。`};
         }
         this.render();
         if (record.result?.confirmation_required) this.notice(record.result.prompt || "请由本人在私聊中完成音频授权确认。");
         else if (action === "request_auth" && record.management.authenticated !== true) this.notice("授权还未完成。请到 VTube Studio 弹窗中点“允许”，再重新连接核对。", true);
         else if (action === "mihome_start_login") { this.reads = 0; this.notice("登录已发起，正在生成二维码；显示后用米家 App 扫描并确认。"); this.scheduleRead(); }
-        else if (action === "mihome_sync_devices") this.notice("设备已同步；原本没有别名的设备已按米家名称自动填好，确认后点「允许全部设备」即可。");
-        else if (action === "test_camera") this.notice(this.cameraTestResult.message, this.cameraTestResult.status === "error");
-        else if (action === "mihome_device_status" || action === "mihome_control_power" || action === "mihome_device_action") this.notice(this.mihomeFeedback?.message || "设备操作已完成。", this.mihomeFeedback?.failed === true);
-        else if (action === "mihome_device_profile") { /* 卡片展开本身就是反馈 */ }
-        else if (action === "xiangqi_check") {
-          const engine = record.management?.xiangqi_engine || {};
-          this.notice(engine.available ? "Pikafish 象棋引擎自检通过，已就绪。" : (engine.guidance || "尚未检测到可用的 Pikafish 象棋引擎。"), !engine.available);
-        } else if (action === "cloudflared_check") {
-          const tunnel = record.management?.tunnel || {};
-          this.notice(tunnel.guidance || (tunnel.installed ? "已检测到 cloudflared。" : "尚未检测到 cloudflared。"), !tunnel.installed);
-        } else if (action === "xiangqi_install") this.notice("Pikafish 象棋引擎已安装并就绪。");
-        else if (action === "cloudflared_install") this.notice("cloudflared 已安装到托管目录。");
-        else if (action === "tunnel_start") this.notice(record.result?.url ? `临时公网已启动：${record.result.url}` : "临时公网已启动。");
-        else if (action === "tunnel_stop") this.notice("临时公网已停止。");
+        else if (action === "mihome_sync_devices") this.notice("设备已同步，可在“待授权”中查看新设备。");
+        else if (action === "test_camera" || deviceAction) this.notice("");
         else this.notice(`${actionNames[action] || "操作"}已完成。`);
+        if (action === "mihome_device_status" && record.result?.available && record.result.properties?.on != null) {
+          return this.mihomeStatus[payload.alias];
+        }
       } catch (error) {
         if (this.current()) {
           const message = errors[error?.code] || window.CompanionProduct.errorLabel?.(error?.code) || "操作结果暂未确认，请刷新状态核对后再试。";
-          if (action === "test_camera") { this.cameraTestResult = {status:"error", message, summary:""}; this.cameraPreview = null; this.publishState(); }
-          this.notice(message, true);
+          if (action === "test_camera" && previewEpoch === this.previewEpoch) {
+            this.cameraTestResult = {status:"error", message, summary:""}; this.cameraPreview = null; this.publishState();
+          }
+          if (action === "mihome_device_profile") this.mihomeProfiles[payload.alias] = null;
+          if (action === "mihome_device_status" || action === "mihome_control_power") {
+            this.mihomeStatus[payload.alias] = {...this.mihomeStatus[payload.alias], stale:true, powerUnavailable:true};
+          }
+          if (deviceAction) {
+            this.mihomeFeedback = {alias:payload.alias, failed:true, message};
+            this.render();
+          }
+          this.notice(deviceAction ? "" : message, true);
           await this.read({quiet:true});
+          if (action === "mihome_save_mappings" && this.record.management.mihome?.mapping_revision !== this.mihomeEditRevision) {
+            this.notice("设备设置已有更新，请取消编辑并核对最新的设备名称和权限。", true);
+          }
         }
       } finally {
         if (this.current()) { this.busy = false; this.options.onBusy?.(false); this.updateButtons(); }
@@ -647,11 +1250,18 @@ window.CompanionNativeExtensionManagement = (() => {
         }, {timeoutMs:60000});
         if (!this.current()) return;
         if (!record?.settings) throw {code:"invalid_response"};
-        this.record = {...this.record, ...record, management:this.record.management};
-        this.options.onRecord?.(this.record);
-        this.render();
-        this.notice(message);
+        const management = this.record.management;
+        const mi = management.mihome;
+        const saved = record.settings.mihome;
+        if (mi && saved) {
+          mi.tool_settings = {...mi.tool_settings, control_tool:saved.control_tool, enable_readonly_tool:saved.enable_readonly_tool};
+        }
+        this.record = {...this.record, ...record, management};
         await this.read({quiet:true});
+        if (!this.current()) return;
+        this.options.onRecord?.(this.record);
+        if (!this.current()) return;
+        this.render();
         this.notice(message);
       } catch (error) {
         if (this.current()) this.notice(errors[error?.code] || "设备控制策略保存失败，请刷新后重试。", true);
@@ -669,21 +1279,6 @@ window.CompanionNativeExtensionManagement = (() => {
       await this.updateMihomeConfig(update, enable
         ? `已允许 ${alias}，并启用设备控制。`
         : `已允许 ${alias} 的设备控制。`);
-    }
-    async allowAllMihomeAliases() {
-      const control = this.record.settings?.mihome?.control_tool || {};
-      const allowed = this.mihomeStringList(control.allowed_devices);
-      for (const device of this.record.management?.mihome?.devices || []) {
-        for (const alias of Array.isArray(device.aliases) ? device.aliases : []) {
-          if (typeof alias === "string" && alias.trim() && !allowed.includes(alias)) allowed.push(alias);
-        }
-      }
-      if (!allowed.length) {
-        this.notice("还没有可用别名，请先同步设备。", true);
-        return;
-      }
-      await this.updateMihomeConfig({control_tool:{allowed_devices:allowed, enable:true}},
-        `已允许全部 ${allowed.length} 台设备，并启用控制。`);
     }
     payload(action, button) {
       if (action === "mihome_login_status") return {qr_revision:this.record.management?.mihome?.login?.qr_revision || ""};
@@ -730,15 +1325,38 @@ window.CompanionNativeExtensionManagement = (() => {
       const button = event.target.closest?.("button");
       if (!button || !this.root.contains(button) || button.disabled) return;
       if (button.hasAttribute("data-native-management-refresh")) { this.read(); return; }
+      if (button.hasAttribute("data-native-mihome-refresh")) { void this.refreshMihomeStates(true); return; }
+      if (button.hasAttribute("data-mihome-view")) { this.setMihomeView(button.dataset.mihomeView); return; }
+      if (button.hasAttribute("data-mihome-favorite")) { this.favoriteMihome(button); return; }
+      if (button.hasAttribute("data-mihome-batch")) {
+        this.batchMihomeAccess(button.dataset.mihomeBatch === "true");
+        return;
+      }
+      if (button.hasAttribute("data-mihome-reset")) {
+        this.mihomeFilter = "all";
+        this.mihomeQuery = "";
+        this.mihomeRoom = "";
+        this.mihomeType = "";
+        this.root.querySelector("[data-native-mihome-search]").value = "";
+        this.root.querySelector("[data-mihome-room]").value = "";
+        this.root.querySelector("[data-mihome-type]").value = "";
+        this.filterMihome();
+        this.publishState();
+        return;
+      }
+      if (button.hasAttribute("data-mihome-filter")) {
+        this.mihomeFilter = button.dataset.mihomeFilter;
+        this.filterMihome();
+        this.publishState();
+        return;
+      }
+      if (button.hasAttribute("data-clear-camera-preview")) { this.clearPreview(); return; }
       if (button.hasAttribute("data-native-use-hotkey")) {
         const hotkey = this.record.management.hotkeys[Number(button.dataset.nativeUseHotkey)];
         this.options.onUseHotkey?.(hotkey); return;
       }
       if (button.hasAttribute("data-native-mihome-allow")) {
         void this.allowMihomeAlias(button.dataset.nativeMihomeAllow); return;
-      }
-      if (button.hasAttribute("data-native-mihome-allow-all")) {
-        void this.allowAllMihomeAliases(); return;
       }
       if (button.hasAttribute("data-native-mihome-manage")) {
         this.toggleMihomeManage(); return;
@@ -775,6 +1393,17 @@ window.CompanionNativeExtensionManagement = (() => {
       if (action) { try { this.run(action, this.payload(action, button)); } catch (error) { this.notice(error.message, true); } }
     }
     onChange(event) {
+      if (event.target.hasAttribute?.("data-mihome-room") || event.target.hasAttribute?.("data-mihome-type")) {
+        if (event.target.hasAttribute("data-mihome-room")) this.mihomeRoom = event.target.value;
+        else this.mihomeType = event.target.value;
+        this.filterMihome();
+        this.publishState();
+        return;
+      }
+      if (event.target.closest?.(".mihome-edit")) {
+        this.mihomeInput(event.target);
+        return;
+      }
       if (event.target.hasAttribute?.("data-native-camera-user") || event.target.hasAttribute?.("data-native-audio-user")) {
         this.cameraUser = event.target.value.trim(); this.cameraDraft = null; this.audioDraft = null; this.cameraConsent = false;
         this.cameraTestResult = null; this.cameraPreview = null;

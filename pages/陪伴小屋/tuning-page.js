@@ -25,9 +25,49 @@ window.CompanionTuningPage = (() => {
     };
   }
 
-  function live(ticket) { return ticket === version && root?.isConnected; }
+  let highlightTimer = null;
+  let cancelDeferredSlotRender = null;
+  function clearHighlightTimer() {
+    if (highlightTimer) {
+      clearTimeout(highlightTimer);
+      highlightTimer = null;
+    }
+  }
+  function clearDeferredSlotRender() {
+    if (typeof cancelDeferredSlotRender === "function") {
+      try { cancelDeferredSlotRender(); } catch {}
+      cancelDeferredSlotRender = null;
+    }
+  }
+  function prefersReducedMotion() {
+    return Boolean(
+      document.body?.classList?.contains?.("reduce-motion")
+      || ["low", "off"].includes(document.documentElement?.dataset?.motion)
+      || window.matchMedia?.("(prefers-reduced-motion: reduce)")?.matches
+    );
+  }
+  function scheduleHighlightCleanup(validKey) {
+    clearHighlightTimer();
+    highlightTimer = setTimeout(() => {
+      highlightTimer = null;
+      if (state.highlightField === validKey) state.highlightField = "";
+      if (typeof root?.querySelectorAll === "function") {
+        for (const el of root.querySelectorAll("[data-tuning-field].is-highlighted")) {
+          el.classList?.remove?.("is-highlighted");
+        }
+      }
+    }, 2400);
+    highlightTimer?.unref?.();
+  }
+
+  function live(ticket) { return ticket === version && root && root.isConnected !== false; }
   function stop() {
     version += 1;
+    clearHighlightTimer();
+    clearDeferredSlotRender();
+    if (root && typeof window !== "undefined") {
+      window.CompanionCepSlotRenderer?.unmountSlot?.(root.querySelector?.('[data-cep-contrib-slot="performance_tuning"]'));
+    }
     if (listenerAbort) {
       try { listenerAbort.abort(); } catch {}
       listenerAbort = null;
@@ -74,6 +114,31 @@ window.CompanionTuningPage = (() => {
       await new Promise(resolve => setTimeout(resolve, 250));
     }
     throw Object.assign(new Error("bridge_unavailable"), {code: "bridge_unavailable", detail: ""});
+  }
+
+  async function cepTuningSlotApi(method, route, payload, reqOpts) {
+    const product = typeof window !== "undefined" ? window.CompanionProduct : null;
+    if (product && typeof product.request === "function") {
+      if (typeof product.hosted !== "function" || product.hosted()) {
+        return product.request(method, route, payload, reqOpts);
+      }
+    }
+    bridge = bridge || await getBridge();
+    let timer;
+    try {
+      const call = String(method || "GET").toUpperCase() === "GET"
+        ? (payload && Object.keys(payload).length ? bridge.apiGet(route, payload) : bridge.apiGet(route))
+        : bridge.apiPost(route, payload);
+      return await Promise.race([
+        call,
+        new Promise((_, reject) => {
+          timer = setTimeout(() => reject(Object.assign(new Error("请求超时，请稍后重试。"), { code: "bridge_timeout" })), 15000);
+          timer?.unref?.();
+        }),
+      ]);
+    } finally {
+      clearTimeout(timer);
+    }
   }
 
   async function call(method, body) {
@@ -207,11 +272,23 @@ window.CompanionTuningPage = (() => {
     ].filter(Boolean).join(" ");
 
     let control = "";
-    if (spec.kind === "enum") {
-      control = `<div class="tuning-enum-group" role="radiogroup" aria-label="${text(spec.label)}">${
-        (spec.options || []).map(opt => {
+    if (spec.kind === "bool") {
+      const checked = Boolean(displayValue);
+      const baseChecked = Boolean(baseline[spec.key]);
+      control = `<div class="tuning-bool-control${checked ? " is-on" : ""}" data-tuning-bool-wrap="${text(spec.key)}">
+        <div class="tuning-bool-status">
+          <span class="tuning-bool-state" data-tuning-bool-state="${text(spec.key)}">${checked ? "已开启" : "已关闭"}</span>
+          <span class="tuning-field-baseline">档位默认：${baseChecked ? "开启" : "关闭"}</span>
+        </div>
+        <button type="button" class="switch tuning-bool-switch" role="switch" aria-checked="${checked}" aria-label="${text(spec.label)}" data-tuning-bool-key="${text(spec.key)}" data-search-key="performance.overrides.${text(spec.key)}"${state.busy ? " disabled" : ""}></button>
+      </div>`;
+    } else if (spec.kind === "enum") {
+      const options = spec.options || [];
+      const stacked = options.length > 2;
+      control = `<div class="tuning-enum-group${stacked ? " is-stacked" : ""}" role="radiogroup" aria-label="${text(spec.label)}">${
+        options.map(opt => {
           const active = String(displayValue) === String(opt.value);
-          return `<button type="button" class="tuning-enum-btn${active ? " is-active" : ""}" role="radio" aria-checked="${active}" data-tuning-enum-key="${text(spec.key)}" data-tuning-enum-val="${text(opt.value)}"${state.busy ? " disabled" : ""}>${text(opt.label)}</button>`;
+          return `<button type="button" class="tuning-enum-btn${active ? " is-active" : ""}" role="radio" aria-checked="${active}" data-tuning-enum-key="${text(spec.key)}" data-search-key="performance.overrides.${text(spec.key)}" data-tuning-enum-val="${text(opt.value)}"${state.busy ? " disabled" : ""}>${text(opt.label)}</button>`;
         }).join("")
       }</div>`;
     } else {
@@ -252,6 +329,8 @@ window.CompanionTuningPage = (() => {
 
   function render() {
     if (!root) return;
+    clearDeferredSlotRender();
+    window.CompanionCepSlotRenderer?.unmountSlot?.(root.querySelector?.('[data-cep-contrib-slot="performance_tuning"]'));
     if (state.loading) {
       root.innerHTML = `<div class="tuning-loading" role="status">正在识别本机硬件与性能策略…</div>`;
       return;
@@ -332,9 +411,11 @@ window.CompanionTuningPage = (() => {
       </div>`;
     }).join("");
 
-    const lite = data.lite_page || {};
-    const liteSaved = Boolean(lite.saved_enabled);
-    const liteReload = Boolean(lite.reload_required);
+    const lite3dOff = Boolean(
+      typeof window.CompanionDisplayPreferences?.liteRoom3D === "function"
+        ? window.CompanionDisplayPreferences.liteRoom3D()
+        : document.documentElement?.dataset?.performanceMode === "lite"
+    );
     const messageHtml = state.message
       ? `<p class="tuning-message${state.error ? " is-error" : ""}" role="status">${text(state.message)}</p>`
       : "";
@@ -353,6 +434,13 @@ window.CompanionTuningPage = (() => {
             <span class="tuning-hw-pill">可用内存 <strong>${text(memText)}</strong>${hw.cgroup_limited ? "（容器限额）" : ""}</span>
             <span class="tuning-hw-pill">处理器 <strong>${text(hw.cpu_count ?? "—")} 核</strong></span>
             <span class="tuning-hw-pill">当前查库通道 <strong>${text(data.runtime?.reader_pool_size ?? effective.reader_pool_size ?? "—")}</strong></span>
+            ${(() => {
+              const wal = data.wal_diagnostic || data.runtime?.wal_diagnostic;
+              if (!wal || !wal.effective_mode) return "";
+              const label = wal.badge || (wal.fallback_triggered ? "已自动降级 DELETE" : String(wal.effective_mode));
+              const tip = wal.reason ? ` title="${text(wal.reason)}"` : "";
+              return `<span class="tuning-hw-pill" data-tuning-wal-badge${tip}>存储日志 <strong>${text(label)}</strong></span>`;
+            })()}
           </div>
         </div>
         ${clampBanner}
@@ -398,17 +486,19 @@ window.CompanionTuningPage = (() => {
 
       ${messageHtml}
 
+      <div class="cep-contrib-slot-host" data-cep-contrib-slot="performance_tuning" hidden></div>
+
       <div class="tuning-shortcuts-grid">
         <section class="tuning-shortcut-card" data-tuning-lite-card>
           <div class="tuning-shortcut-head">
             <div>
-              <h4>极简网页模式（低配设备专用）</h4>
-              <p>关闭 3D 陪伴小屋只留轻量状态页，大幅降低浏览器内存与远端加载开销；聊天、记忆与主动联系照常运行。</p>
+              <h4>关闭 3D 小屋场景渲染（仅保留轻量文字入口）</h4>
+              <p>仅在当前浏览器关闭首页 3D 小屋画布渲染，保留全部设置页、工作区与管理接口；随时可一键切换，无需重载插件。</p>
             </div>
-            <button class="switch" type="button" role="switch" aria-checked="${liteSaved}" aria-label="启用极简网页模式" data-tuning-lite-toggle${state.busy ? " disabled" : ""}></button>
+            <button class="switch" type="button" role="switch" aria-checked="${lite3dOff}" aria-label="关闭 3D 小屋场景渲染（仅保留轻量文字入口）" data-tuning-lite-toggle></button>
           </div>
-          <div class="tuning-shortcut-foot${liteReload ? " is-warn" : ""}">
-            <span>${liteReload ? "已保存切换，请重载插件后生效。" : liteSaved ? "当前已开启极简网页模式，关闭并重载可恢复完整小屋。" : "当前为完整陪伴小屋模式；切换后需重载插件生效。"}</span>
+          <div class="tuning-shortcut-foot">
+            <span>${lite3dOff ? "当前已关闭 3D 小屋场景渲染，首页使用轻量文字与家具入口；随时可点上方开关立即恢复 3D 小屋。" : "当前正常渲染 3D 小屋场景；如浏览器偏卡可随时关闭，不影响任何后台设置或聊天功能。"}</span>
           </div>
         </section>
 
@@ -426,6 +516,13 @@ window.CompanionTuningPage = (() => {
         </section>
       </div>
     </div>`;
+
+    const cepTuningHost = root.querySelector?.('[data-cep-contrib-slot="performance_tuning"]');
+    if (cepTuningHost && typeof window !== "undefined" && typeof window.CompanionCepSlotRenderer?.mountSlot === "function") {
+      void window.CompanionCepSlotRenderer.mountSlot(cepTuningHost, "performance_tuning", {
+        api: cepTuningSlotApi,
+      });
+    }
   }
 
   function applyServerData(result) {
@@ -435,9 +532,27 @@ window.CompanionTuningPage = (() => {
     state.pendingSwitchProfile = null;
   }
 
+  function renderWhenSlotIdle(ticket = version, onAfterRender = null) {
+    if (!live(ticket)) return;
+    const slotRenderer = typeof window !== "undefined" ? window.CompanionCepSlotRenderer : null;
+    const slotHost = root.querySelector?.('[data-cep-contrib-slot="performance_tuning"]') || null;
+    if (slotHost && slotRenderer && typeof slotRenderer.isSlotBusy === "function" && typeof slotRenderer.whenSlotIdle === "function" && slotRenderer.isSlotBusy(slotHost)) {
+      clearDeferredSlotRender();
+      cancelDeferredSlotRender = slotRenderer.whenSlotIdle(slotHost, () => {
+        cancelDeferredSlotRender = null;
+        if (live(ticket)) {
+          renderWhenSlotIdle(ticket, onAfterRender);
+        }
+      });
+      return;
+    }
+    render();
+    if (typeof onAfterRender === "function") onAfterRender();
+  }
+
   async function load(ticket = version) {
     state.loading = true;
-    render();
+    renderWhenSlotIdle(ticket);
     try {
       const result = await call("GET");
       if (!live(ticket)) return;
@@ -457,16 +572,17 @@ window.CompanionTuningPage = (() => {
         ? "请从 AstrBot 管理界面登录后查看性能调优。"
         : "性能调优数据读取失败，请检查管理界面连接后重试。";
     }
-    render();
-    if (!state.error && state.highlightField) {
-      scrollToHighlightedField();
-    }
+    renderWhenSlotIdle(ticket, () => {
+      if (!state.error && state.highlightField) {
+        scrollToHighlightedField();
+      }
+    });
   }
 
   async function save(payload, successMessage, ticket = version) {
     state.busy = true;
     state.message = "";
-    render();
+    renderWhenSlotIdle(ticket);
     try {
       const result = await call("POST", payload);
       if (!live(ticket)) return;
@@ -491,7 +607,7 @@ window.CompanionTuningPage = (() => {
       if (code && !state.message.includes(code)) state.message += `（${code}）`;
     }
     state.busy = false;
-    render();
+    renderWhenSlotIdle(ticket);
   }
 
   function scrollToHighlightedField() {
@@ -499,8 +615,9 @@ window.CompanionTuningPage = (() => {
     if (!validKey || !root?.querySelector) return;
     const target = root.querySelector(`[data-tuning-field="${validKey}"]`);
     if (target) {
-      target.scrollIntoView?.({behavior: "smooth", block: "center"});
+      target.scrollIntoView?.({behavior: prefersReducedMotion() ? "instant" : "smooth", block: "center"});
       target.querySelector?.("input, button")?.focus?.({preventScroll: true});
+      scheduleHighlightCleanup(validKey);
     }
   }
 
@@ -543,17 +660,35 @@ window.CompanionTuningPage = (() => {
     let touched = false;
     const validKey = normalizeFieldKey(changedKey);
     if (validKey) {
-      if (sourceType === "range" || (commit && sourceType !== "enum")) {
+      if (sourceType === "range" || (commit && sourceType !== "enum" && sourceType !== "bool")) {
         const numberEl = root.querySelector(`[data-tuning-number="${validKey}"]`);
         if (numberEl) {
           numberEl.value = String(value);
           touched = true;
         }
       }
-      if (sourceType === "number" || (commit && sourceType !== "enum")) {
+      if (sourceType === "number" || (commit && sourceType !== "enum" && sourceType !== "bool")) {
         const rangeEl = root.querySelector(`[data-tuning-range="${validKey}"]`);
         if (rangeEl) {
           rangeEl.value = String(value);
+          touched = true;
+        }
+      }
+      if (sourceType === "bool") {
+        const checked = Boolean(value);
+        const switchEl = root.querySelector(`[data-tuning-bool-key="${validKey}"]`);
+        if (switchEl?.setAttribute) {
+          switchEl.setAttribute("aria-checked", String(checked));
+          touched = true;
+        }
+        const wrapEl = root.querySelector(`[data-tuning-bool-wrap="${validKey}"]`);
+        if (wrapEl?.classList?.toggle) {
+          wrapEl.classList.toggle("is-on", checked);
+          touched = true;
+        }
+        const stateEl = root.querySelector(`[data-tuning-bool-state="${validKey}"]`);
+        if (stateEl) {
+          stateEl.textContent = checked ? "已开启" : "已关闭";
           touched = true;
         }
       }
@@ -753,6 +888,18 @@ window.CompanionTuningPage = (() => {
         if (!syncAdvancedPanelOpen()) render();
         return;
       }
+      const boolKey = button.getAttribute?.("data-tuning-bool-key");
+      if (boolKey) {
+        const base = baselineFor(state.draftProfile);
+        const currentVal = Object.prototype.hasOwnProperty.call(state.draftOverrides, boolKey)
+          ? Boolean(state.draftOverrides[boolKey])
+          : Boolean(base[boolKey]);
+        const nextVal = !currentVal;
+        if (Boolean(base[boolKey]) === nextVal) delete state.draftOverrides[boolKey];
+        else state.draftOverrides[boolKey] = nextVal;
+        if (!syncDraftIndicators(boolKey, nextVal, "bool", {commit: true})) render();
+        return;
+      }
       const enumKey = button.getAttribute?.("data-tuning-enum-key");
       if (enumKey) {
         const enumVal = button.getAttribute("data-tuning-enum-val");
@@ -767,7 +914,7 @@ window.CompanionTuningPage = (() => {
         delete state.draftOverrides[resetKey];
         const spec = (state.data?.fields || []).find(item => item.key === resetKey);
         const baseVal = baselineFor(state.draftProfile)[resetKey];
-        const srcType = spec?.kind === "enum" ? "enum" : "number";
+        const srcType = spec?.kind === "enum" ? "enum" : spec?.kind === "bool" ? "bool" : "number";
         if (baseVal === undefined || !syncDraftIndicators(resetKey, baseVal, srcType, {commit: true})) {
           render();
         }
@@ -786,6 +933,7 @@ window.CompanionTuningPage = (() => {
         return;
       }
       if (button.hasAttribute("data-tuning-reload")) {
+        window.CompanionCepSlotRenderer?.invalidateCache?.("performance_tuning");
         load(ticket);
         return;
       }
@@ -799,14 +947,23 @@ window.CompanionTuningPage = (() => {
         return;
       }
       if (button.hasAttribute("data-tuning-lite-toggle")) {
-        const nextEnabled = !Boolean(state.data?.lite_page?.saved_enabled);
-        save(
-          {action: "lite_page", lite_page_enabled: nextEnabled},
-          nextEnabled
-            ? "已开启极简网页模式，请重载插件后生效。"
-            : "已关闭极简网页模式，请重载插件恢复完整小屋。",
-          ticket,
+        const currentOff = Boolean(
+          typeof window.CompanionDisplayPreferences?.liteRoom3D === "function"
+            ? window.CompanionDisplayPreferences.liteRoom3D()
+            : document.documentElement?.dataset?.performanceMode === "lite"
         );
+        const nextOff = !currentOff;
+        if (typeof window.CompanionDisplayPreferences?.setLiteRoom3D === "function") {
+          window.CompanionDisplayPreferences.setLiteRoom3D(nextOff);
+        } else if (document.documentElement?.dataset) {
+          if (nextOff) document.documentElement.dataset.performanceMode = "lite";
+          else delete document.documentElement.dataset.performanceMode;
+        }
+        state.error = false;
+        state.message = nextOff
+          ? "已关闭 3D 小屋场景渲染（仅保留轻量文字入口），立即生效，无需重载插件。"
+          : "已恢复 3D 小屋场景渲染，立即生效。";
+        render();
       }
     });
 

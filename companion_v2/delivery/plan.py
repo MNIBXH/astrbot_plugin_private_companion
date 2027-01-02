@@ -33,6 +33,9 @@ MAX_MENTIONS = 8
 MAX_FACES = 8
 MAX_POKE_COUNT = 3
 MAX_SPEECH_CHARS = 2000
+MAX_VOICE_INSTRUCTIONS_CHARS = 500
+MAX_VOICE_TIMEOUT_SECONDS = 300
+MAX_VOICE_PROVIDER_ID_CHARS = 512
 
 
 def _number(value, *, field_name):
@@ -139,24 +142,30 @@ class VoicePlan:
     timeout_seconds: int = 120
     position: str = "after_text"
     delivery_mode: str = "voice_and_text"
+    instructions: str = ""
 
     def __post_init__(self):
         if (type(self.speech) is not str or not self.speech.strip()
                 or len(self.speech) > MAX_SPEECH_CHARS):
             raise ValueError("prepared speech must be short nonempty text")
-        if type(self.provider_id) is not str or len(self.provider_id) > 128:
+        if type(self.provider_id) is not str or len(self.provider_id) > MAX_VOICE_PROVIDER_ID_CHARS:
             raise ValueError("voice provider identifier is invalid")
-        if type(self.timeout_seconds) is not int or not 1 <= self.timeout_seconds <= 120:
+        if type(self.timeout_seconds) is not int or not 1 <= self.timeout_seconds <= MAX_VOICE_TIMEOUT_SECONDS:
             raise ValueError("voice synthesis timeout is outside its range")
         if self.position not in VOICE_POSITIONS:
             raise ValueError("voice position is unsupported")
         if self.delivery_mode not in VOICE_DELIVERY_MODES:
             raise ValueError("voice delivery mode is unsupported")
+        if type(self.instructions) is not str or len(self.instructions) > MAX_VOICE_INSTRUCTIONS_CHARS:
+            raise ValueError("voice instructions must be bounded text")
 
     def document(self):
-        return {"speech": self.speech, "provider_id": self.provider_id,
-                "timeout_seconds": self.timeout_seconds, "position": self.position,
-                "delivery_mode": self.delivery_mode}
+        doc = {"speech": self.speech, "provider_id": self.provider_id,
+               "timeout_seconds": self.timeout_seconds, "position": self.position,
+               "delivery_mode": self.delivery_mode}
+        if self.instructions:
+            doc["instructions"] = self.instructions
+        return doc
 
     @classmethod
     def parse(cls, value):
@@ -164,8 +173,9 @@ class VoicePlan:
             return None
         if isinstance(value, cls):
             return value
-        if type(value) is not dict or set(value) != {"speech", "provider_id", "timeout_seconds",
-                                                     "position", "delivery_mode"}:
+        required = {"speech", "provider_id", "timeout_seconds", "position", "delivery_mode"}
+        optional = {"instructions"}
+        if type(value) is not dict or not required <= set(value) or set(value) - (required | optional):
             raise ValueError("voice plan contains unknown fields")
         return cls(**value)
 

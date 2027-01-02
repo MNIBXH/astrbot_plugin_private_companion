@@ -61,6 +61,25 @@ class AgendaToolTests(unittest.TestCase):
         session = AgendaRoleSession(self.runtime, request=request, target=TARGET, audience=audience, now=clock.now, sources=sources)
         return session, clock
 
+    def test_memo_list_after_uses_last_item_across_pin_boundary(self):
+        self.create(memo_id="a").unwrap()
+        self.create(memo_id="z").unwrap()
+        self.change("pin", memo_id="z").unwrap()
+        session, _ = self.session()
+
+        def page(call_id, **params):
+            result = session.execute(call_id=call_id, action="agenda.memo",
+                                     arguments={"action": "list", "limit": 1, **params}).unwrap()
+            return json.loads(result.payload_json)
+
+        first = page("first")[0]
+        self.assertEqual(first["memo_id"], "z")
+        after = {key: first[key] for key in ("pinned", "memo_id")}
+        self.assertEqual(page("next", after=after)[0]["memo_id"], "a")
+        for i, invalid in enumerate(({}, json.dumps(after), {**after, "pinned": 1},
+                                     {**after, "memo_id": ""}, {**after, "extra": 1})):
+            self.assertEqual(page(f"bad-{i}", after=invalid)["code"], "invalid_tool_arguments")
+
     def test_new_tool_session_cannot_stamp_an_old_prompt_with_a_new_role_binding(self):
         original, clock = self.session()
         self.identity.bind_role(scope=SCOPE, role=SubjectRef(INSTALLATION, SubjectKind.BOT, "role-b"), expected_revision=1)
@@ -251,6 +270,33 @@ if __name__ == "__main__":
     unittest.main()
 
 class AgendaToolSchemaTests(unittest.TestCase):
+    def test_calendar_command_declares_required_event_fields_and_turn_evidence(self):
+        from companion_v2.agenda.calendar_tools import CalendarTools
+
+        tools = CalendarTools(type("Calendar", (), {})(), None)
+        tool = next(item for item in tools.catalog if item.action == "calendar.command")
+        schema = json.loads(tool.parameters_json)
+        event = schema["properties"]["data"]
+        self.assertEqual(
+            set(event["properties"]),
+            {"kind", "title", "detail", "schedule", "duration_minutes", "presence"},
+        )
+        self.assertEqual(event["properties"]["presence"]["maxLength"], 8)
+        self.assertIn("必须提供全部六项", event["description"])
+        self.assertIn("exception 使用 sequence", event["description"])
+        conditional = schema["allOf"][0]
+        self.assertEqual(conditional["if"]["properties"]["action"]["enum"], ["create", "revise"])
+        self.assertEqual(conditional["then"]["required"], ["data"])
+        self.assertEqual(
+            conditional["then"]["properties"]["data"]["required"],
+            ["kind", "title", "detail", "schedule", "duration_minutes", "presence"],
+        )
+        self.assertIn("evidence_handles", schema["properties"])
+        self.assertIn("companion_v2_turn_evidence", schema["properties"]["evidence_handles"]["description"])
+        self.assertIn("role_plan 是角色计划", tool.description)
+        self.assertNotIn("anyOf", schema)
+        self.assertNotIn("oneOf", schema)
+
     def test_reminder_create_schema_declares_absolute_schedule_and_message(self):
         from companion_v2.conversation.tool_loop import specification
 
@@ -293,5 +339,5 @@ class AgendaToolSchemaTests(unittest.TestCase):
     def test_reminder_instruction_forbids_memo_substitution(self):
         from companion_v2.conversation.tool_loop import TOOL_INSTRUCTION
 
-        self.assertIn("reminder.create", TOOL_INSTRUCTION)
-        self.assertIn("memo.create", TOOL_INSTRUCTION)
+        self.assertIn("agenda.reminder(action=create", TOOL_INSTRUCTION)
+        self.assertIn("agenda.memo(action=create)", TOOL_INSTRUCTION)

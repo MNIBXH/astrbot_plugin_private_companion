@@ -25,7 +25,6 @@ from companion_v2.storage.tuning_config import (
 
 from .backup_api import MAX_REQUEST_BYTES
 from .management_identity import current_request_username, require_controller_management_operator
-from .performance_mode import performance_enabled
 
 logger = logging.getLogger(__name__)
 PREFIX = "/astrbot_plugin_private_companion/performance/tuning"
@@ -74,10 +73,32 @@ def apply_host_performance_tuning(
     applied: dict[str, Any] = {
         "sqlite_applied": False,
         "background_slots_applied": False,
+        "visual_byte_cache_applied": False,
+        "vision_cache_applied": False,
         "tts_max_concurrency": plan.values["tts_max_concurrency"],
         "telemetry_ttl_days": plan.values["telemetry_ttl_days"],
         "write_batch_window_ms": plan.values["write_batch_window_ms"],
+        "group_lurking_history_enabled": plan.values["group_lurking_history_enabled"],
+        "group_lurking_persist_max_messages": plan.values["group_lurking_persist_max_messages"],
+        "group_lurking_inject_max_messages": plan.values["group_lurking_inject_max_messages"],
+        "group_vision_caption_mode": plan.values["group_vision_caption_mode"],
+        "group_vision_timeout_seconds": plan.values["group_vision_timeout_seconds"],
+        "group_vision_max_concurrency": plan.values["group_vision_max_concurrency"],
+        "group_vision_thumb_cache_mb": plan.values["group_vision_thumb_cache_mb"],
+        "visual_byte_cache_mb": plan.values["visual_byte_cache_mb"],
+        "layered_image_active_limit": plan.values["layered_image_active_limit"],
+        "layered_image_active_max_edge": plan.values["layered_image_active_max_edge"],
+        "layered_image_thumbnail_limit": plan.values["layered_image_thumbnail_limit"],
+        "journal_mode": plan.values["journal_mode"],
     }
+
+    try:
+        from companion_v2.model_gateway.media_budget import resize_visual_byte_cache_mb
+
+        resize_visual_byte_cache_mb(int(plan.values["visual_byte_cache_mb"]))
+        applied["visual_byte_cache_applied"] = True
+    except Exception:
+        applied["visual_byte_cache_applied"] = False
 
     target_runtime = runtime if runtime is not None else getattr(controller, "runtime", None)
     session = getattr(controller, "session", None) or getattr(controller, "last_session", None)
@@ -109,6 +130,16 @@ def apply_host_performance_tuning(
         if outbound is not None and hasattr(outbound, "concurrency"):
             try:
                 outbound.concurrency = bg_slots
+            except Exception:
+                pass
+        vision_cache = getattr(application, "vision_cache", None)
+        if vision_cache is not None and callable(getattr(vision_cache, "update_limits", None)):
+            try:
+                vision_cache.update_limits(
+                    max_concurrency=int(plan.values["group_vision_max_concurrency"]),
+                    thumb_cache_mb=int(plan.values["group_vision_thumb_cache_mb"]),
+                )
+                applied["vision_cache_applied"] = True
             except Exception:
                 pass
 
@@ -171,6 +202,10 @@ class TuningWebAPI:
         batch_stats = runtime.batched_write_stats() if runtime is not None and callable(getattr(runtime, "batched_write_stats", None)) else None
         tasks = getattr(application, "tasks", None) if application is not None else None
         limits = getattr(tasks, "limits", None) if tasks is not None else None
+        from companion_v2.storage.wal_probe import active_wal_probe_diagnostic
+
+        wal_probe = getattr(runtime, "_wal_probe_result", None) if runtime is not None else None
+        wal_diag = wal_probe.to_dict() if hasattr(wal_probe, "to_dict") else active_wal_probe_diagnostic()
         return {
             "runtime_ready": runtime is not None,
             "tuning_tier": getattr(profile, "tier", plan.sqlite_profile.tier),
@@ -182,48 +217,47 @@ class TuningWebAPI:
                 if hasattr(profile, "effective_synchronous")
                 else plan.sqlite_profile.effective_synchronous()
             ),
+            "journal_mode": (
+                profile.effective_journal_mode()
+                if hasattr(profile, "effective_journal_mode")
+                else plan.sqlite_profile.effective_journal_mode()
+            ),
+            "wal_diagnostic": wal_diag,
             "background_slots": getattr(limits, "background_slots", plan.values["background_slots"]),
             "tts_max_concurrency": plan.values["tts_max_concurrency"],
             "telemetry_ttl_days": plan.values["telemetry_ttl_days"],
             "write_batch_window_ms": plan.values["write_batch_window_ms"],
+            "group_lurking_history_enabled": plan.values["group_lurking_history_enabled"],
+            "group_lurking_persist_max_messages": plan.values["group_lurking_persist_max_messages"],
+            "group_lurking_inject_max_messages": plan.values["group_lurking_inject_max_messages"],
+            "group_vision_caption_mode": plan.values["group_vision_caption_mode"],
+            "group_vision_timeout_seconds": plan.values["group_vision_timeout_seconds"],
+            "group_vision_max_concurrency": plan.values["group_vision_max_concurrency"],
+            "group_vision_thumb_cache_mb": plan.values["group_vision_thumb_cache_mb"],
+            "visual_byte_cache_mb": plan.values["visual_byte_cache_mb"],
+            "layered_image_active_limit": plan.values["layered_image_active_limit"],
+            "layered_image_active_max_edge": plan.values["layered_image_active_max_edge"],
+            "layered_image_thumbnail_limit": plan.values["layered_image_thumbnail_limit"],
             "batched_writes": batch_stats,
         }
 
     def _payload(self, plan: PerformancePlan, *, applied: dict[str, Any] | None = None) -> dict[str, Any]:
-        controller = self.controller
-        config = controller.config if isinstance(getattr(controller, "config", None), dict) else {}
-        saved_lite = performance_enabled(config)
-        effective_lite = getattr(controller, "_performance_mode_enabled", saved_lite)
-        data = plan.to_payload(
-            lite_page_enabled=saved_lite,
-            lite_page_effective=bool(effective_lite),
-        )
+        data = plan.to_payload()
         data["runtime"] = self._runtime_snapshot(plan)
         if applied is not None:
             data["applied"] = applied
         return data
 
-    def _parse_update(self, document: dict[str, Any], current_config: dict[str, Any]) -> tuple[str, dict[str, Any], bool | None]:
-        allowed = {"action", "profile", "overrides", "lite_page_enabled"}
+    def _parse_update(self, document: dict[str, Any], current_config: dict[str, Any]) -> tuple[str, dict[str, Any]]:
+        allowed = {"action", "profile", "overrides"}
         if not set(document) <= allowed:
             raise ValueError("unexpected fields")
 
         action = document.get("action", "save")
-        if action not in ("save", "reset", "lite_page"):
+        if action not in ("save", "reset"):
             raise ValueError("invalid action")
 
         current_profile, current_overrides = normalize_tuning_config(current_config)
-
-        lite_page_enabled: bool | None = None
-        if "lite_page_enabled" in document:
-            if type(document["lite_page_enabled"]) is not bool:
-                raise ValueError("invalid lite_page_enabled")
-            lite_page_enabled = document["lite_page_enabled"]
-
-        if action == "lite_page":
-            if lite_page_enabled is None:
-                raise ValueError("lite_page_enabled required")
-            return current_profile, current_overrides, lite_page_enabled
 
         if "profile" in document:
             raw_profile = document["profile"]
@@ -234,7 +268,7 @@ class TuningWebAPI:
             next_profile = current_profile or DEFAULT_PROFILE
 
         if action == "reset":
-            return next_profile, {}, lite_page_enabled
+            return next_profile, {}
 
         if "overrides" in document:
             raw_overrides = document["overrides"]
@@ -251,7 +285,7 @@ class TuningWebAPI:
         else:
             next_overrides = dict(current_overrides)
 
-        return next_profile, next_overrides, lite_page_enabled
+        return next_profile, next_overrides
 
     async def status(self):
         from .web_api import outcome_response
@@ -295,7 +329,7 @@ class TuningWebAPI:
                             "plugin configuration cannot be saved",
                         )
                     current_config = deepcopy(dict(controller.config)) if isinstance(controller.config, dict) else {}
-                    next_profile, parsed_overrides, lite_toggle = self._parse_update(document, current_config)
+                    next_profile, parsed_overrides = self._parse_update(document, current_config)
 
                     preview_plan = resolve_performance_plan(
                         {"profile": next_profile, "overrides": parsed_overrides},
@@ -315,10 +349,7 @@ class TuningWebAPI:
                         perf_section = dict(perf_section)
                     perf_section["profile"] = next_profile
                     perf_section["overrides"] = sparse_overrides
-                    if lite_toggle is not None:
-                        perf_section["enabled"] = lite_toggle
-                    elif "enabled" not in perf_section:
-                        perf_section["enabled"] = False
+                    perf_section.pop("enabled", None)
                     candidate["performance"] = perf_section
 
                     try:

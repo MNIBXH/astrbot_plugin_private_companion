@@ -1,4 +1,5 @@
 import json
+import re
 import tempfile
 import unittest
 from pathlib import Path
@@ -35,14 +36,19 @@ class NativeReleaseVersionGuardTests(unittest.TestCase):
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_bytes(b"VALUE = 1\n")
 
-    def test_baseline_tracks_all_seven_runtime_artifact_hashes(self):
+    def test_baseline_tracks_all_six_runtime_artifact_hashes(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             self.source_tree(root)
             hashes = native_artifact_hashes(native_artifact_source_files(root))
-            self.assertEqual(set(hashes), {"content", "game", "image", "live", "reality", "screen", "together"})
+            self.assertEqual(set(hashes), {"content", "image", "live", "reality", "screen", "together"})
             baseline = native_baseline_document("2.1.1", hashes)
             verify_native_baseline("2.1.1", hashes, baseline)
+
+    def test_changelog_tracks_version_and_preserves_release_history(self):
+        headings = re.findall(r"^## (\d+\.\d+\.\d+[a-z]?) - ", (ROOT / "CHANGELOG.md").read_text("utf-8"), re.M)
+        self.assertEqual(headings[0], VERSION)
+        self.assertTrue({f"7.6.{patch}" for patch in range(8, 13)}.issubset(headings))
 
     def test_repository_baseline_matches_release_sources(self):
         baseline = json.loads((ROOT / NATIVE_CAPABILITY_BASELINE).read_text(encoding="utf-8"))

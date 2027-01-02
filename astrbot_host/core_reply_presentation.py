@@ -17,6 +17,7 @@ from companion_v2.conversation.text_processing import (
     InternalExpressionProtocolFilter,
     ReplyTextPolicy,
     has_tool_call_protocol,
+    has_turn_done_sentinel,
     strip_internal_expression_protocol,
 )
 from companion_v2.sources.privacy import redact_text
@@ -83,13 +84,27 @@ def _tool_call_name(value, allowed_names):
     if not isinstance(value, dict):
         return ""
     function = value.get("function")
+    has_function_wrapper = value.get("type") == "function" and isinstance(function, dict)
     source = function if isinstance(function, dict) else value
     name = source.get("name") or value.get("tool_name")
     if not isinstance(name, str) or name not in allowed_names:
         return ""
-    parameters = source.get("parameters", source.get("arguments", source.get("args")))
+    arg_keys = ("parameters", "arguments", "args")
+    has_explicit_args = any(key in source for key in arg_keys) or any(key in value for key in arg_keys)
+    if not has_explicit_args and not has_function_wrapper:
+        return ""
+    parameters = None
+    for key in arg_keys:
+        if key in source:
+            parameters = source[key]
+            break
     if parameters is None:
-        parameters = value.get("parameters", value.get("arguments", value.get("args", {})))
+        for key in arg_keys:
+            if key in value:
+                parameters = value[key]
+                break
+    if parameters is None:
+        parameters = {} if has_function_wrapper else None
     if isinstance(parameters, str):
         try:
             parameters = json.loads(parameters)
@@ -99,8 +114,45 @@ def _tool_call_name(value, allowed_names):
 
 
 def strip_plaintext_tool_calls(text, allowed_names):
-    if not isinstance(text, str) or not text or not allowed_names or "{" not in text:
+    if not isinstance(text, str) or not text or not allowed_names:
         return text, ()
+    # Recover and strip leaked <tool_call>, <function_call>, <invoke>, DSML, and raw JSON tool calls
+    # outside Markdown code blocks via pure-domain strict recovery helper first.
+    code_spans = ()
+    if any(marker in text for marker in ("<tool_call", "<function_call", "<invoke", "DSML", "{")):
+        from companion_v2.model_gateway.text_tool_call import (
+            _code_mask_spans,
+            recover_plaintext_tool_calls,
+        )
+
+        code_spans = tuple(_code_mask_spans(text))
+        permissive_schemas = {str(name): {"type": "object"} for name in allowed_names if str(name).strip()}
+        if permissive_schemas:
+            recovery = recover_plaintext_tool_calls(text, permissive_schemas, allow_raw_json=True)
+            if recovery.has_recovered:
+                return recovery.cleaned_text, tuple(call.name for call in recovery.recovered_calls)
+    if "{" not in text:
+        return text, ()
+    def _inside_non_tool_code_span(pos: int, end_pos: int) -> bool:
+        for span_s, span_e in code_spans:
+            if not (span_s <= pos < span_e):
+                continue
+            block = text[span_s:span_e]
+            # Preserve upstream stripping ONLY for leaked standalone ```json / ``` fences
+            # whose entire body is a raw JSON tool-call object for an offered tool;
+            # never touch ```xml / ```python / tutorial code blocks or <tool_call> examples.
+            fence_match = re.fullmatch(
+                r"`{3,}(?:json)?[ \t]*\r?\n([\s\S]*?)\r?\n[ \t]*`{3,}",
+                block,
+                flags=re.IGNORECASE,
+            )
+            if fence_match is None:
+                return True
+            if text[pos:end_pos].strip() != fence_match.group(1).strip():
+                return True
+            return False
+        return False
+
     decoder = json.JSONDecoder()
     matches, names, cursor = [], [], 0
     while cursor < len(text):
@@ -112,11 +164,14 @@ def strip_plaintext_tool_calls(text, allowed_names):
         except (ValueError, TypeError):
             cursor = start + 1
             continue
+        end = start + consumed
+        if _inside_non_tool_code_span(start, end):
+            cursor = start + 1
+            continue
         name = _tool_call_name(value, allowed_names)
         if not name:
             cursor = start + 1
             continue
-        end = start + consumed
         matches.append((start, end))
         names.append(name)
         cursor = end
@@ -143,6 +198,9 @@ def present_text_parts(text, presentation, split=None, *, tool_names=()):
         text, leaked = presentation.framework_guard(text)
         if leaked:
             return (text,)
+        text, host_failed = presentation.model_failure_guard(text)
+        if host_failed:
+            return (text,)
         text = presentation.replace_text(text)
     if split:
         parts = split(text)
@@ -166,10 +224,10 @@ def has_reply_body(chain):
                else not isinstance(component, (At, AtAll, Reply)) for component in chain)
 
 
-def strip_internal_expression_message(message):
+def strip_internal_expression_message(message, *, preserve_reply_target=False):
     """Remove private reaction metadata even when normal presentation is skipped."""
     if isinstance(message, str):
-        cleaned = strip_internal_expression_protocol(message)
+        cleaned = strip_internal_expression_protocol(message, preserve_reply_target=preserve_reply_target)
         if cleaned == message:
             return message
         return cleaned if cleaned.strip() else None
@@ -188,7 +246,7 @@ def strip_internal_expression_message(message):
             text.append(chain[index].text)
             index += 1
         source = "".join(text)
-        cleaned = strip_internal_expression_protocol(source)
+        cleaned = strip_internal_expression_protocol(source, preserve_reply_target=preserve_reply_target)
         changed = changed or cleaned != source
         if cleaned.strip():
             if cleaned == source:
@@ -226,6 +284,14 @@ def present_core_reply_message(event, message, *, from_stream=False):
     raw_text = _plain_text(message)
     message = strip_internal_expression_message(message)
     if message is None:
+        # An explicit <pc_turn_done/> sentinel is a valid intentional silence
+        # after a current-session direct send (avoiding provider empty-output retries).
+        if has_turn_done_sentinel(raw_text):
+            core = event.get_extra(CORE_REPLY_CONTEXT_EXTRA)
+            if isinstance(core, dict):
+                core["_turn_done_sentinel"] = True
+                core["silent_suppressed"] = True
+            return None
         # A reply that carried only protocol is an intentional silence, not a
         # failed delivery: record the removal and tell the operator why.
         if has_tool_call_protocol(raw_text):

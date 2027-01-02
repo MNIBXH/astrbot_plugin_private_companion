@@ -11,10 +11,12 @@ import json
 
 from companion_v2.execution.models import TaskError, digest, stamp
 from companion_v2.foundation.refs import ScopeKind, SubjectKind
+from companion_v2.storage.read_cache import cached_read
 
 KEY = "relationships.private-account-links.v1"
 MAX_GROUPS = 64
 MAX_MEMBERS = 16
+_RUNTIME_METADATA_TABLES = frozenset({"runtime_metadata"})
 
 
 def member_for(context):
@@ -39,16 +41,22 @@ class PrivateAccountLinks:
         self.runtime = runtime
         self.store = runtime.configuration_store
 
+    def _read_readonly(self):
+        def _load():
+            row = self.store.read_one("SELECT value FROM runtime_metadata WHERE key = ?", (KEY,))
+            return json.loads(row["value"]) if row else {"revision": 0, "groups": [], "receipts": {}}
+
+        return cached_read(self.store, ("relationships.account_links", KEY), _RUNTIME_METADATA_TABLES, _load)
+
     def read(self):
-        row = self.store.read_one("SELECT value FROM runtime_metadata WHERE key = ?", (KEY,))
-        return json.loads(row["value"]) if row else {"revision": 0, "groups": [], "receipts": {}}
+        return deepcopy(self._read_readonly())
 
     def group_for(self, context):
         member = member_for(context)
-        return next((group for group in self.read()["groups"] if member in group["members"]), None)
+        return deepcopy(next((group for group in self._read_readonly()["groups"] if member in group["members"]), None))
 
     def status(self, context):
-        state = self.read()
+        state = self._read_readonly()
         member = member_for(context)
         group = next((group for group in state["groups"] if member in group["members"]), None)
         return {"revision": state["revision"], "group": deepcopy(group)}
@@ -97,10 +105,13 @@ class PrivateAccountLinks:
         if proactive is not None:
             if (type(proactive) is not dict or not {"mode", "preferred"} <= set(proactive)
                     or set(proactive) - {"mode", "preferred", "weights"}
-                    or proactive["mode"] not in ("off", "specified", "random")
+                    or proactive["mode"] not in ("off", "specified", "random", "last_active")
                     or (proactive["mode"] == "specified" and proactive["preferred"] not in members)
-                    or (proactive["mode"] != "specified" and proactive["preferred"] is not None)):
-                raise TaskError("account_link_proactive_invalid", "select off, one specified member, or random eligible account")
+                    or (proactive["mode"] == "last_active" and proactive["preferred"] is not None
+                        and proactive["preferred"] not in members)
+                    or (proactive["mode"] in ("off", "random") and proactive["preferred"] is not None)):
+                raise TaskError("account_link_proactive_invalid",
+                    "select off, one specified member, random eligible account, or last active account")
             proactive = deepcopy(proactive)
             if "weights" in proactive:
                 weights = proactive["weights"]
