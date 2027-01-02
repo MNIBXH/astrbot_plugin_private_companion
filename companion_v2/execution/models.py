@@ -41,7 +41,7 @@ class TaskDeferred(TaskError):
 
 def require(result: Outcome):
     if result.failure:
-        raise TaskError(result.failure.code, result.failure.reason)
+        raise TaskError(result.failure.code, result.failure.reason, details=result.failure.details)
     return result.unwrap()
 
 
@@ -74,6 +74,28 @@ def encode_prompt(value: object) -> str:
     inflates the request. JSON semantics are identical.
     """
     return _dump(value, ensure_ascii=False)
+
+
+def encode_prompt_ordered(value: object) -> str:
+    """Prompt material preserving top-level key order while canonicalizing nested values.
+
+    Structured background prompt documents place static/daily-stable fields at
+    the top and volatile per-round fields at the tail to maximize KV-cache
+    prefix hits. Each nested value is still serialized with ``sort_keys=True``
+    so unchanged static sections stay byte-identical across rounds.
+    """
+    if not isinstance(value, dict):
+        return encode_prompt(value)
+    parts = []
+    for key, item in value.items():
+        if not isinstance(key, str):
+            raise TypeError("ordered prompt mapping requires string keys")
+        parts.append(
+            json.dumps(key, ensure_ascii=False, allow_nan=False)
+            + ":"
+            + _dump(item, ensure_ascii=False)
+        )
+    return "{" + ",".join(parts) + "}"
 
 
 def digest(value: object) -> str:

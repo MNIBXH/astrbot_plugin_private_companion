@@ -6,10 +6,13 @@ import asyncio
 import datetime
 import hashlib
 import json
+import math
 import os
+import threading
 import time
+import uuid
+import weakref
 from pathlib import Path
-from typing import Any
 
 from .vendor.hw_auth import (
     HuaweiAuth, HuaweiAuthError, MIN_COOKIE_SPECS, compute_expire_at,
@@ -26,6 +29,8 @@ from .vendor.hw_store import HealthStore
 DEFAULT_CLIENT_ID = "106533743"
 DEFAULT_VERSION = "HealthKitRunningGroupPortal_6.26.4.200"
 DEFAULT_TIMEZONE = "+0800"
+SUMMARY_MAX_AGE = 3600
+COLD_REPLY_WAIT_SECONDS = 1.0
 DEFAULT_CONFIG = {
     "cookie_json": "",
     "cookie_CASTGC": "",
@@ -59,6 +64,10 @@ def _int_cfg(value, default: int, lo: int | None = None, hi: int | None = None) 
     if hi is not None:
         result = min(hi, result)
     return result
+
+
+class HealthDataEmpty(HuaweiHealthError):
+    """The cloud returned successfully, but there are no readings to project."""
 
 
 class HealthConfig(dict):
@@ -99,14 +108,31 @@ class HuaweiHealthService:
         self.credentials = HuaweiCredentialsStore(self.data_dir)
         self.login_manager = HuaweiLoginManager(self)
         self._lock = asyncio.Lock()
-        self._cache_inflight: dict[str, asyncio.Task] = {}
-        self._cache_generation: dict[str, int] = {}
+        self._latest_io_lock = threading.Lock()
+        self._store_lock = threading.RLock()
+        self._login_gate_lock = threading.Lock()
+        self._cache_inflight: dict[str, tuple[asyncio.Task, int, int, int]] = {}
+        self._cache_active: set[asyncio.Task] = set()
+        self._cache_generation = 0
+        self._auth_generation = 0
+        self._manual_login_pending = 0
+        self._auto_renewal_seq = 0
+        self._last_auto_renewal_generation = -1
+        self._retry_after = 0.0
+        self._cold_wait_after = 0.0
         try:
             saved = json.loads(self.latest_path.read_text(encoding="utf-8"))
             self._latest = saved if isinstance(saved, dict) else None
         except (FileNotFoundError, OSError, ValueError, TypeError):
             self._latest = None
         self._refresh_task: asyncio.Task | None = None
+        self._refresh_inflight: asyncio.Task | None = None
+        self._refresh_inflight_meta: tuple[int, int, int, bool] | None = None
+        self._refresh_active: set[asyncio.Task] = set()
+        self._cancelled_tasks: weakref.WeakSet[asyncio.Task] = weakref.WeakSet()
+        self._refresh_flight_seq = 0
+        self._last_committed_flight_seq = 0
+        self._harden_task: asyncio.Task | None = None
         self._initialized = False
         self._closed = False
 
@@ -125,9 +151,19 @@ class HuaweiHealthService:
         if self._initialized:
             return
         self._initialized = True
+        async def _harden_bg() -> None:
+            try:
+                await asyncio.to_thread(harden_dir_permissions, self.data_dir)
+            except Exception:
+                pass
+
         try:
-            await asyncio.to_thread(harden_dir_permissions, self.data_dir)
-        except Exception:
+            task = asyncio.create_task(_harden_bg(), name="companion-v2:huawei-health-harden")
+            self._harden_task = task
+            task.add_done_callback(
+                lambda t: setattr(self, "_harden_task", None) if self._harden_task is t else None
+            )
+        except RuntimeError:
             pass
         raw = str(self.config.get("cookie_json") or "").strip()
         fields = {name: self.config.get("cookie_" + name, "")
@@ -139,15 +175,168 @@ class HuaweiHealthService:
                 self.logger.warning("[HuaweiHealth] 配置 cookie 导入失败 error_type=%s",
                                     type(error).__name__)
 
-    def _err(self, exc: Exception) -> str:
-        if isinstance(exc, HuaweiHealthError):
-            return str(exc)
-        return "取数失败：%s" % type(exc).__name__
+    async def _cancel_active_login(self) -> None:
+        manager = getattr(self, "login_manager", None)
+        if manager is None:
+            return
+
+        def _cancel_sync() -> None:
+            with self._login_gate_lock:
+                is_busy = getattr(manager, "is_busy", None)
+                current_session = getattr(manager, "current_session", None)
+                session = None
+                if callable(current_session):
+                    try:
+                        session = current_session()
+                    except Exception:
+                        session = None
+                busy = False
+                if callable(is_busy):
+                    try:
+                        busy = bool(is_busy())
+                    except Exception:
+                        busy = False
+                running = bool(
+                    session is not None
+                    and callable(getattr(session, "is_running", None))
+                    and session.is_running()
+                )
+                if not busy and not running:
+                    return
+                cancel = getattr(manager, "cancel", None)
+                if callable(cancel):
+                    cancel()
+
+        try:
+            await asyncio.to_thread(_cancel_sync)
+        except Exception as error:
+            self.logger.warning(
+                "[HuaweiHealth] 取消在途登录会话失败 error_type=%s", type(error).__name__
+            )
+
+    async def _cancel_owned_login_session(
+        self, owned_session, *, fallback_manager_cancel: bool = False
+    ) -> None:
+        manager = getattr(self, "login_manager", None)
+        if owned_session is None:
+            if fallback_manager_cancel and manager is not None:
+                cancel = getattr(manager, "cancel", None)
+                if callable(cancel):
+                    def _fallback_cancel_sync() -> None:
+                        with self._login_gate_lock:
+                            cancel()
+                    try:
+                        await asyncio.to_thread(_fallback_cancel_sync)
+                    except Exception as error:
+                        self.logger.warning(
+                            "[HuaweiHealth] 取消在途登录会话失败 error_type=%s",
+                            type(error).__name__,
+                        )
+            return
+
+        def _cancel_sync() -> None:
+            with self._login_gate_lock:
+                cancel_fn = getattr(owned_session, "cancel", None)
+                if callable(cancel_fn):
+                    cancel_fn()
+                current_fn = getattr(manager, "current_session", None)
+                current = current_fn() if callable(current_fn) else None
+                if current is owned_session and callable(getattr(manager, "cancel", None)):
+                    manager.cancel()
+                elif callable(getattr(owned_session, "join", None)):
+                    owned_session.join(15)
+
+        try:
+            await asyncio.to_thread(_cancel_sync)
+        except Exception as error:
+            self.logger.warning(
+                "[HuaweiHealth] 取消在途登录会话失败 error_type=%s", type(error).__name__
+            )
+
+    def _on_manual_login_finished(self) -> None:
+        with self._latest_io_lock:
+            self._auth_generation += 1
 
     async def _password_token(self) -> str:
         manager = self.login_manager
+        auth_generation = self._auth_generation
+        cancel_flag = threading.Event()
+        started_box: dict = {"owned": None, "fallback": False}
+        owned_session = None
+        fallback_cancel = False
+
+        def _start_auto_login():
+            with self._login_gate_lock:
+                with self._latest_io_lock:
+                    if (
+                        cancel_flag.is_set()
+                        or self._closed
+                        or self._manual_login_pending > 0
+                        or auth_generation != self._auth_generation
+                        or getattr(manager, "login_mode", "cookie") != "password"
+                    ):
+                        raise HuaweiAuthError("健康账号已更新，请重新拉取。")
+                is_busy = getattr(manager, "is_busy", None)
+                if callable(is_busy) and is_busy():
+                    raise HuaweiAuthError("当前已有登录会话进行中，请先在感知页的华为健康卡完成验证。")
+                current_fn = getattr(manager, "current_session", None)
+                prev_session = current_fn() if callable(current_fn) else None
+                manager.start("auto", manual=False)
+                cur_session = current_fn() if callable(current_fn) else None
+                owned = (
+                    cur_session
+                    if (cur_session is not None and cur_session is not prev_session)
+                    else None
+                )
+                fallback = owned is None and not callable(current_fn)
+                with self._latest_io_lock:
+                    stale = (
+                        cancel_flag.is_set()
+                        or self._closed
+                        or self._manual_login_pending > 0
+                        or auth_generation != self._auth_generation
+                        or getattr(manager, "login_mode", "cookie") != "password"
+                    )
+                if stale:
+                    if owned is not None:
+                        if callable(getattr(owned, "cancel", None)):
+                            owned.cancel()
+                        if callable(getattr(owned, "join", None)):
+                            owned.join(15)
+                    elif fallback and callable(getattr(manager, "cancel", None)):
+                        manager.cancel()
+                    raise HuaweiAuthError("健康账号已更新，请重新拉取。")
+                started_box["owned"] = owned
+                started_box["fallback"] = fallback
+                return owned, fallback
+
+        def _cancel_started_box_sync() -> None:
+            with self._login_gate_lock:
+                cancel_flag.set()
+                owned_now = started_box["owned"]
+                fallback_now = bool(started_box["fallback"])
+                started_box["owned"] = None
+                started_box["fallback"] = False
+                try:
+                    if owned_now is not None:
+                        if callable(getattr(owned_now, "cancel", None)):
+                            owned_now.cancel()
+                        current_fn = getattr(manager, "current_session", None)
+                        current = current_fn() if callable(current_fn) else None
+                        if current is owned_now and callable(getattr(manager, "cancel", None)):
+                            manager.cancel()
+                        elif callable(getattr(owned_now, "join", None)):
+                            owned_now.join(15)
+                    elif fallback_now and callable(getattr(manager, "cancel", None)):
+                        manager.cancel()
+                except Exception as error:
+                    self.logger.warning(
+                        "[HuaweiHealth] 取消在途登录会话失败 error_type=%s",
+                        type(error).__name__,
+                    )
+
         try:
-            await asyncio.to_thread(lambda: manager.start("auto", manual=False))
+            owned_session, fallback_cancel = await asyncio.to_thread(_start_auto_login)
         except LoginFlowError as error:
             labels = {
                 "credentials_missing": "尚未保存账号密码，请先在感知页的华为健康卡保存凭据。",
@@ -158,33 +347,182 @@ class HuaweiHealthService:
                 "cooldown": "自动登录失败冷却中，请稍后再试。",
             }
             raise HuaweiAuthError(labels.get(error.code, "自动登录无法启动。")) from error
+        except asyncio.CancelledError:
+            cancel_flag.set()
+            try:
+                await asyncio.shield(asyncio.to_thread(_cancel_started_box_sync))
+            except BaseException:
+                pass
+            raise
         deadline = time.monotonic() + 100
-        while time.monotonic() < deadline:
-            status = manager.status()
-            state = status.get("state") or "IDLE"
-            if state == "DONE":
-                cached = self.store.get("token") or {}
-                if cached.get("token"):
-                    return cached["token"]
-                raise HuaweiAuthError("自动登录完成但未拿到有效 token。")
-            if state == "FAILED":
-                raise HuaweiAuthError(status.get("message") or "自动登录失败。")
-            if state in ("NEED_SMS", "NEED_CRED", "NEED_TRUST"):
-                raise HuaweiAuthError("自动登录需要你在感知页的华为健康卡继续完成验证。")
-            await asyncio.sleep(0.5)
         try:
-            await asyncio.to_thread(manager.cancel)
-        except Exception:
-            pass
-        raise HuaweiAuthError("自动登录等待超时，已取消本次会话。")
+            while time.monotonic() < deadline:
+                if self._closed or auth_generation != self._auth_generation:
+                    raise HuaweiAuthError("健康账号已更新，请重新拉取。")
+                if owned_session is not None and callable(getattr(owned_session, "snapshot", None)):
+                    status = owned_session.snapshot()
+                else:
+                    status = manager.status()
+                state = status.get("state") or "IDLE"
+                if state == "DONE":
+                    if self._closed or auth_generation != self._auth_generation:
+                        raise HuaweiAuthError("健康账号已更新，请重新拉取。")
+                    cached = await asyncio.to_thread(self._read_token_sync)
+                    if cached.get("token"):
+                        with self._latest_io_lock:
+                            if self._closed or auth_generation != self._auth_generation:
+                                raise HuaweiAuthError("健康账号已更新，请重新拉取。")
+                            self._auto_renewal_seq += 1
+                            self._last_auto_renewal_generation = self._cache_generation
+                        return cached["token"]
+                    raise HuaweiAuthError("自动登录完成但未拿到有效 token。")
+                if state == "FAILED":
+                    raise HuaweiAuthError(status.get("message") or "自动登录失败。")
+                if state in ("NEED_SMS", "NEED_CRED", "NEED_TRUST"):
+                    raise HuaweiAuthError("自动登录需要你在感知页的华为健康卡继续完成验证。")
+                await asyncio.sleep(0.5)
+            await self._cancel_owned_login_session(
+                owned_session, fallback_manager_cancel=fallback_cancel
+            )
+            raise HuaweiAuthError("自动登录等待超时，已取消本次会话。")
+        except asyncio.CancelledError:
+            cancel_flag.set()
+            if owned_session is not None and callable(getattr(owned_session, "cancel", None)):
+                try:
+                    owned_session.cancel()
+                except Exception:
+                    pass
+            try:
+                await asyncio.shield(
+                    self._cancel_owned_login_session(
+                        owned_session, fallback_manager_cancel=fallback_cancel
+                    )
+                )
+            except BaseException:
+                pass
+            raise
+        except HuaweiAuthError:
+            if self._closed or auth_generation != self._auth_generation:
+                await self._cancel_owned_login_session(
+                    owned_session, fallback_manager_cancel=fallback_cancel
+                )
+            raise
+
+    def _read_token_sync(self) -> dict:
+        with self._store_lock:
+            cached = self.store.get("token")
+            return cached if isinstance(cached, dict) else {}
+
+    def _read_cached_metric_sync(self, key: str) -> tuple[bool, object]:
+        with self._store_lock:
+            hit = self.store.get(key)
+            if hit is not None or self.store.has(key):
+                return True, hit
+            return False, None
+
+    def commit_login_token(self, token: str, expire_at: float, *, manual: bool = False) -> None:
+        """Atomically persist a newly obtained login token, rotate generations, and clear caches."""
+        with self._store_lock:
+            self.store.set("token", {
+                "token": token,
+                "expire_at": expire_at,
+                "obtained_at": time.strftime("%Y-%m-%d %H:%M:%S"),
+            })
+            with self._latest_io_lock:
+                if manual:
+                    self._auth_generation += 1
+                self._cache_generation += 1
+                self._retry_after = 0.0
+                self._cold_wait_after = 0.0
+                self._latest = None
+                try:
+                    self.latest_path.unlink(missing_ok=True)
+                except OSError as error:
+                    self.logger.warning(
+                        "[HuaweiHealth] 摘要清理失败 error_type=%s", type(error).__name__
+                    )
+            try:
+                self.store.clear_except("token")
+            except Exception:
+                pass
+
+    def _save_token_if_current_sync(
+        self,
+        *,
+        token: str,
+        mode: str,
+        token_expire_at: float,
+        ttl: int,
+        start_cache_gen: int,
+        auth_generation: int,
+        start_auto_seq: int,
+    ) -> None:
+        with self._store_lock:
+            with self._latest_io_lock:
+                if (
+                    self._closed
+                    or self._effective_refresh_generation(
+                        start_cache_gen, auth_generation, start_auto_seq
+                    ) is None
+                ):
+                    raise HuaweiAuthError("健康账号已更新，请重新拉取。")
+            stored = self.store.get("token") or {}
+            if mode == "password" and stored.get("token") == token and stored.get("expire_at"):
+                expire_at = float(stored["expire_at"])
+            else:
+                expire_at = compute_expire_at(token_expire_at, ttl, time.time())
+            self.store.set("token", {
+                "token": token, "expire_at": expire_at,
+                "obtained_at": time.strftime("%Y-%m-%d %H:%M:%S"),
+            })
+
+    def _delete_token_if_current_sync(
+        self,
+        used_token: str,
+        expected_cache_gen: int,
+        expected_auth_gen: int,
+    ) -> None:
+        with self._store_lock:
+            with self._latest_io_lock:
+                if (
+                    self._closed
+                    or expected_cache_gen != self._cache_generation
+                    or expected_auth_gen != self._auth_generation
+                ):
+                    return
+            if (self.store.get("token") or {}).get("token") == used_token:
+                self.store.delete("token")
+
+    def _store_cached_metric_sync(
+        self,
+        key: str,
+        result,
+        ttl: int,
+        expected_cache_gen: int,
+        expected_auth_gen: int,
+    ) -> None:
+        with self._store_lock:
+            with self._latest_io_lock:
+                if (
+                    self._closed
+                    or expected_cache_gen != self._cache_generation
+                    or expected_auth_gen != self._auth_generation
+                ):
+                    raise HuaweiAuthError("健康账号已更新，请重新拉取。")
+            if ttl > 0:
+                self.store.set(key, result, ttl=ttl)
 
     async def _token(self, force: bool = False, stale_token: str = "") -> str:
         if not force:
-            cached = self.store.get("token") or {}
+            cached = await asyncio.to_thread(self._read_token_sync)
             if cached.get("token") and cached.get("expire_at", 0) > time.time():
                 return cached["token"]
         async with self._lock:
-            cached = self.store.get("token") or {}
+            with self._latest_io_lock:
+                start_cache_gen = self._cache_generation
+                auth_generation = self._auth_generation
+                start_auto_seq = self._auto_renewal_seq
+            cached = await asyncio.to_thread(self._read_token_sync)
             if cached.get("token") and cached.get("expire_at", 0) > time.time():
                 if not force or (stale_token and cached.get("token") != stale_token):
                     return cached["token"]
@@ -194,21 +532,26 @@ class HuaweiHealthService:
                 try:
                     token = await self._password_token()
                 except HuaweiAuthError:
-                    if not os.path.exists(self.cookie_file):
+                    if self._effective_refresh_generation(
+                        start_cache_gen, auth_generation, start_auto_seq
+                    ) is None:
+                        raise
+                    if self.login_manager.is_busy() or not os.path.exists(self.cookie_file):
                         raise
                     token = await asyncio.to_thread(auth.fetch_token)
             else:
                 token = await asyncio.to_thread(auth.fetch_token)
             ttl = _int_cfg(self.config.get("token_ttl"), 3000, 0, 86400)
-            stored = self.store.get("token") or {}
-            if mode == "password" and stored.get("token") == token and stored.get("expire_at"):
-                expire_at = float(stored["expire_at"])
-            else:
-                expire_at = compute_expire_at(getattr(auth, "token_expire_at", 0.0), ttl, time.time())
-            self.store.set("token", {
-                "token": token, "expire_at": expire_at,
-                "obtained_at": time.strftime("%Y-%m-%d %H:%M:%S"),
-            })
+            await asyncio.to_thread(
+                self._save_token_if_current_sync,
+                token=token,
+                mode=mode,
+                token_expire_at=float(getattr(auth, "token_expire_at", 0.0) or 0.0),
+                ttl=ttl,
+                start_cache_gen=start_cache_gen,
+                auth_generation=auth_generation,
+                start_auto_seq=start_auto_seq,
+            )
             return token
 
     async def _client(self, force: bool = False, stale_token: str = "") -> HuaweiHealthClient:
@@ -222,72 +565,166 @@ class HuaweiHealthService:
 
     async def _cached(self, key: str, producer, ttl: int | None = None, force: bool = False):
         if not force:
-            hit = self.store.get(key)
-            if hit is not None or self.store.has(key):
+            found, hit = await asyncio.to_thread(self._read_cached_metric_sync, key)
+            if found:
                 return hit
         ttl = _int_cfg(self.config.get("data_ttl"), 600, 0, 86400) if ttl is None else ttl
         if _int_cfg(self.config.get("data_ttl"), 600, 0, 86400) <= 0:
             ttl = 0
-        task = self._cache_inflight.get(key)
-        if task is None or task.done():
-            generation = self._cache_generation.get(key, 0)
-
+        with self._latest_io_lock:
+            cur_cache_gen = self._cache_generation
+            cur_auth_gen = self._auth_generation
+            cur_auto_seq = self._auto_renewal_seq
+        entry = self._cache_inflight.get(key)
+        reusable = (
+            entry is not None
+            and not entry[0].done()
+            and entry[2] == cur_auth_gen
+            and self._effective_refresh_generation(entry[1], entry[2], entry[3]) == cur_cache_gen
+        )
+        if reusable:
+            task = entry[0]
+        else:
             async def produce():
                 used_token = ""
                 async def run(force_auth: bool, stale_token: str = ""):
                     nonlocal used_token
+                    with self._latest_io_lock:
+                        start_cache_gen = self._cache_generation
+                        start_auth_gen = self._auth_generation
+                        start_auto_seq = self._auto_renewal_seq
                     client = await self._client(force=force_auth, stale_token=stale_token)
                     used_token = client.token
-                    return await asyncio.to_thread(producer, client)
+                    generation = self._effective_refresh_generation(
+                        start_cache_gen, start_auth_gen, start_auto_seq
+                    )
+                    if generation is None:
+                        raise HuaweiAuthError("健康账号已更新，请重新拉取。")
+                    try:
+                        result = await asyncio.to_thread(producer, client)
+                    except AuthExpired:
+                        await asyncio.to_thread(
+                            self._delete_token_if_current_sync,
+                            used_token,
+                            generation,
+                            start_auth_gen,
+                        )
+                        raise
+                    if (
+                        generation != self._cache_generation
+                        or start_auth_gen != self._auth_generation
+                    ):
+                        raise HuaweiAuthError("健康账号已更新，请重新拉取。")
+                    return result, generation, start_auth_gen
                 try:
                     try:
-                        result = await run(False)
+                        result, generation, start_auth_gen = await run(False)
                     except AuthExpired:
-                        result = await run(True, stale_token=used_token)
-                    if self._cache_generation.get(key, 0) == generation and ttl > 0:
-                        self.store.set(key, result, ttl=ttl)
+                        result, generation, start_auth_gen = await run(True, stale_token=used_token)
+                    await asyncio.to_thread(
+                        self._store_cached_metric_sync,
+                        key,
+                        result,
+                        ttl,
+                        generation,
+                        start_auth_gen,
+                    )
                     return result
                 finally:
-                    if self._cache_inflight.get(key) is asyncio.current_task():
-                        self._cache_inflight.pop(key, None)
+                    current = asyncio.current_task()
+                    if current is not None:
+                        self._cache_active.discard(current)
+                        existing = self._cache_inflight.get(key)
+                        if existing is not None and existing[0] is current:
+                            self._cache_inflight.pop(key, None)
 
             task = asyncio.create_task(produce())
-            self._cache_inflight[key] = task
+            self._cache_active.add(task)
+            self._cache_inflight[key] = (task, cur_cache_gen, cur_auth_gen, cur_auto_seq)
+            task.add_done_callback(self._consume_task_exception)
         return await asyncio.shield(task)
+
+    def _collect_and_clear_cache_tasks(self) -> list[asyncio.Task]:
+        inflight = [entry[0] for entry in self._cache_inflight.values()]
+        active = list(self._cache_active)
+        self._cache_inflight.clear()
+        self._cache_active.clear()
+        return list(dict.fromkeys((*inflight, *active)))
 
     def clear_health_cache(self) -> None:
         """Synchronous cache reset for the login worker thread; keeps the token row."""
-        self._latest = None
-        for key in list(self._cache_generation):
-            self._cache_generation[key] = self._cache_generation.get(key, 0) + 1
-        try:
-            self.store.clear_except("token")
-        except Exception:
-            pass
+        with self._store_lock:
+            with self._latest_io_lock:
+                self._cache_generation += 1
+                self._retry_after = 0.0
+                self._cold_wait_after = 0.0
+                self._latest = None
+                try:
+                    self.latest_path.unlink(missing_ok=True)
+                except OSError as error:
+                    self.logger.warning("[HuaweiHealth] 摘要清理失败 error_type=%s", type(error).__name__)
+            try:
+                self.store.clear_except("token")
+            except Exception:
+                pass
+
+    def _clear_auth_storage_sync(self) -> None:
+        with self._store_lock:
+            try:
+                self.store.delete("token")
+            except Exception as error:
+                self.logger.warning("[HuaweiHealth] 令牌清理失败 error_type=%s", type(error).__name__)
+            self.clear_health_cache()
 
     async def invalidate_auth_cache(self) -> None:
-        for task in list(self._cache_inflight.values()):
-            task.cancel()
-        self._cache_inflight.clear()
-        for key in list(self._cache_generation):
-            self._cache_generation[key] = self._cache_generation.get(key, 0) + 1
+        with self._latest_io_lock:
+            self._auth_generation += 1
+            self._cache_generation += 1
+            self._retry_after = 0.0
+            self._cold_wait_after = 0.0
+            self._latest = None
+        refresh_task = self._refresh_task
+        self._refresh_task = None
+        active_refreshes = list(self._refresh_active)
+        self._refresh_active.clear()
+        self._refresh_inflight = None
+        self._refresh_inflight_meta = None
+        inflight = self._collect_and_clear_cache_tasks()
+        for task in dict.fromkeys((refresh_task, *active_refreshes, *inflight)):
+            if task is not None and not task.done():
+                self._cancelled_tasks.add(task)
+                task.cancel()
         try:
-            self.store.clear_except("token")
-        except Exception:
-            pass
-        try:
-            self.store.delete("token")
-        except Exception:
-            pass
-        self._latest = None
+            await self._cancel_active_login()
+        finally:
+            await asyncio.to_thread(self._clear_auth_storage_sync)
+
+    def _begin_auth_transition(self) -> None:
+        with self._latest_io_lock:
+            self._auth_generation += 1
+        refresh_task = self._refresh_task
+        self._refresh_task = None
+        active_refreshes = list(self._refresh_active)
+        self._refresh_active.clear()
+        self._refresh_inflight = None
+        self._refresh_inflight_meta = None
+        inflight = self._collect_and_clear_cache_tasks()
+        for task in dict.fromkeys((refresh_task, *active_refreshes, *inflight)):
+            if task is not None and not task.done():
+                self._cancelled_tasks.add(task)
+                task.cancel()
 
     async def import_cookie(self, text: str = "", fields: dict | None = None) -> int:
+        self._begin_auth_transition()
+        await self._cancel_active_login()
         count = await asyncio.to_thread(self.auth.import_cookie_sources, text or "", fields or {})
-        self.login_manager.set_login_mode("cookie")
+        await asyncio.to_thread(self.login_manager.set_login_mode, "cookie")
         await self.invalidate_auth_cache()
         return count
 
     async def clear_cookie(self) -> None:
+        self._begin_auth_transition()
+        await self._cancel_active_login()
         await asyncio.to_thread(self.auth.clear_cookies)
         await self.invalidate_auth_cache()
 
@@ -295,19 +732,52 @@ class HuaweiHealthService:
         account, password = str(account or "").strip(), str(password or "")
         if not account or not password:
             raise ValueError("账号和密码都不能为空")
+        self._begin_auth_transition()
+        await self._cancel_active_login()
         result = await asyncio.to_thread(self.credentials.save, account, password)
-        self.login_manager.set_login_mode("password")
+        await asyncio.to_thread(self.login_manager.set_login_mode, "password")
+        await self.invalidate_auth_cache()
         return result
 
     async def clear_credentials(self) -> bool:
+        self._begin_auth_transition()
+        await self._cancel_active_login()
         result = await asyncio.to_thread(self.credentials.clear)
-        self.login_manager.set_login_mode("cookie")
+        await asyncio.to_thread(self.login_manager.set_login_mode, "cookie")
+        await self.invalidate_auth_cache()
         return int(result or 0) > 0
 
     async def start_login(self, *, auto_trust: bool = True, prefer_auto: bool = False,
                           visible_fallback: bool = False) -> dict:
-        return await asyncio.to_thread(self.login_manager.start, "auto" if prefer_auto else "manual",
-            auto_trust, visible_fallback, True, prefer_auto)
+        if self._closed:
+            raise HuaweiAuthError("健康服务已关闭。")
+        with self._latest_io_lock:
+            self._manual_login_pending += 1
+        transitioned = False
+        try:
+            if not bool(self.login_manager.is_busy()):
+                self._begin_auth_transition()
+                transitioned = True
+
+            def _start_manual() -> tuple[dict, bool]:
+                with self._login_gate_lock:
+                    was_busy = bool(self.login_manager.is_busy())
+                    if not was_busy and not transitioned:
+                        with self._latest_io_lock:
+                            self._auth_generation += 1
+                    res = self.login_manager.start(
+                        "auto" if prefer_auto else "manual",
+                        auto_trust, visible_fallback, True, prefer_auto,
+                    )
+                    return res, was_busy
+
+            result, was_busy = await asyncio.to_thread(_start_manual)
+            if not was_busy and not transitioned:
+                self._begin_auth_transition()
+            return result
+        finally:
+            with self._latest_io_lock:
+                self._manual_login_pending = max(0, self._manual_login_pending - 1)
 
     async def login_status(self) -> dict:
         return self.login_manager.status()
@@ -332,26 +802,22 @@ class HuaweiHealthService:
             parts.append("%s %s" % (stats["count"], count_label))
         return " / ".join(parts) if parts else "无数据"
 
-    def _metric_text(self, parsed: dict, unit: str, days: int, name: str) -> str:
-        overall = parsed.get("overall") or {}
-        daily = parsed.get("daily") or []
-        if not overall and not daily:
-            return "最近 %d 天没有 %s 数据。" % (days, name)
+    def _metric_text(self, parsed: dict, unit: str) -> str:
         lines = []
-        for field, stats in overall.items():
-            lines.append("%s：%s" % (field, self._stat_line(stats, "天")))
+        for stats in (parsed.get("overall") or {}).values():
+            if isinstance(stats, dict) and any(stats.get(k) is not None for k in ("avg", "min", "max")):
+                lines.append(f"{self._stat_line(stats, '天')}（{unit}）")
+        daily = self._daily_points(parsed)
         if daily:
-            lines.append("按天：" + "；".join(
-                "%s %s" % (item.get("day"), item.get("avg", item.get("max", "-")))
-                for item in daily[-7:] if isinstance(item, dict)))
+            lines.append("按天：" + "；".join(f"{day} {value:g} {unit}" for day, value in daily[-7:]))
         return "\n".join(lines)
 
-    def _stress_text(self, stats: dict, days: int) -> str:
+    def _stress_text(self, stats: dict) -> str:
         overall = (stats or {}).get("overall") if isinstance(stats, dict) else None
         daily = (stats or {}).get("daily") if isinstance(stats, dict) else None
         values = overall.get("stressScore") if isinstance(overall, dict) else None
-        if not isinstance(values, dict):
-            return "最近 %d 天没有压力记录。" % days
+        if not isinstance(values, dict) or not values:
+            return ""
         line = "均%s / 最低%s / 最高%s（%s 次采样）" % (
             values.get("avg", "-"), values.get("min", "-"), values.get("max", "-"),
             values.get("count", "-"))
@@ -361,7 +827,7 @@ class HuaweiHealthService:
                 for item in daily[-7:] if isinstance(item, dict))
         return line
 
-    def _performance_text(self, data: dict, days: int = 7) -> str:
+    def _performance_text(self, data: dict) -> str:
         if not isinstance(data, dict) or not data:
             return ""
         bits = []
@@ -411,9 +877,9 @@ class HuaweiHealthService:
                     lines.append("累计跑步：%s" % format_distance_m(float(item["value"])))
         return "；".join(dict.fromkeys(lines))
 
-    def _sleep_text(self, records: list, days: int) -> str:
+    def _sleep_text(self, records: list) -> str:
         if not records:
-            return "最近 %d 天没有睡眠记录。" % days
+            return ""
         lines = []
         for record in records[-7:]:
             values = {}
@@ -442,7 +908,7 @@ class HuaweiHealthService:
                 if value is not None:
                     bits.append("%s %s%s" % (label, value, unit))
             lines.append("%s %s" % (day, "，".join(bits) or "有记录"))
-        return "最近 30 天睡眠（最近 7 条）：\n" + "\n".join(lines)
+        return "\n".join(lines)
 
     @staticmethod
     def _activity_metrics(summary: dict) -> dict:
@@ -471,9 +937,9 @@ class HuaweiHealthService:
                 result["steps"] = values.get("steps")
         return result
 
-    def _activities_text(self, activities: list, days: int, limit: int = 5) -> str:
+    def _activities_text(self, activities: list, limit: int = 5) -> str:
         if not activities:
-            return "最近 %d 天没有运动记录。" % days
+            return ""
         lines = []
         for item in activities[:limit]:
             when = item.get("startTime") or item.get("endTime") or ""
@@ -486,7 +952,8 @@ class HuaweiHealthService:
             start, end = item.get("startTime"), item.get("endTime")
             if isinstance(start, (int, float)) and isinstance(end, (int, float)) and end > start:
                 metrics.setdefault("duration", (end - start) / 1000)
-            distance, duration = metrics.get("distance"), metrics.get("duration")
+            distance = metrics.get("distance", item.get("distance"))
+            duration = metrics.get("duration")
             calories, heart = metrics.get("calories"), metrics.get("heart_rate")
             details = []
             if distance:
@@ -495,11 +962,13 @@ class HuaweiHealthService:
                 details.append(format_duration_s(duration))
             if calories:
                 details.append("%s 千卡" % round(float(calories)))
+            if metrics.get("steps") is not None:
+                details.append("%s 步" % metrics["steps"])
             if heart:
                 details.append("心率 %s" % heart)
             lines.append("%s 运动类型%s %s" % (
                 when, item.get("activityType", "-"), " · ".join(details) or "无摘要"))
-        return "最近运动：\n" + "\n".join(lines)
+        return "\n".join(lines)
 
     @staticmethod
     def _epoch_iso(value, *, nanoseconds=False):
@@ -511,27 +980,30 @@ class HuaweiHealthService:
             return ""
 
     @staticmethod
-    def _daily_values(parsed):
-        values = []
+    def _daily_points(parsed):
+        """Huawei groups statistics under a field name, e.g. restBpm or avgHrv."""
+        points = []
         for item in (parsed or {}).get("daily") or []:
             if not isinstance(item, dict):
                 continue
-            for field, stats in item.items():
-                if field == "day" or not isinstance(stats, dict):
+            for stats in (item, *item.values()):
+                if not isinstance(stats, dict):
                     continue
-                value = stats.get("avg", stats.get("max"))
+                value = stats.get("avg")
+                if value is None:
+                    value = stats.get("max")
                 try:
                     value = float(value)
-                except (TypeError, ValueError):
+                except (TypeError, ValueError, OverflowError):
                     continue
-                if value == value:
-                    values.append(value)
+                if math.isfinite(value):
+                    points.append((item.get("day") or "", value))
                     break
-        return values
+        return points
 
     def _trend_event(self, resting_hr, hrv, now):
-        hr_values = self._daily_values(resting_hr)
-        hrv_values = self._daily_values(hrv)
+        hr_values = [value for _, value in self._daily_points(resting_hr)]
+        hrv_values = [value for _, value in self._daily_points(hrv)]
         if len(hr_values) < 4 or len(hrv_values) < 4:
             return None
         recent_hr = sum(hr_values[-3:]) / 3
@@ -553,9 +1025,12 @@ class HuaweiHealthService:
                       "hrv_change_percent": round(hrv_change, 1)},
         }
 
-    def _weekly_event(self, sleep_records, activities, now):
-        sleep_count = len(sleep_records) if isinstance(sleep_records, list) else 0
-        activity_count = len(activities) if isinstance(activities, list) else 0
+    def _weekly_event(self, events, now):
+        week_start = now - datetime.timedelta(days=7)
+        completed = [event for event in events
+                     if week_start <= datetime.datetime.fromisoformat(event["occurred_at"]) <= now]
+        sleep_count = sum(event["kind"] == "sleep_completed" for event in completed)
+        activity_count = sum(event["kind"] == "workout_completed" for event in completed)
         if sleep_count < 2 and activity_count < 1:
             return None
         event_id = "weekly-" + now.strftime("%G-W%V")
@@ -603,17 +1078,22 @@ class HuaweiHealthService:
             if not isinstance(item, dict):
                 continue
             started = self._epoch_iso(item.get("startTime"))
-            ended = self._epoch_iso(item.get("endTime")) or started
+            ended = self._epoch_iso(item.get("endTime"))
             if not ended:
                 continue
             activity_type = str(item.get("activityType") or "运动")
-            distance = item.get("distance")
+            summary = item.get("activitySummary")
+            metrics = self._activity_metrics(summary) if isinstance(summary, dict) else {}
+            distance = item.get("distance", metrics.get("distance"))
             duration = item.get("duration")
             facts = {"activity_type": activity_type}
             if isinstance(distance, (int, float)):
                 facts["distance_km"] = round(float(distance) / 1000, 2)
             if isinstance(duration, (int, float)):
                 facts["duration_minutes"] = round(float(duration) / 60000, 1)
+            elif started and ended > started:
+                elapsed = datetime.datetime.fromisoformat(ended) - datetime.datetime.fromisoformat(started)
+                facts["duration_minutes"] = round(elapsed.total_seconds() / 60, 1)
             event_id = "workout-" + hashlib.sha256(
                 f"{started}:{ended}:{activity_type}:{distance}".encode()).hexdigest()[:20]
             summary = "最近完成了一次运动，可以像熟人一样顺口问一句或分享自己的感受，不要求主动提起。"
@@ -628,74 +1108,288 @@ class HuaweiHealthService:
         trend = self._trend_event(resting_hr, hrv, now)
         if trend is not None:
             events.append(trend)
-        weekly = self._weekly_event(sleep_records, activities, now)
+        weekly = self._weekly_event(events, now)
         if weekly is not None:
             events.append(weekly)
         return events
 
+    def _effective_refresh_generation(
+        self,
+        start_generation: int,
+        start_auth_generation: int,
+        start_auto_seq: int,
+    ) -> int | None:
+        if self._auth_generation != start_auth_generation:
+            return None
+        current = self._cache_generation
+        if current == start_generation:
+            return current
+        if (
+            self._auto_renewal_seq > start_auto_seq
+            and current == self._last_auto_renewal_generation
+        ):
+            return current
+        return None
+
+    def _write_latest_summary_sync(
+        self,
+        latest: dict,
+        expected_generation: int,
+        *,
+        expected_auth_generation: int | None = None,
+        flight_seq: int | None = None,
+    ) -> bool:
+        payload = json.dumps(latest, ensure_ascii=False, indent=2) + "\n"
+        temporary = self.latest_path.with_name(
+            f"{self.latest_path.stem}.{os.getpid()}.{uuid.uuid4().hex}.tmp"
+        )
+        try:
+            self.latest_path.parent.mkdir(parents=True, exist_ok=True)
+            temporary.write_text(payload, encoding="utf-8", newline="\n")
+            with self._latest_io_lock:
+                if (
+                    self._closed
+                    or expected_generation != self._cache_generation
+                    or (
+                        expected_auth_generation is not None
+                        and expected_auth_generation != self._auth_generation
+                    )
+                ):
+                    return False
+                if flight_seq is not None and flight_seq < self._last_committed_flight_seq:
+                    return True
+                temporary.replace(self.latest_path)
+                self._latest = latest
+                if flight_seq is not None:
+                    self._last_committed_flight_seq = flight_seq
+                return True
+        except OSError as error:
+            self.logger.warning("[HuaweiHealth] 摘要写入失败 error_type=%s", type(error).__name__)
+            with self._latest_io_lock:
+                if (
+                    self._closed
+                    or expected_generation != self._cache_generation
+                    or (
+                        expected_auth_generation is not None
+                        and expected_auth_generation != self._auth_generation
+                    )
+                ):
+                    return False
+                if flight_seq is not None and flight_seq < self._last_committed_flight_seq:
+                    return True
+                self._latest = latest
+                if flight_seq is not None:
+                    self._last_committed_flight_seq = flight_seq
+                return True
+        finally:
+            try:
+                temporary.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+    @staticmethod
+    def _consume_task_exception(finished: asyncio.Task) -> None:
+        if finished.cancelled():
+            return
+        try:
+            finished.exception()
+        except BaseException:
+            pass
+
     async def fetch_today(self, *, force: bool = False) -> tuple[str, list[dict]]:
-        parts, sleep_records, activities = [], [], []
-        resting_hr = hrv_stats = None
-        try:
-            resting_hr = await self._cached("hr:7", lambda c: c.resting_heart_rate(7), force=force)
-            parts.append("【静息心率】\n" + self._metric_text(resting_hr, "bpm", 7, "静息心率"))
-        except Exception as error:
-            parts.append("【静息心率】" + self._err(error))
-        try:
-            sleep_records = await self._cached("sleep:30", lambda c: c.sleep_records(30), force=force)
-            parts.append(self._sleep_text(sleep_records, 30))
-        except Exception as error:
-            parts.append("【睡眠】" + self._err(error))
-        try:
-            activities = await self._cached("act:30:5", lambda c: c.activities(30, 5), force=force)
-            parts.append(self._activities_text(activities, 30))
-        except Exception as error:
-            parts.append("【运动】" + self._err(error))
-        try:
-            hrv_stats = await self._cached("hrv:7", lambda c: c.hrv_stats(7), force=force)
-            parts.append("【睡眠 HRV】\n" + self._metric_text(hrv_stats, "", 7, "HRV"))
-        except Exception as error:
-            parts.append("【睡眠 HRV】" + self._err(error))
-        try:
-            stress = await self._cached("stress:7", lambda c: c.stress_stats(7), force=force)
-            parts.append("【压力】\n" + self._stress_text(stress, 7))
-        except Exception as error:
-            parts.append("【压力】" + self._err(error))
-        try:
-            performance = await self._cached("perf:latest", lambda c: c.athletic_performance(), force=force)
-            text = self._performance_text(performance)
+        parts = []
+        failed = []
+        start_generation = self._cache_generation
+        start_auth_generation = self._auth_generation
+        start_auto_seq = self._auto_renewal_seq
+        generation: int | None = None
+
+        async def read(key, label, producer, format_result):
+            nonlocal generation
+            try:
+                if start_auth_generation != self._auth_generation:
+                    raise HuaweiAuthError("健康账号已更新，请重新拉取。")
+                if generation is not None and generation != self._cache_generation:
+                    raise HuaweiAuthError("健康账号已更新，请重新拉取。")
+                data = await self._cached(key, producer, force=force)
+                # A password renewal can rotate the cache on the first request.
+                # Never mix subsequent readings across two logins.
+                if generation is None:
+                    resolved = self._effective_refresh_generation(
+                        start_generation, start_auth_generation, start_auto_seq
+                    )
+                    if resolved is None:
+                        raise HuaweiAuthError("健康账号已更新，请重新拉取。")
+                    generation = resolved
+                elif (
+                    generation != self._cache_generation
+                    or start_auth_generation != self._auth_generation
+                ):
+                    raise HuaweiAuthError("健康账号已更新，请重新拉取。")
+                text = format_result(data) if data else ""
+            except (HuaweiAuthError, AuthExpired):
+                raise
+            except Exception as error:
+                failed.append(label)
+                self.logger.warning("[HuaweiHealth] 指标读取失败 metric=%s error_type=%s",
+                                    label, type(error).__name__)
+                return None
             if text:
-                parts.append("【运动能力】\n" + text)
-        except Exception as error:
-            parts.append("【运动能力】" + self._err(error))
-        try:
-            bests = await self._cached("pb:running", lambda c: c.personal_bests("running"), force=force)
-            text = self._personal_bests_text(bests)
-            if text:
-                parts.append("【个人纪录】\n" + text)
-        except Exception as error:
-            parts.append("【个人纪录】" + self._err(error))
+                parts.append(f"【{label}】\n{text}")
+                return data
+            return None
+
+        resting_hr = await read("hr:7", "静息心率", lambda c: c.resting_heart_rate(7),
+                                lambda data: self._metric_text(data, "bpm"))
+        sleep_records = await read("sleep:30", "睡眠", lambda c: c.sleep_records(30), self._sleep_text)
+        activities = await read("act:30:5", "运动", lambda c: c.activities(30, 5), self._activities_text)
+        hrv_stats = await read("hrv:7", "睡眠 HRV", lambda c: c.hrv_stats(7),
+                               lambda data: self._metric_text(data, "ms"))
+        await read("stress:7", "压力", lambda c: c.stress_stats(7), self._stress_text)
+        await read("perf:latest", "运动能力", lambda c: c.athletic_performance(), self._performance_text)
+        await read("pb:running", "个人纪录", lambda c: c.personal_bests("running"), self._personal_bests_text)
+        if not parts:
+            if failed:
+                raise HuaweiHealthError("华为健康取数失败")
+            raise HealthDataEmpty("华为运动健康暂无可用记录")
         return "\n\n".join(parts)[:5000], self._health_events(
             sleep_records, activities, resting_hr, hrv_stats)
 
-    async def refresh_summary(self, *, force: bool = True) -> dict:
-        text, events = await self.fetch_today(force=force)
-        observed_at = datetime.datetime.now(datetime.timezone.utc)
-        self._latest = {
-            "basis": "huawei_health_cloud",
-            "privacy": "private_only",
-            "source": "huawei_health_web",
-            "observed_at": observed_at.isoformat(),
-            "summary": text,
-            "events": events,
-        }
+    async def _execute_refresh_summary(
+        self,
+        *,
+        force: bool,
+        start_generation: int,
+        start_auth_generation: int,
+        start_auto_seq: int,
+        flight_seq: int,
+    ) -> dict:
+        current_task = asyncio.current_task()
+        retried_for_renewal = False
         try:
-            self.latest_path.write_text(
-                json.dumps(self._latest, ensure_ascii=False, indent=2) + "\n",
-                encoding="utf-8", newline="\n")
-        except OSError:
-            pass
-        return dict(self._latest)
+            while True:
+                try:
+                    text, events = await self.fetch_today(force=force)
+                    break
+                except HuaweiAuthError:
+                    renewed_gen = self._effective_refresh_generation(
+                        start_generation, start_auth_generation, start_auto_seq
+                    )
+                    if (
+                        not retried_for_renewal
+                        and renewed_gen is not None
+                        and renewed_gen != start_generation
+                    ):
+                        retried_for_renewal = True
+                        start_generation = renewed_gen
+                        start_auto_seq = self._auto_renewal_seq
+                        continue
+                    if renewed_gen is not None:
+                        # A failed background pull must not relaunch OAuth on every chat turn.
+                        self._retry_after = time.monotonic() + _int_cfg(
+                            self.config.get("data_ttl"), 600, 60, 3600
+                        )
+                    raise
+                except Exception:
+                    if self._effective_refresh_generation(
+                        start_generation, start_auth_generation, start_auto_seq
+                    ) is not None:
+                        # A failed background pull must not relaunch OAuth on every chat turn.
+                        self._retry_after = time.monotonic() + _int_cfg(
+                            self.config.get("data_ttl"), 600, 60, 3600
+                        )
+                    raise
+            effective_generation = self._effective_refresh_generation(
+                start_generation, start_auth_generation, start_auto_seq
+            )
+            if self._closed or effective_generation is None:
+                raise HuaweiAuthError("健康账号已更新，请重新拉取。")
+            latest = {
+                "basis": "huawei_health_cloud",
+                "privacy": "private_only",
+                "source": "huawei_health_web",
+                "observed_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+                "summary": text,
+                "events": events,
+            }
+            committed = await asyncio.to_thread(
+                self._write_latest_summary_sync,
+                latest,
+                effective_generation,
+                expected_auth_generation=start_auth_generation,
+                flight_seq=flight_seq,
+            )
+            if not committed:
+                raise HuaweiAuthError("健康账号已更新，请重新拉取。")
+            with self._latest_io_lock:
+                if (
+                    self._closed
+                    or effective_generation != self._cache_generation
+                    or start_auth_generation != self._auth_generation
+                ):
+                    raise HuaweiAuthError("健康账号已更新，请重新拉取。")
+                self._retry_after = 0.0
+                self._cold_wait_after = 0.0
+                return dict(self._latest or latest)
+        finally:
+            if current_task is not None:
+                self._refresh_active.discard(current_task)
+                if self._refresh_inflight is current_task:
+                    self._refresh_inflight = None
+                    self._refresh_inflight_meta = None
+
+    @staticmethod
+    def _current_task() -> asyncio.Task | None:
+        return asyncio.current_task()
+
+    async def refresh_summary(self, *, force: bool = True) -> dict:
+        if self._closed:
+            raise HuaweiAuthError("健康服务已关闭。")
+        generation = self._cache_generation
+        auth_generation = self._auth_generation
+        auto_seq = self._auto_renewal_seq
+        task = self._refresh_inflight
+        meta = self._refresh_inflight_meta
+        reusable = (
+            task is not None
+            and not task.done()
+            and meta is not None
+            and self._effective_refresh_generation(meta[0], meta[1], meta[2]) == generation
+            and (meta[3] or not force)
+        )
+        if not reusable:
+            self._refresh_flight_seq += 1
+            flight_seq = self._refresh_flight_seq
+            task = asyncio.create_task(
+                self._execute_refresh_summary(
+                    force=force,
+                    start_generation=generation,
+                    start_auth_generation=auth_generation,
+                    start_auto_seq=auto_seq,
+                    flight_seq=flight_seq,
+                ),
+                name="companion-v2:huawei-health-refresh-flight",
+            )
+            self._refresh_active.add(task)
+            self._refresh_inflight = task
+            self._refresh_inflight_meta = (generation, auth_generation, auto_seq, bool(force))
+            task.add_done_callback(self._consume_task_exception)
+        try:
+            return dict(await asyncio.shield(task))
+        except asyncio.CancelledError:
+            current = self._current_task()
+            cancelling = getattr(current, "cancelling", None)
+            caller_cancelled = (
+                (callable(cancelling) and cancelling() > 0)
+                or (current is not None and current in self._cancelled_tasks)
+            )
+            if caller_cancelled or not task.cancelled():
+                raise
+            if self._closed or self._effective_refresh_generation(
+                generation, auth_generation, auto_seq
+            ) is None:
+                raise HuaweiAuthError("健康账号已更新，请重新拉取。")
+            raise
 
     def bind_scope(self, subject_id: str, role_id: str) -> None:
         self.config["bound_subject_id"] = str(subject_id or "")
@@ -717,22 +1411,43 @@ class HuaweiHealthService:
         return bool(subject_id and role_id and bound_subject == subject_id and bound_role == role_id)
 
     def is_bound(self) -> bool:
-        if os.path.exists(self.cookie_file) or bool((self.store.get("token") or {}).get("token")):
+        if os.path.exists(self.cookie_file):
             return True
         try:
-            return self.credentials.status().get("state") == "ok"
+            token = self.store.get("token") or {}
+            return bool(token.get("token") and token.get("expire_at", 0) > time.time()
+                        or self.credentials.status().get("state") == "ok")
         except Exception:
             return False
 
-    def schedule_refresh(self) -> None:
-        if self._closed or (self._refresh_task is not None and not self._refresh_task.done()):
-            return
+    async def reply_context(self) -> dict | None:
+        """Return cached health context and warm cold/stale caches without repeated turn stalls."""
+        cached = self.cached_context()
+        if cached is not None:
+            if cached["age_seconds"] >= _int_cfg(self.config.get("data_ttl"), 600, 60, SUMMARY_MAX_AGE):
+                self.schedule_refresh()
+            return cached
+        task, created = self._schedule_refresh()
+        if task is not None and created and time.monotonic() >= self._cold_wait_after:
+            await asyncio.wait({task}, timeout=COLD_REPLY_WAIT_SECONDS)
+            if not task.done():
+                self._cold_wait_after = time.monotonic() + min(
+                    60, _int_cfg(self.config.get("data_ttl"), 600, 60, 3600)
+                )
+        return self.cached_context()
+
+    def _schedule_refresh(self) -> tuple[asyncio.Task | None, bool]:
+        if self._closed or time.monotonic() < self._retry_after or self.login_manager.is_busy():
+            return None, False
+        if self._refresh_task is not None and not self._refresh_task.done():
+            return self._refresh_task, False
+        if self._refresh_inflight is not None and not self._refresh_inflight.done():
+            return self._refresh_inflight, False
         try:
-            task = asyncio.create_task(
-                self.refresh_summary(force=True), name="companion-v2:huawei-health-refresh")
+            loop = asyncio.get_running_loop()
         except RuntimeError:
-            self._refresh_task = None
-            return
+            return None, False
+        task = loop.create_task(self.refresh_summary(force=True), name="companion-v2:huawei-health-refresh")
         self._refresh_task = task
 
         def _done(finished: asyncio.Task) -> None:
@@ -751,6 +1466,11 @@ class HuaweiHealthService:
                     pass
 
         task.add_done_callback(_done)
+        return task, True
+
+    def schedule_refresh(self) -> asyncio.Task | None:
+        task, _ = self._schedule_refresh()
+        return task
 
     def _stop_login_sync(self) -> None:
         manager = getattr(self, "login_manager", None)
@@ -786,14 +1506,24 @@ class HuaweiHealthService:
                     pass
 
     async def aclose(self) -> None:
-        """Cancel background refresh/cache tasks and shut down any login browser."""
-        self._closed = True
+        """Cancel background refresh/cache/harden tasks and shut down any login browser."""
+        with self._latest_io_lock:
+            self._closed = True
         refresh_task = self._refresh_task
         self._refresh_task = None
-        inflight = list(self._cache_inflight.values())
-        self._cache_inflight.clear()
-        tasks = [task for task in (refresh_task, *inflight) if task is not None and not task.done()]
+        active_refreshes = list(self._refresh_active)
+        self._refresh_active.clear()
+        self._refresh_inflight = None
+        self._refresh_inflight_meta = None
+        harden_task = self._harden_task
+        self._harden_task = None
+        inflight = self._collect_and_clear_cache_tasks()
+        tasks = [
+            task for task in dict.fromkeys((refresh_task, *active_refreshes, harden_task, *inflight))
+            if task is not None and not task.done()
+        ]
         for task in tasks:
+            self._cancelled_tasks.add(task)
             task.cancel()
         if tasks:
             await asyncio.gather(*tasks, return_exceptions=True)
@@ -807,16 +1537,16 @@ class HuaweiHealthService:
         if _SERVICES.get(self.data_dir) is self:
             _SERVICES.pop(self.data_dir, None)
 
-    def cached_context(self, *, max_age_seconds: int = 3600) -> dict | None:
+    def cached_context(self, *, max_age_seconds: int = SUMMARY_MAX_AGE) -> dict | None:
         latest = self._latest
-        if not latest:
+        if not latest or not isinstance(latest.get("summary"), str) or not latest["summary"].strip():
             return None
         try:
             observed = datetime.datetime.fromisoformat(latest["observed_at"])
             age = (datetime.datetime.now(datetime.timezone.utc) - observed).total_seconds()
         except (KeyError, TypeError, ValueError):
             return None
-        if age > max(60, min(86400, max_age_seconds)):
+        if age < -600 or age > max(60, min(86400, max_age_seconds)):
             return None
         return {**{key: value for key, value in latest.items() if key != "events"},
                 "age_seconds": round(max(0, age))}
@@ -837,9 +1567,9 @@ class HuaweiHealthService:
                 continue
             try:
                 occurred = datetime.datetime.fromisoformat(event["occurred_at"])
+                age = (now - occurred).total_seconds()
             except (KeyError, TypeError, ValueError):
                 continue
-            age = (now - occurred).total_seconds()
             if 0 <= age <= max(300, min(7 * 86400, max_age_seconds)):
                 result.append({**event, "age_seconds": round(age)})
         return result
@@ -883,15 +1613,18 @@ class HuaweiHealthService:
             browser = self._browser()
         except Exception as error:
             browser = {"path": "", "found": False, "error": type(error).__name__}
+        valid = bool(token.get("token") and left > 0)
+        bound = bool(cookie["count"] or valid or credentials.get("state") == "ok")
         return {
-            "bound": bool(cookie["count"] or token.get("token") or credentials.get("state") == "ok"),
+            "bound": bound,
             "cookie": cookie,
-            "token": {"cached": bool(token.get("token")), "left": max(0, left),
+            "token": {"cached": bool(token.get("token")), "valid": valid, "left": max(0, left),
                       "obtained_at": token.get("obtained_at") or ""},
             "credentials": credentials,
             "login": login,
             "browser": browser,
-            "latest": self._latest,
+            "latest": self._latest if bound else None,
+            "summary_available": bound and self.cached_context() is not None,
             "data_dir": self.data_dir,
         }
 

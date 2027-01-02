@@ -26,6 +26,8 @@ from companion_v2.execution.models import TaskError, digest, require
 from companion_v2.foundation.outcome import Outcome
 from companion_v2.foundation.refs import ScopeKind
 
+from .discord_private import DiscordNotSent, send_discord_chain
+
 
 logger = logging.getLogger(__name__)
 
@@ -81,13 +83,15 @@ class AstrBotPlatformSender:
         )
 
     def _session(self, scope, *, platform_name=""):
+        norm_name = str(platform_name or "").strip().casefold()
         kind = MessageType.GROUP_MESSAGE if scope.kind is ScopeKind.GROUP else MessageType.FRIEND_MESSAGE
-        session_id = (scope.session_id if scope.kind is ScopeKind.GROUP or platform_name == "wechat_native"
+        session_id = (scope.session_id if scope.kind is ScopeKind.GROUP or norm_name in {"wechat_native", "discord", "webchat"}
                       else scope.native_scope_id)
         return MessageSession(scope.platform, kind, session_id)
 
     @staticmethod
     def _chain(component_plan, *, platform_name=""):
+        norm_name = str(platform_name or "").strip().casefold()
         chain = []
         for component in component_plan.components:
             if component.kind == "text":
@@ -100,7 +104,7 @@ class AstrBotPlatformSender:
                 file_value = data.get("file") if isinstance(data, dict) else None
                 if not isinstance(file_value, str) or not file_value.strip():
                     raise ValueError("voice component has no native file")
-                if platform_name == "telegram":
+                if norm_name == "telegram":
                     from .telegram_wire import TelegramVoice
                     chain.append(TelegramVoice(file=file_value))
                 else:
@@ -108,7 +112,8 @@ class AstrBotPlatformSender:
             elif component.kind == "at":
                 chain.append(At(qq=str(component.value)))
             elif component.kind == "face":
-                chain.append(Plain(text=f"[QQ表情 {component.value}]") if platform_name in ("wechat_native", "telegram")
+                chain.append(Plain(text=f"[QQ表情 {component.value}]")
+                             if norm_name not in ("aiocqhttp", "qq_official", "qq_official_webhook", "lark", "weixin_oc", "discord")
                              else Face(id=int(component.value)))
             else:
                 raise ValueError("component kind is unsupported by the AstrBot session transport")
@@ -207,7 +212,8 @@ class AstrBotPlatformSender:
             if not callable(getattr(platform, "send_by_session", None)):
                 return not_sent("platform_session_transport_unavailable")
 
-            session = self._session(scope, platform_name=platform.meta().name)
+            norm_platform_name = str(getattr(platform.meta(), "name", "") or "").strip().casefold()
+            session = self._session(scope, platform_name=norm_platform_name)
             stage = "voice_render"
             voice_plan, voice_segment, render_state = await self._render_voice(envelope, scope, context)
             if voice_plan is not None and voice_segment is None:
@@ -242,7 +248,7 @@ class AstrBotPlatformSender:
                     component_plan.text_hidden if component_plan is not None else False)
             if not has_message_content:
                 return not_sent("empty_message")
-            chain = self._chain(component_plan, platform_name=platform.meta().name)
+            chain = self._chain(component_plan, platform_name=norm_platform_name)
 
             # Re-read the live route and authorization immediately before the
             # platform-owned side effect. This mirrors the OneBot dispatch fence.
@@ -254,14 +260,41 @@ class AstrBotPlatformSender:
             route_bridge.client(scope)
             if envelope.before_dispatch is None:
                 return not_sent("dispatch_fence_missing")
-            envelope.before_dispatch()
+            discord_ids = ()
+            discord = norm_platform_name == "discord"
+            dispatched = False
+            if not discord:
+                envelope.before_dispatch()
             platform = route_bridge.connections.assert_current(lease).platform
             stage = "platform_send"
             try:
-                await platform.send_by_session(session, chain)
+                if discord:
+                    async def before_send():
+                        nonlocal dispatched
+                        current = self.authorize()
+                        if isinstance(current, Outcome):
+                            require(current)
+                        route_bridge.client(scope)
+                        route_bridge.connections.assert_current(lease)
+                        if not dispatched:
+                            envelope.before_dispatch()
+                            dispatched = True
+
+                    discord_ids = await send_discord_chain(platform, scope, chain, before_send=before_send)
+                else:
+                    await platform.send_by_session(session, chain)
+            except DiscordNotSent as error:
+                return not_sent(error.code)
             except Exception as error:
+                if discord and not dispatched:
+                    return not_sent(error.code if isinstance(error, TaskError) else "discord_preparation_failed")
+                if norm_platform_name == "vocechat" and len(chain.chain) == 1:
+                    from aiohttp import ClientResponseError
+                    # A previous component may already have been delivered in a longer chain.
+                    if isinstance(error, ClientResponseError) and error.status in (400, 401, 403, 404, 413, 429):
+                        return not_sent("vocechat_rejected")
                 try:
-                    reason = _telegram_refusal(error, chain) if platform.meta().name == "telegram" else None
+                    reason = _telegram_refusal(error, chain) if norm_platform_name == "telegram" else None
                 except Exception:  # noqa: BLE001 - dispatch already started
                     reason = None
                 if reason:
@@ -269,9 +302,12 @@ class AstrBotPlatformSender:
                 logger.warning("V2 platform delivery outcome unknown part=%s error_type=%s",
                                envelope.part_id, type(error).__name__)
                 return self._receipt(envelope, "unknown")
-            platform_ref = "astrbot-session:" + digest([
-                scope.platform, scope.account_id, scope.session_id, envelope.part_id,
-            ])
+            if discord_ids:
+                platform_ref = "discord-message:" + digest([scope.platform, scope.session_id, discord_ids])
+            else:
+                platform_ref = "astrbot-session:" + digest([
+                    scope.platform, scope.account_id, scope.session_id, envelope.part_id,
+                ])
             if self.voice_delivery is not None and envelope.voice is None and voice_plan is not None:
                 self.voice_delivery.record(
                     envelope.part_id, "ready", component_plan.kinds, component_plan.text_hidden)

@@ -79,15 +79,23 @@ def _descriptor(action, description, parameters, side_effect, timeout_seconds):
         side_effect=side_effect, timeout_seconds=timeout_seconds)
 
 
-def _topic_catalogue():
-    """The catalogue as the model reads it: judgement first, then the fitting scenes."""
-    lines = ["发布前必须先定主题与场景：主题回答“这条在讲什么”，场景回答“为什么现在值得发”。",
-             "主题（topic 只能取其中之一）："]
+def _topic_scene_menu():
+    lines = ["主题（topic 只能取其中之一）："]
     for item in TOPIC_SPECS:
         scenes = "、".join(scene.value for scene in item.scenes)
         lines.append(f"- {item.topic.value}（{item.label}）：{item.guidance}可用场景：{scenes}。")
     lines.append("场景（scene 必须属于所选主题的可用场景）：" + "；".join(
         f"{key}＝{value}" for key, value in SCENES.items()))
+    return "\n".join(lines)
+
+
+TOPIC_SCENE_MENU = _topic_scene_menu()
+
+
+def _topic_catalogue():
+    """The catalogue as the model reads it: judgement first, then the fitting scenes."""
+    lines = ["发布前必须先定主题与场景：主题回答“这条在讲什么”，场景回答“为什么现在值得发”。",
+             TOPIC_SCENE_MENU]
     lines.append("confidence 是你对这次主题判断的把握（0 到 1）。"
                  "材料不足、无法去掉私密细节或事实不确定时不要调用本工具。"
                  "求助类可以带一个待确认的日程提案，但不能声称已经修改日程。")
@@ -138,7 +146,7 @@ def tool_descriptors():
             "发布是公开动作，未确认结果不会重发，并且受主题级每日上限、冷却与最小间隔约束；"
             "主题是否放行、置信度门槛和是否需要人工确认都由设置决定，被拒时按返回的原因处理，不要反复重试。\n"
             + _topic_catalogue(),
-            _schema({"text": {"type": "string", "description": "要说说的正文。"},
+            _schema({"text": {"type": "string", "description": "要发布的说说正文（宜简短自然、避免长篇日记体；附带 image_ids 时可传空字符串 \"\" 发纯图说说）。"},
                      "topic": {"type": "string", "enum": [item.topic.value for item in TOPIC_SPECS],
                                "description": "这条动态的主题。"},
                      "scene": {"type": "string", "enum": sorted(SCENES),

@@ -90,12 +90,12 @@ class AdaptivePoolAndPragmaTests(unittest.TestCase):
     def test_memory_adaptive_pragmas_cover_low_mid_high_and_ultra_hosts(self):
         cases = (
             # (mem_bytes, cpu_count, tier, pool_size, writer_cache, reader_cache, mmap_size, journal_limit)
-            (1 * 1024**3, 2, "low", 2, -8192, -8192, 0, 16 * 1024 * 1024),
-            (2 * 1024**3, 2, "low", 2, -8192, -8192, 0, 16 * 1024 * 1024),
-            (4 * 1024**3, 2, "medium", 3, -32768, -16384, 128 * 1024 * 1024, 32 * 1024 * 1024),
-            (4 * 1024**3, 4, "medium", 4, -32768, -16384, 128 * 1024 * 1024, 32 * 1024 * 1024),
-            (8 * 1024**3, 8, "high", 4, -65536, -65536, 256 * 1024 * 1024, 64 * 1024 * 1024),
-            (32 * 1024**3, 16, "ultra", 8, -131072, -65536, 1024 * 1024 * 1024, 64 * 1024 * 1024),
+            (1 * 1024**3, 2, "low", 4, -8192, -8192, 0, 16 * 1024 * 1024),
+            (2 * 1024**3, 2, "low", 4, -8192, -8192, 0, 16 * 1024 * 1024),
+            (4 * 1024**3, 2, "medium", 6, -32768, -16384, 0, 32 * 1024 * 1024),
+            (4 * 1024**3, 4, "medium", 6, -32768, -16384, 0, 32 * 1024 * 1024),
+            (8 * 1024**3, 8, "high", 8, -65536, -65536, 256 * 1024 * 1024, 64 * 1024 * 1024),
+            (32 * 1024**3, 16, "ultra", 16, -131072, -65536, 1024 * 1024 * 1024, 64 * 1024 * 1024),
         )
         for mem_bytes, cpus, tier, pool_size, writer_cache, reader_cache, mmap_size, j_limit in cases:
             with self.subTest(tier=tier, cpus=cpus), TemporaryDirectory(prefix=f"pr02-ram-{tier}-") as tmp:
@@ -142,17 +142,23 @@ class AdaptivePoolAndPragmaTests(unittest.TestCase):
                     ("rk", "2026-11-23"),
                 )
                 self.assertIn("COVERING INDEX idx_core_reply_role_watermark", plan_wm)
+                plan_ctx = _explain(
+                    runtime,
+                    "SELECT context_hash FROM conversation_contexts "
+                    "WHERE json_extract(context_json, '$.role_binding.scope.native_scope_id') = ? "
+                    "AND json_extract(context_json, '$.role_binding.scope.session_id') = ? "
+                    "AND json_extract(context_json, '$.role_binding.scope.conversation_id') = ?",
+                    ("n1", "s1", "c1"),
+                )
+                self.assertIn("COVERING INDEX idx_conversation_contexts_role_scope", plan_ctx)
                 plan_diag = _explain(
                     runtime,
-                    "SELECT record_json FROM astrbot_core_reply_observations "
-                    "WHERE role_key = ? AND scope_kind = ? "
-                    "AND json_extract(context_json, '$.role_binding.scope.native_scope_id') = ? "
-                    "AND json_extract(context_json, '$.role_binding.scope.session_id') = ? "
-                    "AND json_extract(context_json, '$.role_binding.scope.conversation_id') = ? "
+                    "SELECT turn_id, received_at FROM astrbot_core_reply_observations "
+                    "WHERE role_key = ? AND scope_kind = ? AND context_hash IN (?) "
                     "ORDER BY received_at DESC, turn_id DESC LIMIT 20",
-                    ("rk", "private", "n1", "s1", "c1"),
+                    ("rk", "private", "h1"),
                 )
-                self.assertIn("idx_core_reply_scope_lookup", plan_diag)
+                self.assertIn("COVERING INDEX idx_core_reply_role_scope_ctxhash", plan_diag)
 
                 # Verify per-table write tracker increments on repeated identical SQL statements.
                 groups = (frozenset(("runtime_metadata",)), frozenset(("sources",)))
@@ -460,11 +466,10 @@ class DialogueBatchingAndTelemetryCoalescingTests(MultiFixture, unittest.Isolate
 
         runner = NativeRunnerFixture(event, req, [[llm_response(1000, 20)], [llm_response(1200, 30)]])
         runner.run_context.messages = [{"role": "system", "content": "system prompt"}, *history, {"role": "user", "content": "latest prompt"}]
-        from astrbot.core.pipeline.process_stage.follow_up import _ACTIVE_AGENT_RUNNERS
-        _ACTIVE_AGENT_RUNNERS[event.unified_msg_origin] = runner
-        self.addCleanup(_ACTIVE_AGENT_RUNNERS.pop, event.unified_msg_origin, None)
+        from tests.astrbot_test_compat import bind_active_core_runner
 
-        observe_core_agent_begin(event, runner.run_context)
+        with bind_active_core_runner(event, runner.run_context, runner):
+            observe_core_agent_begin(event, runner.run_context)
         self.assertEqual(len(self.queued), 0)
         _ = [item async for item in runner.step()]
         observe_core_tool_started(event, req.func_tool.tools[0])
@@ -959,6 +964,7 @@ class MaintenanceDomainEpochAndJournalBatchTests(HostFixture, unittest.IsolatedA
 
     async def test_journal_chain_validation_deduplicates_queries_and_still_observes_revocation(self):
         from companion_v2.foundation.refs import RoleOwnerRef, SourceRef, VersionRef
+        from companion_v2.role_work.journal import codec
         from companion_v2.role_work.journal.models import (
             JournalContext,
             JournalDraft,
@@ -1005,22 +1011,24 @@ class MaintenanceDomainEpochAndJournalBatchTests(HostFixture, unittest.IsolatedA
             )
             prev_refs.append(JournalRef(jkey, receipt.head.revision))
 
-        # Count read_one calls during RoleLifeManagement.status(): must be O(N), not O(N^2).
+        # Trace SQLite itself so batched prefetches are counted too.
         manager = RoleLifeManagement(app, ctx)
-        orig_read_one = app.runtime.read_one
-        source_reads = []
-
-        def _counting_read_one(sql, params):
-            if "FROM sources WHERE" in sql:
-                source_reads.append(params)
-            return orig_read_one(sql, params)
-
-        with patch.object(app.runtime, "read_one", side_effect=_counting_read_one):
-            status = manager.status(operator)
+        statements = []
+        with app.runtime.read_snapshot() as conn:
+            conn.set_trace_callback(statements.append)
+            try:
+                with patch.object(codec, "entry_from_row", wraps=codec.entry_from_row) as decode:
+                    status = manager.status(operator)
+            finally:
+                conn.set_trace_callback(None)
         self.assertEqual(len(status["journals"]), 10)
+        # Prefetch and the dependency index each decode once. Audience checks reuse the prefetch.
+        self.assertLessEqual(decode.call_count, 2 * len(prev_refs))
         self.assertTrue(all(j["unavailable_reason"] is None for j in status["journals"]))
-        # 3 unique sources across 10 chained diaries -> strictly 3 source reads (not 30+!).
-        self.assertEqual(len(source_reads), 3)
+        source_reads = [sql for sql in statements if "FROM sources WHERE" in sql]
+        self.assertEqual(len(source_reads), 1, source_reads)
+        for idx in range(3):
+            self.assertEqual(source_reads[0].count(f"'j-src-{idx}'"), 1)
 
         # Revoking one shared source must immediately surface unavailable_reason!
         revoked = app.role_journal.sources.revoke(

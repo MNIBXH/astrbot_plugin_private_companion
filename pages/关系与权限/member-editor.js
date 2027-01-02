@@ -9,6 +9,7 @@
   const parameters = person => ({subject_id: person.subject_id, ...routeOf(person)});
   const states = new Map();
   let current = null;
+  let activeCardHost = null;
   const fieldLabels = {default_nickname: "对用户的称呼", user_gender: "性别", user_birthday: "生日或纪念日", user_occupation: "职业",
     role_relation: "关系定位", interaction: "相处方式", extra: "其他补充"};
   const replyLabels = {
@@ -36,8 +37,21 @@
     voice_group_ja_provider_id: "群聊 · 日语语音扩展",
     voice_group_en_provider_id: "群聊 · 英语语音扩展",
     voice_probability: "语音触发概率", voice_cooldown_seconds: "语音冷却（秒）",
+    voice_min_speech_chars: "极短纯文字免配音字数阈值",
     voice_max_speech_chars: "单段朗读上限", voice_timeout_seconds: "合成超时（秒）",
+    voice_stream_read_idle_timeout_seconds: "语音流读取空闲超时（秒）",
     voice_trigger_keywords: "语音触发词", voice_extra_prompt: "语音表达偏好",
+    voice_asmr_enabled: "启用 ASMR 语音适配", voice_asmr_mode: "ASMR 触发方式",
+    voice_asmr_reference_id: "ASMR 专属轻声音色 ID", voice_asmr_dsp_profile: "声学贴耳处理",
+    voice_asmr_ear_motion: "双耳声像方位", voice_asmr_qq_stereo_mode: "QQ 端双耳发送方式",
+    voice_asmr_room_tone: "静室氛围微底噪",
+    voice_qq_voice_normalize: "QQ 语音条规格对齐",
+    voice_prosody_enabled: "启用口语节奏与声学微调", voice_prosody_rhythm: "启用口语节奏提示",
+    voice_prosody_tidy: "整理朗读台词标点", voice_prosody_shape_enabled: "启用声学微调",
+    voice_prosody_emotion_shape: "按情绪微调声学参数", voice_prosody_extension_id: "语音扩展插件 ID",
+    voice_prosody_zh_pitch: "中文音高倍率", voice_prosody_zh_tempo: "中文语速倍率", voice_prosody_zh_eq: "中文均衡",
+    voice_prosody_ja_pitch: "日语音高倍率", voice_prosody_ja_tempo: "日语语速倍率", voice_prosody_ja_eq: "日语均衡",
+    voice_prosody_en_pitch: "英语音高倍率", voice_prosody_en_tempo: "英语语速倍率", voice_prosody_en_eq: "英语均衡",
     enable_private_image_self_recognition: "启用图片转述增强",
     private_image_self_recognition_hint: "图片自我识别线索",
     enable_private_image_vision_cache: "复用重复图片转述", private_image_vision_cache_max_items: "图片转述缓存上限",
@@ -73,8 +87,21 @@
     voice_position: {before_text: "文字前", after_text: "文字后", after_media: "所有组件后"},
     voice_language: {zh: "中文", ja: "日语", en: "英语"},
     voice_foreign_text_mode: {original: "原文", translation: "中文译文", bilingual: "双语"},
+    voice_asmr_mode: {auto: "自动感知", always: "始终开启", manual: "仅主动要求"},
+    voice_asmr_dsp_profile: {off: "关闭", close_whisper: "贴耳温润降齿音（兼容 QQ 语音条）", binaural_ear: "双耳 3D 空间立体声（耳机最佳）"},
+    voice_asmr_ear_motion: {auto: "由角色自动决定", gentle_sway: "轻柔左右耳移动", center_close: "正中贴耳"},
+    voice_asmr_qq_stereo_mode: {voice_bubble_mono_safe: "QQ 语音条（自动转单声道防刺耳）", stereo_file: "立体声 MP3 文件（保留真双耳）"},
+    voice_asmr_room_tone: {off: "关闭", night_quiet: "静谧夜室微风（-52 dB）"},
+    voice_prosody_zh_eq: {off: "关闭", warm: "暖声均衡（+1 dB）"},
+    voice_prosody_ja_eq: {off: "关闭", warm: "暖声均衡（+1 dB）"},
+    voice_prosody_en_eq: {off: "关闭", warm: "暖声均衡（+1 dB）"},
     image_position: {after_text: "文字后", before_text: "文字前"},
     video_understanding_oversize_action: {compress: "自动压缩后再发送", truncate: "截断至最大时长并压缩", reject: "超出限制时直接拒收"},
+  };
+  const replyHelps = {
+    voice_stream_read_idle_timeout_seconds: "仅影响支持流式读取的语音服务。0 关闭空闲计时，整体合成时限仍生效。",
+    streaming: "开启后会边生成边逐条发气泡；开启整段语音或表情包时文字照常先发，语音和表情包在文字发完后顺手补发，不再整轮干等。",
+    streaming_mode: "默认推荐「边生成边发送」：边生成边逐条发气泡，整段语音与文字后表情包会在文字发完后顺手补发；仅语音或文字前发语音/表情包时会自动收齐。",
   };
   /* 主回复页已经停用「整段回复」，并把旧值 all 视为句中去重。
      成员页复用同一份回复设置，历史值读回时也要先归一，否则下拉框会
@@ -107,8 +134,16 @@
       "voice_delivery_mode", "voice_position", "voice_language", "voice_foreign_text_mode", "voice_provider_id",
       "voice_zh_provider_id", "voice_ja_provider_id", "voice_en_provider_id",
       "voice_private_zh_provider_id", "voice_private_ja_provider_id", "voice_private_en_provider_id",
-      "voice_probability", "voice_cooldown_seconds", "voice_max_speech_chars", "voice_timeout_seconds",
-      "voice_trigger_keywords", "voice_extra_prompt"]},
+      "voice_probability", "voice_cooldown_seconds", "voice_min_speech_chars", "voice_max_speech_chars", "voice_timeout_seconds",
+      "voice_stream_read_idle_timeout_seconds", "voice_trigger_keywords", "voice_extra_prompt",
+      "voice_asmr_enabled", "voice_asmr_mode", "voice_asmr_reference_id",
+      "voice_asmr_dsp_profile", "voice_asmr_ear_motion",
+      "voice_asmr_qq_stereo_mode", "voice_asmr_room_tone", "voice_qq_voice_normalize",
+      "voice_prosody_enabled", "voice_prosody_rhythm", "voice_prosody_tidy",
+      "voice_prosody_shape_enabled", "voice_prosody_emotion_shape", "voice_prosody_extension_id",
+      "voice_prosody_zh_pitch", "voice_prosody_zh_tempo", "voice_prosody_zh_eq",
+      "voice_prosody_ja_pitch", "voice_prosody_ja_tempo", "voice_prosody_ja_eq",
+      "voice_prosody_en_pitch", "voice_prosody_en_tempo", "voice_prosody_en_eq"]},
     {title: "图片理解", fields: ["image_understanding_private_enabled", "astrbot_animated_image_understanding_enabled",
       "enable_private_image_self_recognition", "private_image_self_recognition_hint",
       "enable_private_image_vision_cache", "private_image_vision_cache_max_items",
@@ -169,13 +204,51 @@
   const failureLabels = {configuration_revision_conflict: "设置已有更新，草稿已保留，请核对后重新保存。",
     authorization_revision_conflict: "权限已有更新，已读取最新状态。", identity_revision_conflict: "身份已有更新，已读取最新状态。",
     core_access_required: "当前账号没有管理权限。", dashboard_identity_required: "请重新登录 AstrBot 管理界面。",
-    acquaintance_route_required: "请选择一个具体的 Bot、账号和角色。", acquaintance_route_unknown: "这个私聊窗口已变化，请重新读取目录。",
+    staging_host_terminated: "插件已经停止，请重新打开管理页面。",
+    acquaintance_request_invalid: "请求参数不完整或已变化，请刷新页面后重试。",
+    acquaintance_route_required: "请选择一个具体的 Bot、账号和角色。",
+    acquaintance_route_invalid: "请选择完整的平台、Bot、账号与角色路由。",
+    acquaintance_route_unknown: "这个私聊窗口已变化，请重新读取目录。",
     acquaintance_window_unknown: "此角色的私聊窗口尚未建立。", acquaintance_subject_unknown: "此成员尚未建立私聊窗口。",
+    acquaintance_subject_required: "未指定要操作的成员，请重新选择后再试。",
+    acquaintance_directory_read_failed: "关系目录读取失败，请稍后重试。",
+    acquaintance_native_directory_unavailable: "原生群聊目录暂时不可用，请稍后重试。",
     supervisor_fenced: "运行实例当前未启动，启动后即可保存资料。", staging_not_initialized: "请先加载当前运行实例。",
     acquaintance_person_unknown: "此成员还没有熟人记录，暂时不能设置面板备注。",
     person_nickname_revision_conflict: "成员记录已有更新，请重新读取后保存备注。",
+    person_nickname_command_invalid: "备注保存请求格式无效，请刷新后重试。",
+    person_nickname_invalid: "面板备注格式或长度不符合要求（最多 64 字且不能含控制字符）。",
+    person_nickname_operation_conflict: "备注保存操作编号冲突，请刷新页面后重新保存。",
+    person_nickname_operation_unresolved: "上次备注保存结果尚未确认，请重新读取核对。",
+    authorization_command_invalid: "权限变更请求格式无效，请刷新页面后重试。",
+    authorization_capability_not_managed: "该项能力不由成员页单独开关，请前往对应设置页调整。",
+    authorization_capability_configured: "该项能力当前由系统配置统一管理，请刷新核对最新状态。",
+    authorization_change_not_applied: "权限修改未生效，请刷新核对最新状态后重试。",
+    authorization_operation_unresolved: "上次权限修改结果尚未确认，请重新读取核对后再试。",
+    identity_command_invalid: "身份级别修改请求格式无效，请刷新后重试。",
+    private_member_command_invalid: "成员配置提交格式无效，请刷新页面后重试。",
+    idempotency_key_conflict: "本次保存编号与其他修改冲突，请重新读取后再次保存。",
     invalid_configuration_value: "请核对字段长度和数值范围。", relationship_profile_configuration_invalid: "请核对资料长度，总字数不超过 3000。",
     reply_configuration_invalid: "请核对回复设置的取值范围。",
+    reply_configuration_scope_invalid: "当前会话不支持保存此私聊回复配置，请重新读取确认。",
+    affect_configuration_invalid: "请核对角色成长与情绪参数的取值范围。",
+    affect_scope_invalid: "当前会话不支持保存角色成长配置，请重新读取确认。",
+    account_link_command_invalid: "账号关联请求格式无效，请刷新后重试。",
+    account_link_cursor_invalid: "关联往来分页游标已失效，请重新刷新列表。",
+    account_link_persona_mismatch: "所选账号归属的人格不一致，仅同一人格的私聊账号才能关联。",
+    account_link_shared_host_required: "当前账号不属于同一共享宿主，暂不支持关联。",
+    account_link_private_required: "只有具体私聊账号才能参与账号关联。",
+    account_link_already_linked: "所选账号已在其他关联组中，请先解除原关联后再操作。",
+    account_link_limit: "关联账号数量超出上限（最多 16 个）。",
+    account_link_proactive_invalid: "主动联系渠道策略设置无效，请重新选择后保存。",
+    account_link_weights_invalid: "随机权重须为 0–1000 的整数，且至少一个关联账号大于 0。",
+    account_link_memory_invalid: "长期记忆共享设置无效，请重新读取后选择。",
+    account_link_operation_conflict: "关联操作编号与已有请求冲突，请刷新后重试。",
+    account_link_operation_unresolved: "上次账号关联结果尚未确认，请重新读取核对。",
+    open_loop_action_invalid: "不支持该条待续话题操作，请刷新后重试。",
+    open_loop_not_found: "该条待续话题已不存在或已被处理，请刷新列表。",
+    open_loop_request_invalid: "待续话题请求参数无效，请刷新后重试。",
+    bridge_timeout: "请求等待超时，保存结果仍未确认，请刷新核对或安全重试。",
     configuration_operation_incomplete: "服务端仍在恢复原保存回执；可安全重试同一操作，不会重复写入。"};
   const memberSectionLabels = {profile: "关系资料", person: "熟人卡", person_learning: "熟人卡学习",
     contact: "主动联系", growth: "角色成长", expression: "表达学习", reply: "回复设置"};
@@ -254,10 +327,19 @@
   function stateFor(person) {
     const key = keyOf(person);
     if (!states.has(key)) states.set(key, {pane: "access", drafts: {}, sections: {}, authorization: null, resetToRole: new Set(),
-      contactResetToInherit: new Set(),
+      contactResetToInherit: new Set(), openDetails: new Set(),
       settingsError: "", sectionErrors: {}, authError: "", loading: false, loaded: false, busy: false, reconciling: false, dirty: new Set(),
       nickname: person.admin_nickname || "", tier: person.identity_tier || "standard", message: "", failed: false});
     return states.get(key);
+  }
+  function bindDisclosure(state, details, key) {
+    if (!(state.openDetails instanceof Set)) state.openDetails = new Set();
+    details.open = state.openDetails.has(key);
+    details.addEventListener("toggle", () => {
+      if (details.open) state.openDetails.add(key);
+      else state.openDetails.delete(key);
+    });
+    return details;
   }
   const redraw = state => { if (current && stateFor(activePerson()) === state) render(); };
   function notify(state, message, failed = false) {
@@ -442,6 +524,9 @@
     const input = element(rows ? "textarea" : options ? "select" : "input");
     input.name = name;
     input.setAttribute("aria-label", label);
+    if (section === "person_learning") {
+      input.setAttribute("data-search-key", `person.learning.${name}`);
+    }
     input.disabled = state.busy || state.loading || !!state.sectionErrors[section] || !!state.settingsError
       || !!state.pendingSave || !state.sections[section];
     if (boolean) { input.type = "checkbox"; input.checked = value; input.setAttribute("role", "switch"); }
@@ -520,25 +605,125 @@
       onDone?.();
     }, delay);
   }
+  function hydrateMemberIcons(scope) {
+    if (typeof window.lucide?.createIcons !== "function" || !scope?.querySelectorAll) return;
+    const nodes = [...scope.querySelectorAll("[data-lucide]:not(svg)")];
+    if (!nodes.length) return;
+    window.lucide.createIcons({
+      nodes,
+      root: { querySelectorAll: sel => (sel === "[data-lucide]" ? nodes : []) },
+      attrs: { "aria-hidden": "true" },
+    });
+  }
+  function openCardHosts() {
+    const found = [];
+    const add = node => {
+      if (node && node.isConnected !== false && !node.removed && !found.includes(node)) found.push(node);
+    };
+    add(activeCardHost);
+    for (const node of document.body?.querySelectorAll?.(".member-card-host") || []) add(node);
+    for (const node of current?.panel?.querySelectorAll?.(".member-card-host") || []) add(node);
+    return found;
+  }
+  function positionMemberDialog(host, panel) {
+    if (!host || !panel) return;
+    const embedded = document.documentElement?.dataset?.embedded === "true"
+      || (typeof window !== "undefined" && window.parent && window.parent !== window);
+    const vp = window.AstrBotPluginPage?.getHostViewport?.() || null;
+    if (!embedded || !vp || !Number.isFinite(vp.visibleHeight) || vp.visibleHeight <= 0) {
+      host.classList?.remove?.("is-viewport-positioned");
+      host.style?.removeProperty?.("--dialog-top");
+      host.style?.removeProperty?.("--dialog-max-h");
+      return;
+    }
+    const narrow = (typeof window !== "undefined" ? window.innerWidth : 0) <= 620;
+    const pad = narrow ? 0 : 20;
+    const visibleTop = Math.max(0, Math.round(Number.isFinite(vp.visibleTop) ? vp.visibleTop : Math.max(0, -(Number(vp.iframeTop) || 0))));
+    const docH = Math.max(
+      Number(document.documentElement?.scrollHeight) || 0,
+      Number(document.body?.scrollHeight) || 0,
+      Number(window.innerHeight) || 0
+    );
+    const visibleSliceH = docH > visibleTop
+      ? Math.min(Math.round(vp.visibleHeight), docH - visibleTop)
+      : Math.round(vp.visibleHeight);
+    const availH = Math.max(220, visibleSliceH - pad * 2);
+    const measuredH = Math.min(availH, Math.max(200, Math.round(panel.getBoundingClientRect?.().height || panel.offsetHeight || availH)));
+    let topOffset = visibleTop + pad;
+    if (!narrow) {
+      topOffset = visibleTop + Math.max(pad, Math.round((visibleSliceH - measuredH) / 2));
+    }
+    const dialogH = narrow ? availH : measuredH;
+    const maxTop = Math.max(visibleTop, docH - dialogH - pad);
+    const clampedTop = Math.max(visibleTop, Math.min(maxTop, topOffset));
+    host.style?.setProperty?.("--dialog-top", `${clampedTop}px`);
+    host.style?.setProperty?.("--dialog-max-h", `${availH}px`);
+    host.classList?.add?.("is-viewport-positioned");
+  }
   function closeDialog({restoreFocus = true, immediate = false} = {}) {
-    const open = current?.panel.querySelector(".member-dialog-host");
-    if (!open) return;
+    const hosts = openCardHosts();
+    activeCardHost = null;
     if (current) current.card = false;
-    const trigger = current?.panel.querySelector('[data-card-trigger="true"]');
+    const trigger = current?.panel?.querySelector?.('[data-card-trigger="true"]');
     if (trigger) trigger.setAttribute("aria-expanded", "false");
+    if (!hosts.length) return;
+    const [open, ...extras] = hosts;
+    for (const extra of extras) {
+      if (typeof extra._cleanupViewport === "function") {
+        try { extra._cleanupViewport(); } catch {}
+        extra._cleanupViewport = null;
+      }
+      dismissAnimatedOverlay(extra, {immediate: true});
+    }
+    if (typeof open._cleanupViewport === "function") {
+      try { open._cleanupViewport(); } catch {}
+      open._cleanupViewport = null;
+    }
+    const savedScroll = open._savedScroll || null;
     dismissAnimatedOverlay(open, {
       immediate: immediate || !restoreFocus,
-      onDone: () => { if (restoreFocus && !current?.card && trigger?.isConnected) trigger.focus({preventScroll: true}); },
+      onDone: () => {
+        if (restoreFocus && !current?.card && trigger?.isConnected) {
+          trigger.focus({preventScroll: true});
+          if (savedScroll) {
+            if (!savedScroll.embedded && Number.isFinite(savedScroll.winY)) {
+              const curY = Number.isFinite(window.scrollY) ? window.scrollY : 0;
+              if (Math.abs(curY - savedScroll.winY) > 2) window.scrollTo?.(0, savedScroll.winY);
+            } else if (savedScroll.embedded && Number.isFinite(savedScroll.hostScrollTop)) {
+              const nowVp = window.AstrBotPluginPage?.getHostViewport?.();
+              if (nowVp && Number.isFinite(nowVp.scrollTop) && Math.abs(nowVp.scrollTop - savedScroll.hostScrollTop) > 24 && Number.isFinite(savedScroll.triggerTop)) {
+                window.AstrBotPluginPage?.scrollHostToOffset?.(savedScroll.triggerTop, savedScroll.triggerHeight || 44, true);
+              }
+            }
+          }
+        }
+      },
     });
   }
   // 熟人卡只管理自动积累的互动记忆，不承载人工关系设定。
   function openCard(state, person) {
+    const previousSavedScroll = current?.card && activeCardHost?._savedScroll ? activeCardHost._savedScroll : null;
     closeDialog({restoreFocus: false, immediate: true});
     if (!current || !matchesSelection(activeRoute()) || !current.route) return;
     current.card = true;
     const trigger = current.panel.querySelector('[data-card-trigger="true"]');
     if (trigger) trigger.setAttribute("aria-expanded", "true");
-    const host = element("div", undefined, "member-dialog-host");
+    const embedded = document.documentElement?.dataset?.embedded === "true"
+      || (typeof window !== "undefined" && window.parent && window.parent !== window);
+    const vpBefore = window.AstrBotPluginPage?.getHostViewport?.() || null;
+    const triggerRect = trigger?.getBoundingClientRect?.();
+    const savedScroll = previousSavedScroll || {
+      embedded,
+      winY: typeof window !== "undefined" && Number.isFinite(window.scrollY) ? window.scrollY : 0,
+      hostScrollTop: Number.isFinite(vpBefore?.scrollTop) ? vpBefore.scrollTop : null,
+      triggerTop: triggerRect && Number.isFinite(triggerRect.top)
+        ? Math.max(0, triggerRect.top + (Number.isFinite(window.scrollY) ? window.scrollY : 0))
+        : null,
+      triggerHeight: triggerRect && Number.isFinite(triggerRect.height) ? triggerRect.height : 44,
+    };
+    const host = element("div", undefined, "member-dialog-host member-card-host");
+    host.dataset.memberCardDialog = "true";
+    host._savedScroll = savedScroll;
     host.setAttribute("role", "dialog");
     host.setAttribute("aria-modal", "true");
     host.setAttribute("aria-label", "熟人卡 · " + nameOf(person));
@@ -554,7 +739,7 @@
     close.setAttribute("aria-label", "关闭熟人卡"); close.title = "关闭";
     close.innerHTML = '<svg viewBox="0 0 20 20" aria-hidden="true" focusable="false">'
       + '<path d="M5.5 5.5l9 9M14.5 5.5l-9 9" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/></svg>';
-    close.addEventListener("click", closeDialog);
+    close.addEventListener("click", () => closeDialog());
     head.append(copy, close);
     const body = element("div", undefined, "member-dialog-body");
     body.append(...cardContent(state, person));
@@ -576,14 +761,21 @@
       if (!focusable.length) return;
       const first = focusable[0], last = focusable[focusable.length - 1];
       if (event.shiftKey && document.activeElement === first) {
-        event.preventDefault(); last.focus();
+        event.preventDefault(); last.focus({preventScroll: true});
       } else if (!event.shiftKey && document.activeElement === last) {
-        event.preventDefault(); first.focus();
+        event.preventDefault(); first.focus({preventScroll: true});
       }
     });
-    mountAnimatedOverlay(current.panel, host);
-    window.lucide?.createIcons();
-    close.focus?.();
+    const onViewportChange = () => positionMemberDialog(host, panel);
+    document.addEventListener?.("companion-viewport-change", onViewportChange);
+    host._cleanupViewport = () => document.removeEventListener?.("companion-viewport-change", onViewportChange);
+    activeCardHost = host;
+    positionMemberDialog(host, panel);
+    mountAnimatedOverlay(document.body || current.panel, host);
+    window.requestAnimationFrame?.(() => positionMemberDialog(host, panel));
+    window.AstrBotPluginPage?.requestHostViewport?.();
+    hydrateMemberIcons(host);
+    close.focus?.({preventScroll: true});
   }
   function cardContent(state, person) {
     const memory = block("互动记忆", personaLabel(person));
@@ -602,7 +794,12 @@
       resetToRoleButton(state, "person", "acquaintance_card_chars"));
     if (state.sectionErrors.person_learning) usage.body.append(retry(state, person, sectionErrorText(state, "person_learning")));
     else usage.body.append(field(state, "person_learning", "acquaintance_learning_enabled", "持续更新熟人卡"),
-      overrideStatus(state, "person_learning", "acquaintance_learning_enabled"));
+      overrideStatus(state, "person_learning", "acquaintance_learning_enabled"),
+      field(state, "person_learning", "group_public_profile", "允许在群内使用的关系、称呼和相处方式",
+        {rows: 2, suffix: "最多 160 字", placeholder: "例如：搭档，叫小舟，语气轻松。仅填可以公开的内容。"}),
+      field(state, "person_learning", "group_recall_notes", "本人询问时可在群内公开的私聊摘要",
+        {rows: 3, suffix: "每行一个主题，合计 1200 字", placeholder: "旅行计划：周六去公园。\n本人可问「你还记得我私聊里说的旅行计划吗？」"}),
+      element("p", "需在群聊回复的内容护栏中开启相应选项。仅对本账号和本角色生效。", "muted"));
     const updated = block("最近互动", "");
     updated.body.append(facts([["最近往来", shortTime(person.total?.last_seen)],
       ["首次往来", shortTime(person.total?.first_seen)],
@@ -641,21 +838,13 @@
       ["关系", profile.role_relation || "未设置"],
       ["称呼", profile.default_nickname || "未设置"],
     ], state.authorization?.identity_tier || person.identity_tier));
-    const factsBlock = block("关系设定", "");
-    if (core) {
-      factsBlock.body.append(facts([
-        ["对用户的称呼", profile.default_nickname], ["关系定位", profile.role_relation],
-        ["性别", profile.user_gender], ["生日/纪念日", profile.user_birthday],
-        ["职业", profile.user_occupation], ["相处方式", profile.interaction], ["其他补充", profile.extra],
-      ]));
-    } else {
-      const naming = element("div", undefined, "member-fields");
-      for (const name of ["default_nickname", "role_relation", "user_gender", "user_birthday", "user_occupation"])
-        naming.append(field(state, "profile", name, fieldLabels[name]));
-      factsBlock.body.append(naming,
-        field(state, "profile", "interaction", fieldLabels.interaction, {rows: 4}),
-        field(state, "profile", "extra", fieldLabels.extra, {rows: 3}));
-    }
+    const factsBlock = block("关系设定", core ? "选择同一 Bot、角色和私聊用户时，此处与陪伴小屋「与我的关系」共享资料。" : "");
+    const naming = element("div", undefined, "member-fields");
+    for (const name of ["default_nickname", "role_relation", "user_gender", "user_birthday", "user_occupation"])
+      naming.append(field(state, "profile", name, fieldLabels[name]));
+    factsBlock.body.append(naming,
+      field(state, "profile", "interaction", fieldLabels.interaction, {rows: 4}),
+      field(state, "profile", "extra", fieldLabels.extra, {rows: 3}));
     pane.append(factsBlock.root);
     return pane;
   }
@@ -829,8 +1018,7 @@
       const advanced = items.filter(item => !permissionLabels[item.capability]);
       if (advanced.length) {
         const advancedBlock = block("其他能力授权", advanced.length + " 项 · 由运行实例统一签发");
-        const details = element("details", undefined, "member-advanced-authority");
-        details.open = false;
+        const details = bindDisclosure(state, element("details", undefined, "member-advanced-authority"), "advanced-authority");
         details.append(element("summary", "展开查看全部"),
           element("p", "这里显示运行实例和拓展能力的统一授权。上方列出的窗口权限可按当前 Bot、账号、角色和成员单独配置；其他能力请使用对应入口。", "member-authority-note"));
         for (const item of advanced) details.append(advancedAuthorityRow(item));
@@ -851,6 +1039,18 @@
       ["每日实际联系上限", contact.max_contacts_24h != null ? contact.max_contacts_24h + " 条" : "跟随全局"],
       ["最小间隔", contact.interval_seconds != null ? Math.round(contact.interval_seconds / 60) + " 分钟" : "跟随全局"],
     ]));
+    const agreement = state.sections?.contact?.contact_agreement;
+    if (agreement) {
+      const section = element("section", undefined, "member-schedule-diagnostic");
+      const condition = agreement.mode === "until_message" ? "等对方下次发消息"
+        : "暂停至 " + diagnosticTime(agreement.until);
+      const resume = element("button", "解除约定", "secondary");
+      resume.type = "button";
+      resume.disabled = state.busy || state.loading || Boolean(state.pendingSave);
+      resume.addEventListener("click", () => resumeContact(activePerson(), state, agreement.revision));
+      section.append(element("h4", "本次私聊的暂停约定"), element("p", condition), resume);
+      pane.append(section);
+    }
     pane.append(contactScheduleDiagnostic(state));
     const switchesBlock = block("主动联系", "仅此用户");
     const switches = element("div", undefined, "member-switches");
@@ -884,13 +1084,13 @@
       "关闭单项会跳过这类联系；权重只影响多个合适候选之间的选择，暂缓只作用于该类。",
       "member-block-note"));
     for (const [title, purposes] of contactPurposeGroups) {
-      const category = element("details", undefined, "member-contact-purpose-category");
+      const category = bindDisclosure(state, element("details", undefined, "member-contact-purpose-category"), "purpose-cat:" + title);
       category.append(element("summary", `${title} · ${purposes.length} 类`));
       const rows = element("div", undefined, "member-contact-purpose-list");
       for (const [name, label] of purposes) {
         const row = element("div", undefined, "member-contact-purpose-row");
         row.append(contactFieldBlock(state, name + ".enabled", label, {switchField: true}));
-        const tuning = element("details", undefined, "member-contact-purpose-tuning");
+        const tuning = bindDisclosure(state, element("details", undefined, "member-contact-purpose-tuning"), "purpose-tuning:" + name);
         tuning.append(element("summary", "细调"));
         const fields = element("div", undefined, "member-contact-purpose-tuning-fields");
         fields.append(contactFieldBlock(state, name + ".weight", "相对权重"));
@@ -947,6 +1147,11 @@
     quiet_hours: ["当前处于免打扰时段", "等待免打扰结束，或核对时区与起止时间。"],
     contact_conditions_blocked: ["当前联系条件未满足", "核对联系总开关、目的开关、暂停和免打扰设置。"],
     idle_period_not_elapsed: ["仍在对话后的静默等待期", "等待静默时长结束；诊断中会显示预计时间。"],
+    cross_platform_chat_active: ["同一人在另一平台刚聊过，跨平台防打扰中", "另一平台活跃静默期结束后会自动恢复；诊断中会显示预计恢复时间。"],
+    cross_platform_contact_in_flight: ["同一人在另一平台已有主动联系正在处理", "等待另一平台处理完成后重新评估。"],
+    linked_group_delegated: ["已交由关联组主账号统筹主动联系", "在「关联用户 → 主动联系渠道」查看或调整渠道策略。"],
+    linked_group_foreground_busy: ["关联账号正在前台对话中", "等待当前对话完成后自动恢复评估。"],
+    linked_group_contact_in_flight: ["关联账号已有主动联系正在处理", "等待当前主动联系完成后自动恢复评估。"],
     calendar_source_pending: ["日历契机仍在准备", "检查日历来源状态，来源完成后调度会继续。"],
     activity_source_pending: ["生活事件仍在准备", "检查角色生活状态和事件来源。"],
     journal_source_pending: ["日记契机仍在准备", "检查角色日记与生活工作区。"],
@@ -985,6 +1190,26 @@
     return Number.isNaN(date.getTime()) ? "时间无法解析" : new Intl.DateTimeFormat("zh-CN", {
       month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit",
     }).format(date);
+  }
+  async function resumeContact(person, state, revision) {
+    if (state.busy || state.loading || state.pendingSave) return;
+    const services = current.services;
+    state.busy = true;
+    redraw(state);
+    try {
+      const result = unwrap(await services.bridge.apiPost(ROOT + "/settings", {
+        subject_id: person.subject_id, route: routeOf(person), operation_key: operation(),
+        sections: {contact: {resume_agreement: revision}},
+      }, {timeoutMs: MEMBER_SETTINGS_TIMEOUT_MS}));
+      adoptSettings(state, result, true);
+      notify(state, "已解除本次暂停约定。后续联系按现有设置安排。");
+    } catch (error) {
+      await load(person);
+      notify(state, errorText(error, "解除结果待核对，请查看最新的暂停约定。"), true);
+    } finally {
+      state.busy = false;
+      redraw(state);
+    }
   }
   function contactScheduleDiagnostic(state) {
     const section = element("section", undefined, "member-schedule-diagnostic");
@@ -1121,6 +1346,9 @@
         [item.id, [item.id, item.model, item.voice].filter(Boolean).join(" · ")])),
     } : null;
     wrapper.append(field(state, "reply", name, label, {rows, choices: providerChoices}));
+    if (replyHelps[name]) {
+      wrapper.append(element("small", replyHelps[name], "detail-subtitle member-reply-hint"));
+    }
     const source = element("small", provenance.explicit ? "此用户覆盖" : "跟随角色默认", "member-reply-source");
     wrapper.append(source);
     if (provenance.explicit) {
@@ -1349,13 +1577,32 @@
       const routing = element("fieldset", undefined, "member-link-section"); routing.disabled = links.busy || Boolean(links.pending);
       routing.append(element("legend", "主动联系渠道"));
       const mode = element("select"); mode.setAttribute("aria-label", "主动联系渠道策略");
-      for (const [value, label] of [["off", "不共享渠道（各自联系）"], ["specified", "优先指定账号，不可用时回退"], ["random", "每次随机选择可用账号"]]) {
+      for (const [value, label] of [
+        ["off", "不共享渠道（各自联系）"],
+        ["last_active", "优先最近活跃账号，不可用时回退（推荐）"],
+        ["specified", "优先指定账号，不可用时回退"],
+        ["random", "每次随机选择可用账号"],
+      ]) {
         const option = element("option", label); option.value = value; mode.append(option);
       }
       mode.value = links.proactiveMode; mode.addEventListener("change", () => {links.proactiveMode = mode.value; redraw(state);});
       const modeLabel = element("label", undefined, "member-field member-link-select");
       modeLabel.append(element("span", "渠道策略", "member-field-caption"), mode);
       routing.append(modeLabel);
+      if (links.proactiveMode === "last_active") {
+        const fallback = element("select"); fallback.setAttribute("aria-label", "无近期活跃记录时的兜底账号");
+        const blank = element("option", "自动按账号顺序兜底（可选）"); blank.value = ""; fallback.append(blank);
+        for (const candidate of data.candidates || []) if (links.selected.has(candidateKey(candidate))) {
+          const option = element("option", candidate.label); option.value = candidateKey(candidate); fallback.append(option);
+        }
+        fallback.value = links.preferredKey; fallback.addEventListener("change", () => {links.preferredKey = fallback.value;});
+        const fallbackLabel = element("label", undefined, "member-field member-link-select");
+        fallbackLabel.append(element("span", "无近期记录时的兜底账号（可选）", "member-field-caption"), fallback);
+        routing.append(fallbackLabel);
+        routing.append(element("p",
+          "按最近实际聊天活跃时间自动优先选择渠道（例如刚在 QQ 聊过就优先走 QQ，平时在微信、Telegram 或 Discord 聊就优先走对应渠道），不可用时安全回退；若任一关联账号刚收到新消息会立即中止投递，不会误发到另一平台。",
+          "member-block-note"));
+      }
       if (links.proactiveMode === "specified") {
         const preferred = element("select"); preferred.setAttribute("aria-label", "主动联系优先账号");
         const blank = element("option", "请选择优先账号"); blank.value = ""; preferred.append(blank);
@@ -1392,7 +1639,7 @@
         routing.append(weightFields, element("p",
           "权重为 0–1000 的整数，默认 1，至少一个账号大于 0；0 表示不参与随机选择或回退。比如 3 和 1 约为 75% 和 25%。参考占比假设全部账号可用，实际按可用账号重新计算；不会绕过禁用、免打扰或权限限制。", "member-block-note"));
       }
-      routing.append(element("p", "只影响主动联系。确认未发送才可回退；超时、已受理或结果不明不会跨平台重发。分段消息一旦发送即固定同一账号。发送前全部不可用时沿用原任务的限次重试与截止时间；已进入发送且均确认未发出的，保留原投递失败状态。", "member-block-note"));
+      routing.append(element("p", "即使选择「不共享渠道（各自联系）」，已关联账号之间的跨平台活跃防打扰仍默认生效（可在「主动与联系 → 跨平台活跃防打扰」调整范围与静默时长）。渠道策略只影响主动联系：确认未发送才可回退，超时、已受理或结果不明不会跨平台重发，任一端有新消息时立即中止整组投递；分段消息一旦发送即固定同一账号。", "member-block-note"));
       box.append(routing);
     }
     async function confirmChange(title, message, confirmText) {
@@ -1463,8 +1710,10 @@
             if (links.proactiveMode === "specified" && !preferred) {
               links.error = "请选择一个已关联账号作为主动联系优先账号。"; redraw(state); return;
             }
-            extras.proactive = {mode: links.proactiveMode, preferred: links.proactiveMode === "specified"
-              ? {subject_id: preferred.subject_id, ...preferred.route, native_account_id: preferred.native_account_id} : null};
+            const preferredMember = (links.proactiveMode === "specified" || links.proactiveMode === "last_active") && preferred
+              ? {subject_id: preferred.subject_id, ...preferred.route, native_account_id: preferred.native_account_id}
+              : null;
+            extras.proactive = {mode: links.proactiveMode, preferred: preferredMember};
             if (links.proactiveMode === "random") {
               const selected = (data.candidates || []).filter(item => links.selected.has(candidateKey(item)));
               const weights = selected.map(item => ({member: {subject_id: item.subject_id, ...item.route,
@@ -1558,6 +1807,7 @@
     const {panel, services} = current;
     const person = activePerson();
     const state = stateFor(person);
+    if (!current.card) closeDialog({restoreFocus: false, immediate: true});
     panel.replaceChildren();
     const tier = state.authorization?.identity_tier || person.identity_tier || "standard";
     const hero = element("section", undefined, "member-card");
@@ -1607,6 +1857,8 @@
         const value = event?.target?.value ?? selector.value;
         const next = routes.find(route => JSON.stringify(route) === value) || null;
         if (hasChanges() && !await beforeLeave()) { render(); return; }
+        current.card = false;
+        closeDialog({restoreFocus: false, immediate: true});
         current.route = next;
         render();
         if (next && matchesSelection(next)) void load(activePerson());
@@ -1725,14 +1977,14 @@
     }
     panel.append(body);
     if (canConfigure && (state.pendingSave || state.pane === "contact" || state.pane === "reply"
-        || state.pane === "relationship" && !isCore
+        || state.pane === "relationship"
         || [...state.dirty].some(token => token.startsWith("person.") || token.startsWith("person_learning.")))) {
       panel.append(savebar(state));
     }
     // 熟人卡弹窗在重绘后重建，保证里面的草稿与保存条跟着最新状态。
     if (current.card) openCard(state, person);
     reportDraft();
-    window.lucide?.createIcons();
+    { const _n = [...(panel?.querySelectorAll?.("[data-lucide]:not(svg)") || [])]; if (_n.length) window.lucide?.createIcons({ nodes: _n, root: { querySelectorAll: s => (s === "[data-lucide]" ? _n : []) }, attrs: { "aria-hidden": "true" } }); }
   }
   async function saveSettings(person, state) {
     if (state.busy || !state.dirty.size) return;
@@ -1890,6 +2142,7 @@
     state.busy = false; redraw(state);
   }
   function mount(panel, person, services) {
+    closeDialog({restoreFocus: false, immediate: true});
     const previousPane = current ? stateFor(activePerson()).pane : null;
     const routes = routeEntries(person);
     const previousRoute = current && keyOf(current.person) === keyOf(person) ? current.route : null;
@@ -1959,7 +2212,10 @@
       const panel = element("article", undefined, "member-dialog member-leave-dialog");
       panel.append(element("h3", "有未保存的修改"), element("p", `${personaLabel(person)} · ${nameOf(person)}`));
       const actions = element("footer", undefined, "member-card-actions");
+      const onViewportChange = () => positionMemberDialog(host, panel);
+      document.addEventListener?.("companion-viewport-change", onViewportChange);
       const finish = value => {
+        document.removeEventListener?.("companion-viewport-change", onViewportChange);
         dismissAnimatedOverlay(host, {
           onDone: () => { leavePromise = null; resolve(value); },
         });
@@ -1982,9 +2238,14 @@
           else if (!event.shiftKey && document.activeElement === save) { event.preventDefault(); cancel.focus(); }
         }
       });
-      actions.append(cancel, discard, save); panel.append(actions); host.append(panel); mountAnimatedOverlay(document.body, host); cancel.focus();
+      actions.append(cancel, discard, save); panel.append(actions); host.append(panel);
+      positionMemberDialog(host, panel);
+      mountAnimatedOverlay(document.body, host);
+      window.requestAnimationFrame?.(() => positionMemberDialog(host, panel));
+      window.AstrBotPluginPage?.requestHostViewport?.();
+      cancel.focus({preventScroll: true});
     });
     return leavePromise;
   }
-  window.CompanionPrivateMembers = {mount, refresh, keyOf, selectPane, hasChanges, beforeLeave, saveDraft, discardDraft, reportDraft};
+  window.CompanionPrivateMembers = {mount, refresh, keyOf, selectPane, closeDialog, hasChanges, beforeLeave, saveDraft, discardDraft, reportDraft};
 })();

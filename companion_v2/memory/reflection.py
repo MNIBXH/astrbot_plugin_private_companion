@@ -23,7 +23,7 @@ from . import codec
 from .configuration import target_for
 from .models import AtomRef, owner_key, text, timestamp
 from .prompts import REFLECTION_INSTRUCTION
-from .reflection_output import REFLECTION_SCHEMA, proposal_for_repair
+from .reflection_output import GROUP_REFLECTION_SCHEMA, REFLECTION_SCHEMA, proposal_for_repair
 from . import reflection_recovery as recovery
 from .reflection_selection import ReflectionSelection
 from .reflection_jobs import describe_job
@@ -39,6 +39,9 @@ KIND = "memory.reflect"
 # same material and truncates again. Extraction must not inherit the reply cap.
 REFLECTION_MIN_OUTPUT_TOKENS = 8192
 MAX_AUTO_REPAIRS = 2
+REFLECTION_BUDGET_SECONDS = 180
+REFLECTION_MARGIN_SECONDS = 30
+REFLECTION_PROVIDER_TIMEOUT_SECONDS = REFLECTION_BUDGET_SECONDS - REFLECTION_MARGIN_SECONDS
 
 
 def reflection_output_tokens(configured):
@@ -50,9 +53,13 @@ def reflection_output_tokens(configured):
     return max(REFLECTION_MIN_OUTPUT_TOKENS, configured)
 
 
-def reflection_profile(provider, *, max_output_tokens=4096):
+def reflection_profile(provider, *, max_output_tokens=4096,
+                       timeout_seconds=REFLECTION_PROVIDER_TIMEOUT_SECONDS,
+                       reasoning_policy="off"):
     return ModelTaskProfile(KIND, Lane.BACKGROUND, provider,
-        "按原人格整理已授权资料，有来源地更新认识，允许不修改。", max_output_tokens=max_output_tokens)
+        "按原人格整理已授权资料，有来源地更新认识，允许不修改。",
+        max_output_tokens=max_output_tokens, timeout_seconds=timeout_seconds,
+        reasoning_policy=reasoning_policy)
 
 
 class MemoryReflection:
@@ -172,6 +179,10 @@ class MemoryReflection:
                         remaining.intersection_update(allowed)
                     manifest["repair_item_ids"] = sorted(remaining)
                     manifest["repair_material"]["allowed_item_ids"] = manifest["repair_item_ids"]
+                    if rejected:
+                        # Older repair results can still contain out-of-scope entries.
+                        manifest["repair_material"]["items"] = [
+                            item for item in rejected if item["item_id"] in remaining]
                     # Keep only pending decisions from this repair's input set.
                     pending_ids = {identifier[8:] for identifier in manifest["repair_item_ids"] if identifier.startswith("pending:")}
                     manifest["pending"] = [v for v in manifest["pending"] if v["operation_id"] in pending_ids]
@@ -213,11 +224,28 @@ class MemoryReflection:
             recovery.current_schedule(self, context, schedule)
         if self.memory.settings and manifest.get("settings_token") != self.memory.settings.read(context)[1]:
             raise TaskError("memory_settings_changed", "memory settings changed after the reflection was prepared")
-        for raw in manifest["evidence"]:
-            self.memory.writer.access.evidence(context, codec.evidence(raw), action="memory.reflect")
         receipts = json.loads(row["receipts_json"])
         if self._sequence(context) != receipts["sequence"]:
             raise TaskError("memory_reflection_stale", "new memory changes require a fresh reflection before applying old analysis")
+        batch_persisted = (
+            row["state"] == "modelled"
+            and any(isinstance(item, dict) and item.get("state") == "persisted"
+                    for item in receipts.get("items", {}).values())
+        )
+        for raw in manifest["evidence"]:
+            evidence = codec.evidence(raw)
+            try:
+                self.memory.writer.access.evidence(context, evidence, action="memory.reflect")
+            except TaskError as error:
+                # A confirmed bot reply's historical memory_context may point to
+                # a fact revision that an earlier proposal in this very batch
+                # just corrected, retracted or superseded.  Each proposal still
+                # validates its own evidence strictly inside MemoryWriter.
+                if (batch_persisted
+                        and evidence.source.owner == "conversation.confirmed_reply"
+                        and error.code == "memory_revision_conflict"):
+                    continue
+                raise
         if row["state"] in ("prepared", "running", "received"):
             for ref in manifest["facts"]:
                 require(self.memory.writer.read(context, AtomRef(**ref)))
@@ -243,48 +271,63 @@ class MemoryReflection:
         return True
 
     async def run(self, context, batch_id):
+        from companion_v2.foundation.async_work import run_sqlite_work_shielded
         try:
             if self._closed or self.runner is None:
                 raise TaskError("memory_reflection_closed", "reflection is not available")
             if self._require_running:
                 self._require_running()
-            row = recovery.reconcile_prepared(self, context, batch_id)
-            if row["state"] == "selecting":
-                row = self.selection.advance(context, row)
+
+            def _prepare_or_submit_sync():
+                row = recovery.reconcile_prepared(self, context, batch_id)
                 if row["state"] == "selecting":
-                    return self.status(context, batch_id)
-            if row["state"] in ("received", "modelled"):
-                recovery.ensure_checkpoint_stopped(self, row)
-            if row["state"] in ("complete", "empty"):
-                recovery.finish_parent(self, context, batch_id)
-                return Outcome.success(self.status(context, batch_id).unwrap())
-            if row["state"] == "received":
-                recovery.consume(self, context, batch_id)
+                    row = self.selection.advance(context, row)
+                    if row["state"] == "selecting":
+                        return ("return", self.status(context, batch_id))
+                if row["state"] in ("received", "modelled"):
+                    recovery.ensure_checkpoint_stopped(self, row)
+                if row["state"] in ("complete", "empty"):
+                    recovery.finish_parent(self, context, batch_id)
+                    return ("return", Outcome.success(self.status(context, batch_id).unwrap()))
+                if row["state"] == "received":
+                    recovery.consume(self, context, batch_id)
+                    return ("after_run", None)
+                if row["state"] == "modelled":
+                    result = self.apply(context, batch_id)
+                    if not result.is_success:
+                        recovery.quarantine_stale(self, context, batch_id, result.failure.code)
+                        return ("return", result)
+                    return ("after_run", None)
+                if row["state"] == "running":
+                    return ("return", Outcome.failed("memory_reflection_uncertain",
+                                                     "the original model attempt must be reconciled; it is not replayed"))
+                if row["state"] in ("failed", "partial"):
+                    return ("continue_repair", None)
+                if KIND not in self.gateway.router.profiles:
+                    raise TaskError("model_task_unregistered", "host has not configured memory reflection")
+                timeout_seconds = self._task_timeout(context) if row["task_id"] is None else 0
+                with self.runtime.transaction() as connection:
+                    self._validate_inputs(context, row)
+                    tid = row["task_id"] or "memory-extract-task-" + digest(batch_id)
+                    connection.execute("UPDATE memory_reflections SET task_id = ? WHERE batch_id = ?", (tid, batch_id))
+                    now = self.tasks.now()
+                    if row["task_id"] is None:
+                        require(self.tasks.submit(TaskSpec(tid, context, KIND, batch_id, batch_id,
+                            now, now + timedelta(seconds=timeout_seconds))))
+                return ("submit", tid)
+
+            step, payload = await run_sqlite_work_shielded(_prepare_or_submit_sync)
+            if step == "return":
+                return payload
+            if step == "after_run":
                 return await self._after_run(context, batch_id)
-            if row["state"] == "modelled":
-                result = self.apply(context, batch_id)
-                if not result.is_success:
-                    recovery.quarantine_stale(self, context, batch_id, result.failure.code)
-                    return result
-                return await self._after_run(context, batch_id)
-            if row["state"] == "running":
-                return Outcome.failed("memory_reflection_uncertain", "the original model attempt must be reconciled; it is not replayed")
-            if row["state"] in ("failed", "partial"):
+            if step == "continue_repair":
                 continuation = await self._continue_repair(context, batch_id)
                 if continuation is not None:
-                    return self.status(context, batch_id) if continuation.is_success else continuation
+                    return await run_sqlite_work_shielded(self.status, context, batch_id) if continuation.is_success else continuation
                 return Outcome.failed("memory_reflection_failed", "the known failed attempt needs an explicit retry request")
-            if KIND not in self.gateway.router.profiles:
-                raise TaskError("model_task_unregistered", "host has not configured memory reflection")
-            timeout_seconds = self._task_timeout(context) if row["task_id"] is None else 0
-            with self.runtime.transaction() as connection:
-                self._validate_inputs(context, row)
-                task_id = row["task_id"] or "memory-extract-task-" + digest(batch_id)
-                connection.execute("UPDATE memory_reflections SET task_id = ? WHERE batch_id = ?", (task_id, batch_id))
-                now = self.tasks.now()
-                if row["task_id"] is None:
-                    require(self.tasks.submit(TaskSpec(task_id, context, KIND, batch_id, batch_id,
-                        now, now + timedelta(seconds=timeout_seconds))))
+
+            task_id = payload
             invocation = asyncio.current_task()
             self._invocations.add(invocation)
             try:
@@ -302,7 +345,7 @@ class MemoryReflection:
                                       "the reflection attempt was not admitted")
             return await self._after_run(context, batch_id)
         except TaskError as error:
-            recovery.quarantine_stale(self, context, batch_id, error.code)
+            await run_sqlite_work_shielded(recovery.quarantine_stale, self, context, batch_id, error.code)
             return Outcome.failed(error.code, str(error))
 
     def _request(self, context, row, manifest):
@@ -336,8 +379,9 @@ class MemoryReflection:
         with self.runtime.transaction() as connection:
             connection.execute("UPDATE memory_reflections SET manifest_json = ? WHERE batch_id = ?", (encode(manifest), batch_id))
         changes = require(self.memory.writer.changes(context, limit=100))
+        schema = GROUP_REFLECTION_SCHEMA if context.scope.kind is ScopeKind.GROUP else REFLECTION_SCHEMA
         materials.append(PromptMaterial("memory", "correction_receipts", encode_prompt(changes)))
-        materials.append(PromptMaterial("memory", "proposal_format", encode(REFLECTION_SCHEMA)))
+        materials.append(PromptMaterial("memory", "proposal_format", encode(schema)))
         materials.append(PromptMaterial("memory", "pending_proposals", encode_prompt(manifest.get("pending", []))))
         if context.scope.kind is ScopeKind.GROUP:
             # Safety hits are bounded evidence for review. They are never facts,
@@ -361,11 +405,16 @@ class MemoryReflection:
                     "direction": safety["direction"], "severity": safety["severity"],
                     "evidence": evidence, "occurred_at": safety["occurred_at"],
                     "review_state": safety["review_state"]})
+            manifest["safety_hit_ids"] = [hit["hit_id"] for hit in hits]
+            with self.runtime.transaction() as connection:
+                connection.execute("UPDATE memory_reflections SET manifest_json = ? WHERE batch_id = ?", (encode(manifest), batch_id))
             materials.append(PromptMaterial("group.member_safety", "daily_hits", encode({
                 "start": manifest["start"], "end": manifest["end"], "hits": hits,
                 "guidance": [
                     "These deterministic rule hits are evidence, not established facts.",
                     "Only produce a review suggestion when the evidence supports it and cite hit_id.",
+                    "If deterministic group joke_guard or tension signals were clearly triggered by game banter, joking or harmless context, you may optionally output top-level atmosphere_calibration={joke_guard_false_positive, tension_false_positive, reason}.",
+                    "For listed pending safety hits whose context clearly shows a false positive or confirmed review concern, you may optionally output top-level safety_hit_verdicts=[{hit_id, verdict: 'false_positive'|'confirmed', reason}].",
                     "Do not create a member profile or infer identity from a rule hit.",
                     "Do not mute, ban, change permissions, or take any other enforcement action.",
                     ADDRESSING_REFLECTION_INSTRUCTION,
@@ -399,67 +448,97 @@ class MemoryReflection:
         mode = self.memory.settings.read(context)[0]["memory.reflection_response_format"] if self.memory.settings else "text"
         return PromptRequest(event, manifest["role_instruction"], SealedForegroundContext(tuple(materials), (), ()),
                              REFLECTION_INSTRUCTION, context.role_binding, output_format="memory_reflection",
-                             response_format=mode, response_schema_json=encode(REFLECTION_SCHEMA))
+                             response_format=mode, response_schema_json=encode(schema))
 
     async def _generate(self, run):
+        from companion_v2.foundation.async_work import run_sqlite_work_shielded
         context, batch_id = run.task.spec.context, run.task.spec.request_ref
-        row = self._row(context, batch_id)
-        manifest = self._validate_inputs(context, row)
-        completion = None
-        try:
+
+        def _prepare_request_sync():
+            row = self._row(context, batch_id)
+            manifest = self._validate_inputs(context, row)
             with self.runtime.transaction() as connection:
-                request = self._request(context, row, manifest)
+                req = self._request(context, row, manifest)
                 connection.execute("UPDATE memory_reflections SET state = 'running' WHERE batch_id = ? AND state = 'prepared'", (batch_id,))
+            return req
+
+        completion = None
+        captured = False
+        try:
+            request = await run_sqlite_work_shielded(_prepare_request_sync)
             completion = await self.gateway.generate(run, request)
-            recovery.capture(self, run, completion)
-            recovery.consume(self, context, batch_id)
+
+            def _capture_and_consume_sync():
+                nonlocal captured
+                recovery.capture(self, run, completion)
+                captured = True
+                recovery.consume(self, context, batch_id)
+
+            await run_sqlite_work_shielded(_capture_and_consume_sync)
             return TaskResult("succeeded", effect="committed", result_ref=batch_id, receipt_ref=batch_id, operation_id=batch_id)
         except BaseException as error:
-            if completion is not None:
-                self.gateway.ledger.discard(completion.call_id)
-                # A captured return is recoverable without calling the model.
-                # An interrupted provider with no return remains unknown.
-                with self.runtime.transaction() as connection:
-                    connection.execute("UPDATE memory_reflections SET state = 'failed', updated_at = ? WHERE batch_id = ? AND state = 'running'",
-                                       (stamp(self.tasks.now()), batch_id))
-            elif isinstance(error, (Exception, asyncio.CancelledError)):
-                # A preparation failure or confirmed non-dispatch is known. A
-                # dispatched call without a return must keep its unknown state.
-                calls = self.runtime.read_all("SELECT state FROM model_calls WHERE task_id = ?", (run.task.task_id,))
-                if not calls or all(call["state"] in ("not_started", "discarded") for call in calls):
+            def _handle_failure_sync(caught_error: BaseException) -> None:
+                if completion is not None and not captured:
+                    self.gateway.ledger.discard(completion.call_id)
+                    # A captured return is recoverable without calling the model.
+                    # An interrupted provider with no return remains unknown.
                     with self.runtime.transaction() as connection:
-                        code = error.code if isinstance(error, TaskError) else "memory_request_preparation_failed"
-                        connection.execute("UPDATE memory_reflections SET state = 'failed', result_json = ?, updated_at = ? WHERE batch_id = ? AND state IN ('prepared', 'running')",
-                            (encode({"summary": None, "issues": [{"code": code, "path": "$"}]}), stamp(self.tasks.now()), batch_id))
+                        connection.execute("UPDATE memory_reflections SET state = 'failed', updated_at = ? WHERE batch_id = ? AND state = 'running'",
+                                           (stamp(self.tasks.now()), batch_id))
+                elif completion is None and isinstance(caught_error, (Exception, asyncio.CancelledError)):
+                    # A preparation failure or confirmed non-dispatch is known. A
+                    # dispatched call without a return must keep its unknown state.
+                    calls = self.runtime.read_all("SELECT state FROM model_calls WHERE task_id = ?", (run.task.task_id,))
+                    if not calls or all(call["state"] in ("not_started", "discarded") for call in calls):
+                        with self.runtime.transaction() as connection:
+                            code = caught_error.code if isinstance(caught_error, TaskError) else "memory_request_preparation_failed"
+                            connection.execute("UPDATE memory_reflections SET state = 'failed', result_json = ?, updated_at = ? WHERE batch_id = ? AND state IN ('prepared', 'running')",
+                                (encode({"summary": None, "issues": [{"code": code, "path": "$"}]}), stamp(self.tasks.now()), batch_id))
+
+            await run_sqlite_work_shielded(_handle_failure_sync, error)
             raise
 
     async def _after_run(self, context, batch_id):
-        row = recovery.reconcile_prepared(self, context, batch_id)
+        from companion_v2.foundation.async_work import run_sqlite_work_shielded
+        row = await run_sqlite_work_shielded(recovery.reconcile_prepared, self, context, batch_id)
         if row["state"] in ("failed", "partial"):
             continuation = await self._continue_repair(context, batch_id)
             if continuation is not None and not continuation.is_success:
                 return continuation
-        recovery.finish_parent(self, context, batch_id)
-        return self.status(context, batch_id)
+
+        def _finish_and_status_sync():
+            recovery.finish_parent(self, context, batch_id)
+            return self.status(context, batch_id)
+
+        return await run_sqlite_work_shielded(_finish_and_status_sync)
 
     async def _continue_repair(self, context, batch_id):
-        leaf_id = self._repair_chain(context, batch_id)[-1]
-        leaf = self._row(context, leaf_id)
-        if leaf["state"] == "running":
-            return Outcome.failed("memory_reflection_uncertain", "the linked model attempt still needs reconciliation")
-        if leaf["state"] in ("failed", "partial"):
-            depth = json.loads(leaf["manifest_json"]).get("repair_depth", 0)
-            if depth >= MAX_AUTO_REPAIRS or not recovery.repair_allowed(leaf):
-                return None
-            if self.memory.settings and not self.memory.settings.read(context)[0]["memory.reflection_auto_repair"]:
-                return None
-            prepared = self.retry(context, leaf_id, request_id="auto-repair:" + leaf_id)
-            if not prepared.is_success:
-                return prepared
-            leaf_id = prepared.unwrap()["batch_id"]
-        elif leaf["state"] not in ("selecting", "prepared", "received", "modelled", "complete", "empty"):
-            return None
-        return await self.run(context, leaf_id)
+        from companion_v2.foundation.async_work import run_sqlite_work_shielded
+
+        def _prepare_repair_sync():
+            leaf_id = self._repair_chain(context, batch_id)[-1]
+            leaf = self._row(context, leaf_id)
+            if leaf["state"] == "running":
+                return ("outcome", Outcome.failed("memory_reflection_uncertain",
+                                                  "the linked model attempt still needs reconciliation"))
+            if leaf["state"] in ("failed", "partial"):
+                depth = json.loads(leaf["manifest_json"]).get("repair_depth", 0)
+                if depth >= MAX_AUTO_REPAIRS or not recovery.repair_allowed(leaf):
+                    return ("outcome", None)
+                if self.memory.settings and not self.memory.settings.read(context)[0]["memory.reflection_auto_repair"]:
+                    return ("outcome", None)
+                prepared = self.retry(context, leaf_id, request_id="auto-repair:" + leaf_id)
+                if not prepared.is_success:
+                    return ("outcome", prepared)
+                leaf_id = prepared.unwrap()["batch_id"]
+            elif leaf["state"] not in ("selecting", "prepared", "received", "modelled", "complete", "empty"):
+                return ("outcome", None)
+            return ("run", leaf_id)
+
+        mode, payload = await run_sqlite_work_shielded(_prepare_repair_sync)
+        if mode == "outcome":
+            return payload
+        return await self.run(context, payload)
 
     @outcome
     def retry(self, context, batch_id, *, request_id):
@@ -523,6 +602,21 @@ class MemoryReflection:
                 receipts["sequence"] = self._sequence(context)
                 connection.execute("UPDATE memory_reflections SET receipts_json = ?, result_json = ? WHERE batch_id = ?",
                                    (encode(receipts), encode(output), batch_id))
+        for entry in output.get("skipped", []):
+            with self.runtime.transaction() as connection:
+                row = self._row(context, batch_id)
+                self._validate_inputs(context, row)
+                receipts = json.loads(row["receipts_json"])
+                if entry["item_id"] in receipts["items"]:
+                    continue
+                receipts["items"][entry["item_id"]] = {
+                    "state": "skipped",
+                    "reason": entry["reason"],
+                    "discourse_basis": entry.get("discourse_basis", ""),
+                    "confidence": entry.get("confidence"),
+                }
+                connection.execute("UPDATE memory_reflections SET receipts_json = ?, updated_at = ? WHERE batch_id = ?",
+                                   (encode(receipts), stamp(self.tasks.now()), batch_id))
         for entry in output["proposals"]:
             with self.runtime.transaction() as connection:
                 row = self._row(context, batch_id)
@@ -536,9 +630,13 @@ class MemoryReflection:
                         and proposal.operation == "correct"):
                     # The model naturally treats "this fact changed" as a correction
                     # even when its predicate/qualifiers differ from the target.  A
-                    # separate fact preserves the new information instead of burning
-                    # the whole item on a wording mismatch.
-                    fallback = replace(proposal, operation="add", target=None)
+                    # separate fact preserves the new information and supersedes the
+                    # mismatched old target atomically so contradictory facts do not coexist.
+                    fallback_supersedes = proposal.supersedes_targets
+                    if proposal.target is not None and proposal.target not in fallback_supersedes:
+                        fallback_supersedes = (proposal.target, *fallback_supersedes)
+                    fallback = replace(proposal, operation="add", target=None,
+                                       supersedes_targets=fallback_supersedes)
                     retry = self.memory.writer.submit(context, fallback,
                         operation_key=batch_id + ":" + entry["item_id"] + ":add")
                     if retry.is_success:
@@ -575,6 +673,57 @@ class MemoryReflection:
                 receipts["sequence"] = self._sequence(context)
                 connection.execute("UPDATE memory_reflections SET receipts_json = ?, result_json = ?, updated_at = ? WHERE batch_id = ?",
                                    (encode(receipts), encode(output), stamp(self.tasks.now()), batch_id))
+        if context.scope.kind is ScopeKind.GROUP and (
+                output.get("atmosphere_calibration") or output.get("safety_hit_verdicts")):
+            with self.runtime.transaction() as connection:
+                row = self._row(context, batch_id)
+                self._validate_inputs(context, row)
+                receipts = json.loads(row["receipts_json"])
+                group_owner = group_memory_owner_key(context)
+                now = self.tasks.now()
+                calibration = output.get("atmosphere_calibration")
+                if isinstance(calibration, dict) and "group:atmosphere_calibration" not in receipts["items"]:
+                    from companion_v2.conversation.group_observation import GroupPresenceStore, calibrate_atmosphere
+                    changes = calibrate_atmosphere(
+                        GroupPresenceStore(self.runtime), connection, group_owner,
+                        joke_guard_false_positive=calibration.get("joke_guard_false_positive") is True,
+                        tension_false_positive=calibration.get("tension_false_positive") is True,
+                        reason=calibration.get("reason", ""), at=now,
+                    )
+                    receipts["items"]["group:atmosphere_calibration"] = {
+                        "state": "applied" if changes else "no_op",
+                        "changes": changes,
+                        "permissions_changed": False,
+                    }
+                for item in output.get("safety_hit_verdicts") or ():
+                    hit_id = item.get("hit_id")
+                    verdict = item.get("verdict")
+                    receipt_key = "group:safety_hit:" + str(hit_id)
+                    if not hit_id or receipt_key in receipts["items"]:
+                        continue
+                    next_state = "dismissed" if verdict == "false_positive" else "reviewed"
+                    review_doc = {
+                        "source": "group_reflection",
+                        "batch_id": batch_id,
+                        "verdict": verdict,
+                        "review_state": next_state,
+                        "reason": str(item.get("reason") or "")[:240],
+                        "reviewed_at": stamp(now),
+                        "permissions_changed": False,
+                    }
+                    cursor = connection.execute(
+                        """UPDATE group_member_safety_hits
+                           SET review_state = ?, review_json = ?
+                           WHERE owner_key = ? AND hit_id = ? AND review_state = 'pending'""",
+                        (next_state, encode(review_doc), group_owner, hit_id),
+                    )
+                    receipts["items"][receipt_key] = {
+                        "state": "applied" if cursor.rowcount else "skipped",
+                        "review_state": next_state,
+                        "permissions_changed": False,
+                    }
+                connection.execute("UPDATE memory_reflections SET receipts_json = ?, updated_at = ? WHERE batch_id = ?",
+                                   (encode(receipts), stamp(now), batch_id))
         with self.runtime.transaction() as connection:
             self._validate_inputs(context, self._row(context, batch_id))
             self.memory.writer._complete(batch_id)
@@ -608,6 +757,9 @@ class MemoryReflection:
         manifest = json.loads(row["manifest_json"])
         # Metadata/receipts survive withdrawal. The human summary is shown only
         # while all of its original inputs remain readable.
+        result = json.loads(row["result_json"] or "{}")
+        if not isinstance(result, dict):
+            result = {}
         summary = None
         try:
             for raw in manifest["evidence"]:
@@ -625,11 +777,9 @@ class MemoryReflection:
                         raise TaskError("memory_forgotten", "the reflection depended on forgotten memory")
                     for evidence in saved.get("proposal", {}).get("evidence", []):
                         access.evidence(context, codec.evidence(evidence))
-            if row["result_json"]:
-                summary = json.loads(row["result_json"])["summary"]
+            summary = result.get("summary")
         except TaskError:
             pass
-        result = json.loads(row["result_json"] or "{}")
         receipts = json.loads(row["receipts_json"])
         job = self.runtime.read_one("SELECT * FROM memory_reflection_jobs WHERE batch_id = ? ORDER BY created_at DESC, job_id DESC LIMIT 1",
                                     (batch_id,))
@@ -638,7 +788,7 @@ class MemoryReflection:
                     "modelled": "待写入", "failed": "整理失败，待处理", "partial": "部分已保存，仍有待处理项",
                     "abandoned": "本次整理已放弃",
                     "complete": "整理完成", "empty": "本批次无可整理材料"}.get(row["state"], "待核对"),
-                "receipts": json.loads(row["receipts_json"])["items"], "remaining_sources": manifest["remaining_sources"],
+                "receipts": receipts["items"], "remaining_sources": manifest["remaining_sources"],
                 "coverage": manifest["coverage"], "unavailable_sources": manifest["unavailable_sources"],
                 "deferred_sources": manifest.get("deferred_sources", 0),
                 "continuation_needed": self.selection.continuation_needed(context, manifest),

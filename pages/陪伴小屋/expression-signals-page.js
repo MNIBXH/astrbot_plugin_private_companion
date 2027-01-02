@@ -21,6 +21,9 @@ window.CompanionExpressionSignalsPage = (() => {
   const FILTERS = [
     ["all", "全部"], ...Object.entries(DIMENSION),
   ];
+  const RETIRE_REASONS = {
+    capacity_auto_evict: "规则库达上限时按低频低分软归档，点击「恢复启用」可随时找回。",
+  };
   const ERRORS = {
     bridge_unavailable: "页面连接暂不可用，请重新读取。",
     bridge_timeout: "页面连接超时，请重新读取。",
@@ -298,6 +301,8 @@ window.CompanionExpressionSignalsPage = (() => {
         if (!id || seen.has(id)) return false;
         seen.add(id); return true;
       }).sort((left, right) => {
+      const pinDiff = Number(Boolean(right.pinned)) - Number(Boolean(left.pinned));
+      if (pinDiff) return pinDiff;
       const a = Date.parse(left.decided_at || left.created_at || "") || 0;
       const b = Date.parse(right.decided_at || right.created_at || "") || 0;
       return b - a || String(right.signal_id).localeCompare(String(left.signal_id));
@@ -597,9 +602,18 @@ window.CompanionExpressionSignalsPage = (() => {
     }
     return `<div class="lh-signal-applicability" aria-label="适用条件"><span class="lh-signal-applicability-label">适用条件</span>${conditions.map(([label, value]) => `<span class="lh-signal-condition"><b>${e(label)}</b>${e(value)}</span>`).join("")}</div>`;
   }
+  function autoRetireNote(item) {
+    if (item.state !== "retired" || item.auto_retired !== true) return "";
+    const code = errorCode(item.retire_reason);
+    const text = RETIRE_REASONS[code] || "规则库达上限时按低频低分软归档，点击「恢复启用」可随时找回。";
+    return `<p class="lh-signal-archive-note" data-signal-auto-retire-note><i data-lucide="archive"></i><span>${e(text)}</span></p>`;
+  }
   function renderItem(item) {
     const adopted = item.state === "adopted";
     const pending = item.state === "pending";
+    const retired = item.state === "retired";
+    const pinned = adopted && item.pinned === true;
+    const autoRetired = retired && item.auto_retired === true;
     const rotated = item.unavailable_reason === "expression_rule_window_rotated";
     const unavailable = !!item.unavailable_reason && !rotated;
     const actions = Array.isArray(item.actions) ? item.actions : [];
@@ -607,8 +621,9 @@ window.CompanionExpressionSignalsPage = (() => {
     const blockedNote = blocked
       ? `<p class="lh-signal-unavailable">${actions.includes("retire") ? "这条规则在当前会话不会注入；可停用。" : "这条规则在当前会话不会注入。"}</p>`
       : "";
+    const confirmText = pinned ? "这条规则已置顶锁定，确定要停用吗？" : "停用这条规则？";
     const confirm = confirming === item._key ? `<div class="lh-signal-confirm" role="alertdialog">
-      <span>停用这条规则？</span><button type="button" data-signal-confirm="yes" data-id="${e(item._key)}">确认</button>
+      <span>${confirmText}</span><button type="button" data-signal-confirm="yes" data-id="${e(item._key)}">确认</button>
       <button type="button" data-signal-confirm="no">取消</button></div>` : "";
     const form = item.expression;
     const title = form?.pattern || item.proposal || item.observation || (unavailable ? "依据已失效" : "表达规则");
@@ -617,28 +632,41 @@ window.CompanionExpressionSignalsPage = (() => {
     const exportChoice = adopted && !rotated ? `<label class="lh-signal-export-choice"><input type="checkbox" data-signal-export="${e(item._key)}"${selectedExportIds.has(item._key) ? " checked" : ""} ${transferBusy ? "disabled" : ""}><span>导出</span></label>` : "";
     const source = item.source_kind === "legacy_expression" ? "学习记录" : item.source_kind === "shared_pack" ? "分享包"
       : item.source_kind === "conversation_input" ? "对话表达" : "角色表达";
+    const canPin = adopted && !rotated && !unavailable && !pinned && actions.includes("pin");
+    const canUnpin = adopted && pinned && actions.includes("unpin");
+    const pinAction = canUnpin
+      ? `<button type="button" class="lh-command is-pin is-pinned" data-signal-action="unpin" data-id="${e(item._key)}" aria-pressed="true" ${busy ? "disabled" : ""}><i data-lucide="pin-off"></i><span>取消置顶</span></button>`
+      : canPin
+        ? `<button type="button" class="lh-command is-pin" data-signal-action="pin" data-id="${e(item._key)}" aria-pressed="false" ${busy ? "disabled" : ""}><i data-lucide="pin"></i><span>置顶</span></button>`
+        : "";
+    const pinBadge = pinned
+      ? `<span class="lh-signal-pin-badge" data-signal-pinned="true"><i data-lucide="pin"></i>已置顶 · 免自动淘汰</span>`
+      : "";
+    const archiveBadge = autoRetired
+      ? `<span class="lh-signal-archive-badge" data-signal-auto-retired="true"><i data-lucide="archive"></i>自动择优归档</span>`
+      : "";
     const action = pending
       ? `${actions.includes("adopt") ? `<button type="button" class="lh-command is-primary" data-signal-action="adopt" data-id="${e(item._key)}" ${busy ? "disabled" : ""}>采纳</button>` : ""}${actions.includes("reject") ? `<button type="button" class="lh-command" data-signal-action="reject" data-id="${e(item._key)}" ${busy ? "disabled" : ""}>拒绝</button>` : ""}`
       : adopted && actions.includes("retire")
       ? `<button type="button" class="lh-command" data-signal-action="retire" data-id="${e(item._key)}" ${busy ? "disabled" : ""}>停用</button>`
       : !adopted && actions.includes("restore")
-        ? `<button type="button" class="lh-command is-primary" data-signal-action="restore" data-id="${e(item._key)}" ${busy ? "disabled" : ""}>恢复启用</button>` : actions.includes("reconsider")
+        ? `<button type="button" class="lh-command is-primary" data-signal-action="restore" data-id="${e(item._key)}" ${busy ? "disabled" : ""}><i data-lucide="rotate-ccw"></i><span>恢复启用</span></button>` : actions.includes("reconsider")
           ? `<button type="button" class="lh-command" data-signal-action="reconsider" data-id="${e(item._key)}" ${busy ? "disabled" : ""}>重新审阅</button>` : "";
     const positive = Number.isInteger(item.positive_feedback) ? item.positive_feedback : 0;
     const negative = Number.isInteger(item.negative_feedback) ? item.negative_feedback : 0;
     const feedback = positive || negative ? `<p class="lh-signal-feedback">明确反馈 · 认可 ${positive} / 不喜欢 ${negative}</p>` : "";
-    return `<article class="lh-signal-card ${pending ? "is-pending" : adopted ? "is-adopted" : "is-retired"}${unavailable ? " is-unavailable" : ""}">
+    return `<article class="lh-signal-card ${pending ? "is-pending" : adopted ? "is-adopted" : "is-retired"}${pinned ? " is-pinned" : ""}${autoRetired ? " is-auto-retired" : ""}${unavailable ? " is-unavailable" : ""}">
       <header class="lh-signal-card-head"><div class="lh-signal-card-meta"><span class="lh-signal-dimension">${e(DIMENSION[item.dimension] || item.dimension || "表达规则")}</span>
         <span class="lh-signal-source">${source}</span><span class="lh-signal-scope">记录来源 · ${e(sourceLabel(item._source))}</span>
-        <span class="lh-signal-state">${e(stateText)}${rotated ? " · 仅原会话窗口" : ""}</span><span class="lh-signal-kind is-${kindOf(item)}">${kindOf(item) === "grammar" ? "语法句式" : "情境表达"}</span></div><div class="lh-signal-card-tools">${exportChoice}<span class="lh-signal-uses">${e(item.injections || 0)} 次注入</span></div></header>
+        <span class="lh-signal-state">${e(stateText)}${rotated ? " · 仅原会话窗口" : ""}</span><span class="lh-signal-kind is-${kindOf(item)}">${kindOf(item) === "grammar" ? "语法句式" : "情境表达"}</span>${pinBadge}${archiveBadge}</div><div class="lh-signal-card-tools">${exportChoice}<span class="lh-signal-uses">${e(item.injections || 0)} 次注入</span></div></header>
       <h3>${e(title)}</h3>${body ? `<p class="lh-signal-observation">${e(body)}</p>` : ""}
       ${form ? `<dl class="lh-signal-usage"><dt>怎么用</dt><dd>${e(item.proposal)}</dd>${form.avoid ? `<dt>何时不用</dt><dd>${e(form.avoid)}</dd>` : ""}</dl>` : ""}
       ${renderApplicability(item.applicability)}
       ${item.source_kind === "shared_pack" ? `<p class="lh-signal-import-origin">分享包 · ${e(item.source_title || "导入规则")}</p>` : ""}
       ${feedback}
-      ${rotated ? `<p class="lh-signal-unavailable">${e(rotatedNote(item))}</p>` : unavailable ? `<p class="lh-signal-unavailable">${e(unavailableNote(item))}</p>` : `${blockedNote}${renderEvidence(item)}${renderResetNote(item)}`}
+      ${rotated ? `<p class="lh-signal-unavailable">${e(rotatedNote(item))}</p>` : unavailable ? `<p class="lh-signal-unavailable">${e(unavailableNote(item))}</p>` : `${blockedNote}${autoRetireNote(item)}${renderEvidence(item)}${renderResetNote(item)}`}
       <footer class="lh-signal-card-foot"><div><span>${item.last_injected_at ? `最近注入 ${e(formatTime(item.last_injected_at))}` : "尚未注入"}</span>
-        ${item.decided_at ? `<span>决定于 ${e(formatTime(item.decided_at))}</span>` : ""}</div><div class="lh-signal-actions">${item.can_revise ? `<button type="button" class="lh-command" data-signal-edit="${e(item._key)}">编辑</button>` : ""}${action}</div></footer>${confirm}</article>`;
+        ${item.decided_at ? `<span>决定于 ${e(formatTime(item.decided_at))}</span>` : ""}</div><div class="lh-signal-actions">${pinAction}${item.can_revise ? `<button type="button" class="lh-command" data-signal-edit="${e(item._key)}">编辑</button>` : ""}${action}</div></footer>${confirm}</article>`;
   }
   function renderEditor() {
     if (!editor) return "";
@@ -650,7 +678,7 @@ window.CompanionExpressionSignalsPage = (() => {
       <label><span>表达维度</span><select data-rule-field="dimension">${Object.entries(DIMENSION).map(([key,label])=>`<option value="${key}" ${key===draft.dimension?"selected":""}>${label}</option>`).join("")}</select></label>
       ${field("situation","适用情境",draft.expression.situation,240)}${field("pattern","具体说法或句式",draft.expression.pattern,500)}
       ${field("proposal","使用方式",draft.proposal,1200)}${field("avoid","何时不用",draft.expression.avoid,400)}</div>
-      <details><summary>适用范围</summary><div class="lh-rule-editor-conditions">${choices("channels","使用频道",draft.applicability.channels,CHANNEL)}${choices("relationship_stages","关系阶段",draft.applicability.relationship_stages,RELATIONSHIP)}${choices("emotion_gates","对话氛围",draft.applicability.emotion_gates,EMOTION)}
+      <details data-collapsible-id="expression-signals.rule-applicability"${window.CompanionCollapsibleState?.openAttr ? window.CompanionCollapsibleState.openAttr("expression-signals.rule-applicability", false) : ""}><summary>适用范围</summary><div class="lh-rule-editor-conditions">${choices("channels","使用频道",draft.applicability.channels,CHANNEL)}${choices("relationship_stages","关系阶段",draft.applicability.relationship_stages,RELATIONSHIP)}${choices("emotion_gates","对话氛围",draft.applicability.emotion_gates,EMOTION)}
       <label><span>回复意图</span><select data-rule-condition="intent">${Object.entries(INTENT).map(([key,label])=>`<option value="${key}" ${draft.applicability.intent===key?"selected":""}>${label}</option>`).join("")}</select></label>
       <label><span>情境提示词（逗号分隔）</span><input data-rule-condition="keywords" value="${e(draft.applicability.keywords.join("，"))}" maxlength="264"></label></div></details>
       <p class="lh-rule-editor-state">${editor.item.state==="adopted"?"保存后用于后续回复。":editor.item.state==="pending"?"保存后仍待审核。":"保存后保留当前状态。"}</p>
@@ -746,6 +774,9 @@ window.CompanionExpressionSignalsPage = (() => {
     const capacitySourceCount = Object.keys(capacityBySource).length;
     const capacityScopeNote = capacitySourceCount > 1 ? `（${capacitySourceCount} 个来源合计上限）` : "";
     const cap = capacity ? `待审与启用 ${capacity.active} / ${capacity.limit}${capacityScopeNote}${rotatedRules > 0 ? ` · 另有 ${rotatedRules} 条仅原会话窗口` : ""}` : `${items.length} 条`;
+    const capacityHtml = capacity
+      ? `<span class="lh-signal-capacity">${e(cap)} · <a class="lh-signal-capacity-link" href="#manage/learning/strategy">调整容量与自动归档</a></span>`
+      : `<span class="lh-signal-capacity">${e(cap)}</span>`;
     const issueList = readIssues.length ? `<details class="lh-signal-evidence"><summary>查看读取明细 · ${readIssues.length} 个来源</summary><ol>${readIssues.map(issue => `<li data-code="${e(issue.code)}"><b>${e(issue.label)}</b>：${e(issue.detail)}</li>`).join("")}</ol></details>` : "";
     const importTargets=sources.length>1?`<label class="lh-expression-transfer-target"><span>导入目标</span><select data-share-target aria-label="规则导入目标">${sources.map(source=>`<option value="${e(source.key)}" ${source.key===importSourceKey?"selected":""}>${e(sourceLabel(source))}</option>`).join("")}</select></label>`:"";
     const transfer = transferOpen ? `<section class="lh-expression-transfer" aria-label="表达规则分享与导入">
@@ -760,7 +791,7 @@ window.CompanionExpressionSignalsPage = (() => {
         <div class="lh-expression-transfer-actions"><button type="button" class="lh-command" data-share-preview ${transferBusy || !importJSON.trim() ? "disabled" : ""}>预览导入</button><button type="button" class="lh-command is-primary" data-share-apply ${transferBusy || !importPreview?.importable_rule_count ? "disabled" : ""}>加入待审队列</button></div>
         ${importPreview ? `<div class="lh-expression-import-preview" role="status"><div><strong>${e(importPreview.title || "表达分享包")}</strong><span>${e(importPreview.importable_rule_count)} 条待导入 / ${e(importPreview.duplicate_rule_count)} 条重复 / ${e(importPreview.capacity_blocked_count)} 条超出容量</span></div>${importPreview.candidates?.length ? `<ul>${importPreview.candidates.slice(0, 6).map(item => `<li><b>${e(DIMENSION[item.dimension] || item.dimension)}</b><span>${e(item.observation)}</span><small>${e(item.proposal)}</small>${renderApplicability(item.applicability)}</li>`).join("")}</ul>` : ""}${importPreview.rejected_count ? `<details><summary>${e(importPreview.rejected_count)} 项未通过</summary><ul>${(importPreview.rejected || []).slice(0, 10).map(item => `<li>第 ${e(Number(item.group_index) + 1)} 组${item.rule_index == null ? "" : `第 ${e(Number(item.rule_index) + 1)} 条`}：${e(item.reason)}</li>`).join("")}</ul></details>` : ""}<small>确认后进入待审列表，采纳后才会用于回复。</small></div>` : ""}
       </div>${transferNotice ? `<p class="lh-inline-status ${transferError ? "is-error" : ""}" role="status">${e(transferNotice)}</p>` : ""}</section>` : "";
-    root.innerHTML = `<section class="lh-signal-list" aria-label="表达规则库"><header class="lh-signal-head"><div><h3>表达规则库</h3><span class="lh-signal-capacity">${e(cap)}</span></div>
+    root.innerHTML = `<section class="lh-signal-list" aria-label="表达规则库"><header class="lh-signal-head"><div><h3>表达规则库</h3>${capacityHtml}</div>
       <div class="lh-signal-head-tools"><a class="lh-command" href="#manage/learning/strategy">学习设置</a>${cleanup}<button type="button" class="lh-command" data-dedupe-toggle aria-expanded="${dedupeOpen}" ${busy || writing || transferBusy ? "disabled" : ""}>${dedupeOpen ? "收起查重" : "合并重复条目"}</button><button type="button" class="lh-command" data-share-toggle aria-expanded="${transferOpen}">${transferOpen ? "收起分享" : "分享 / 导入"}</button><span class="refresh-cluster">${refreshedAt ? `<span class="refresh-stamp" role="status">刚刚已刷新 ${e(refreshedAt)}</span>` : ""}<button type="button" class="lh-refresh${refreshing ? " is-refreshing" : ""}" data-signal-refresh aria-label="重新读取" title="重新读取" aria-busy="${refreshing ? "true" : "false"}" ${busy || transferBusy || dedupeBusy ? "disabled" : ""}><i data-lucide="refresh-cw"></i></button></span></div></header>
       <div class="lh-signal-state-filters" role="group" aria-label="规则状态">${stateTabs}</div>
       <div class="lh-signal-toolbar"><div class="lh-signal-filters" role="group" aria-label="表达学习类型">${kindFilters}</div>${loadedHint}</div>
@@ -772,20 +803,155 @@ window.CompanionExpressionSignalsPage = (() => {
       ${notice ? `<div class="lh-inline-status ${error ? "is-error" : ""}" role="status"><span>${e(notice)}</span>${issueList}</div>` : ""}
       ${rows || `<div class="lh-signal-empty">${busy ? "正在读取…" : kindFilter!=="all"||sourceFilter!=="all"?"当前筛选下没有表达规则":stateFilter === "pending" ? "还没有待审候选" : stateFilter === "retired" ? "还没有停用的表达规则" : stateFilter==="rejected"?"还没有拒绝的表达规则":"还没有已启用表达规则"}</div>`}${more}</section>`;
     syncAutoLoader(visible.length, activeTotal, remainingCount);
-    window.lucide?.createIcons({attrs: {"aria-hidden": "true"}});
+    { const _n = [...(root?.querySelectorAll?.("[data-lucide]:not(svg)") || [])]; window.lucide?.createIcons({nodes: _n, root: {querySelectorAll: s => (s === "[data-lucide]" ? _n : [])}, attrs: {"aria-hidden": "true"}}); }
   }
-  /* 动作成功后就地把这条从它所在的状态页里摘掉：动作本身已经把它移出这个状态桶了。
-     随后的 refresh 会原地更新其余已加载的页，不会把列表打回第一页。 */
-  function applyDecision(item) {
-    const page = pages[item._source?.key]?.[item._state];
-    if (page) page.items = page.items.filter(row => row._key !== item._key);
-    items = items.filter(row => row._key !== item._key);
-    if (selectedExportIds.has(item._key)) {
-      const kept = new Set(selectedExportIds);
-      kept.delete(item._key);
-      selectedExportIds = kept;
+  /* 乐观增量更新：动作成功后跨所有来源就地迁移或移出同 signal_id 副本并同步计数与容量，告别每次点击全源扇出 GET 刷新。 */
+  function applyDecision(item, responseData = null) {
+    const primarySourceKey = item._source?.key;
+    const targetSignalId = String(item.signal_id || "");
+    const prevState = item._state;
+    const nextState = typeof responseData?.state === "string" && responseData.state ? responseData.state : "";
+    const wasActive = prevState === "pending" || prevState === "adopted";
+    const nowActive = nextState === "pending" || nextState === "adopted";
+    const replayed = Boolean(responseData?.replayed);
+    let capacityTouched = false;
+    let rotatedTouched = false;
+    const keptSelection = new Set(selectedExportIds);
+    let selectionChanged = false;
+
+    const matchedEntries = [];
+    for (const [srcKey, stateMap] of Object.entries(pages)) {
+      const bucket = stateMap?.[prevState];
+      if (!bucket || !Array.isArray(bucket.items)) continue;
+      const matched = bucket.items.find(row =>
+        row._key === item._key || (targetSignalId && String(row.signal_id || "") === targetSignalId)
+      );
+      if (matched) matchedEntries.push([srcKey, stateMap, bucket, matched]);
     }
-    if (confirming === item._key) confirming = null;
+    if (!matchedEntries.length && primarySourceKey) {
+      matchedEntries.push([primarySourceKey, pages[primarySourceKey] || {}, null, item]);
+    }
+
+    for (const [srcKey, stateMap, bucket, matched] of matchedEntries) {
+      const isPrimary = srcKey === primarySourceKey;
+      if (bucket) {
+        bucket.items = bucket.items.filter(row =>
+          row._key !== matched._key && !(targetSignalId && String(row.signal_id || "") === targetSignalId)
+        );
+      }
+      const nextBucket = nextState && nextState !== prevState ? stateMap?.[nextState] : null;
+      const staysInView = Boolean(nextBucket) || (Boolean(nextState) && nextState === prevState) || stateFilter === "all";
+      const isRotated = matched.unavailable_reason === "expression_rule_window_rotated"
+        || matched.unavailable_reason === "window_rotated";
+      const hasReason = Boolean(matched.unavailable_reason);
+      const wasUsable = wasActive && !isRotated && matched.injectable !== false;
+      const nowUsable = nowActive && !isRotated && !hasReason;
+      const nextCanPin = nextState === "adopted" && !hasReason;
+      if (nextBucket) {
+        const nextToken = isPrimary && typeof responseData?.view_token === "string" && responseData.view_token
+          ? responseData.view_token : matched.view_token;
+        const defaultActions = nextState === "adopted"
+          ? (nextCanPin ? ["retire", "pin"] : ["retire"])
+          : nextState === "pending" ? ["adopt", "reject"]
+          : nextState === "retired" ? ["restore"]
+          : nextState === "rejected" ? ["reconsider"] : [];
+        const moved = {
+          ...matched,
+          state: nextState,
+          _state: nextState,
+          injectable: nowUsable,
+          can_pin: nextCanPin,
+          pinned: nextState === "adopted" ? Boolean(matched.pinned) : false,
+          ...(nextState === "adopted" ? {auto_retired: false, retire_reason: ""} : {}),
+          decided_at: new Date().toISOString(),
+          view_token: nextToken,
+          actions: (isPrimary && Array.isArray(responseData?.actions)) ? responseData.actions : defaultActions,
+        };
+        nextBucket.items = [moved, ...nextBucket.items.filter(row =>
+          row._key !== matched._key && !(targetSignalId && String(row.signal_id || "") === targetSignalId)
+        )];
+      }
+      if (keptSelection.has(matched._key) && !staysInView) {
+        keptSelection.delete(matched._key);
+        selectionChanged = true;
+      }
+      if (confirming === matched._key) confirming = null;
+      if (!replayed && srcKey && countsBySource[srcKey]) {
+        const prevCounted = !wasActive || wasUsable;
+        const nextCounted = Boolean(nextState) && (!nowActive || nowUsable);
+        const delta = isPrimary && responseData?.counts_delta && typeof responseData.counts_delta === "object"
+          ? responseData.counts_delta : null;
+        if (delta && Object.keys(delta).length) {
+          for (const [bucketName, diff] of Object.entries(delta)) {
+            const numericDiff = Number(diff || 0);
+            if (!numericDiff) continue;
+            if (bucketName === prevState && numericDiff < 0 && !prevCounted) continue;
+            if (bucketName === nextState && numericDiff > 0 && !nextCounted) continue;
+            countsBySource[srcKey][bucketName] = Math.max(0, (Number(countsBySource[srcKey][bucketName]) || 0) + numericDiff);
+          }
+        } else {
+          if (prevCounted) {
+            countsBySource[srcKey][prevState] = Math.max(0, (Number(countsBySource[srcKey][prevState]) || 0) - 1);
+          }
+          if (nextCounted && nextState !== prevState) {
+            countsBySource[srcKey][nextState] = (Number(countsBySource[srcKey][nextState]) || 0) + 1;
+          }
+        }
+      }
+      if (!replayed && srcKey && kindCountsBySource[srcKey] && !staysInView) {
+        const k = (isPrimary && responseData?.kind) || kindOf(matched);
+        if (k === "style" || k === "grammar") {
+          kindCountsBySource[srcKey][k] = Math.max(0, (Number(kindCountsBySource[srcKey][k]) || 0) - 1);
+        }
+      }
+      const leavingCounts = wasUsable && !nowActive;
+      const enteringCounts = !wasActive && nowUsable;
+      if (srcKey && capacityBySource[srcKey] && nextState && !replayed && (leavingCounts || enteringCounts)) {
+        capacityBySource[srcKey].active = Math.max(
+          0,
+          (Number(capacityBySource[srcKey].active) || 0) + (enteringCounts ? 1 : -1),
+        );
+        capacityTouched = true;
+      }
+      if (srcKey && nextState && !replayed && isRotated && wasActive && !nowActive && Number.isInteger(rotatedBySource[srcKey])) {
+        rotatedBySource[srcKey] = Math.max(0, rotatedBySource[srcKey] - 1);
+        rotatedTouched = true;
+      }
+    }
+    if (selectionChanged) selectedExportIds = keptSelection;
+    if (capacityTouched) {
+      const caps = Object.values(capacityBySource);
+      capacity = caps.length ? {
+        active: caps.reduce((sum, c) => sum + (Number(c.active) || 0), 0),
+        limit: caps.reduce((sum, c) => sum + (Number(c.limit) || 0), 0),
+      } : capacity;
+    }
+    if (rotatedTouched) rotatedRules = rotatedRuleCount();
+    rebuildItems();
+  }
+  function applyPinToggle(item, nextPinned, nextViewToken = null) {
+    const primarySourceKey = item._source?.key;
+    const targetSignalId = String(item.signal_id || "");
+    for (const [srcKey, stateMap] of Object.entries(pages)) {
+      const page = stateMap?.[item._state];
+      if (!page || !Array.isArray(page.items)) continue;
+      const isPrimary = srcKey === primarySourceKey;
+      page.items = page.items.map(row => {
+        if (row._key !== item._key && !(targetSignalId && String(row.signal_id || "") === targetSignalId)) {
+          return row;
+        }
+        const nextActions = Array.isArray(row.actions)
+          ? row.actions.filter(name => name !== "pin" && name !== "unpin").concat(nextPinned ? "unpin" : "pin")
+          : [nextPinned ? "unpin" : "pin"];
+        return {
+          ...row,
+          pinned: nextPinned,
+          actions: nextActions,
+          ...(isPrimary && nextViewToken ? {view_token: nextViewToken} : {}),
+        };
+      });
+    }
+    rebuildItems();
   }
   async function command(id, action) {
     const item = items.find(row => row._key === id);
@@ -793,23 +959,40 @@ window.CompanionExpressionSignalsPage = (() => {
     const current = mountTicket;
     const request = ++readTicket;
     busy = true; writing = true; notice = ""; error = false; render();
-    let resultNotice = "", resultError = false;
+    let resultNotice = "", resultError = false, resultCode = "", responseData = null;
     try {
-      await api("POST", item._source.apiBase + "/style/command", {
+      responseData = await api("POST", item._source.apiBase + "/style/command", {
         signal_id: item.signal_id, action, view_token: item.view_token, operation_key: operationKey(action),
       });
-      resultNotice = action === "adopt" ? "规则已采纳并启用。" : action === "reject" ? "候选已拒绝。"
-        : action === "retire" ? "规则已停用。" : action==="reconsider"?"已放回待审队列。":"规则已恢复启用。";
+      resultNotice = action === "pin" ? "规则已置顶锁定，将免于自动淘汰。"
+        : action === "unpin" ? "已取消置顶锁定。"
+          : action === "adopt" ? "规则已采纳并启用。" : action === "reject" ? "候选已拒绝。"
+            : action === "retire" ? "规则已停用。" : action === "reconsider" ? "已放回待审队列。" : "规则已恢复启用。";
     } catch (problem) {
-      resultNotice = ERRORS[errorCode(problem?.code)] || "操作结果未确认，请重新读取。";
+      resultCode = errorCode(problem?.code);
+      resultNotice = ERRORS[resultCode] || "操作结果未确认，请重新读取。";
       resultError = true;
     }
     if (!mounted(current) || request !== readTicket) return;
     busy = false; writing = false; confirming = null;
-    if (!resultError) applyDecision(item);
-    const refreshed = await read(current, "refresh");
-    if (!mounted(current)) return;
-    if (refreshed) { notice = resultNotice; error = resultError; }
+    if (!resultError) {
+      if (action === "pin" || action === "unpin") {
+        const nextPinned = typeof responseData?.pinned === "boolean" ? responseData.pinned : action === "pin";
+        applyPinToggle(item, nextPinned, responseData?.view_token || null);
+      } else {
+        applyDecision(item, responseData);
+      }
+      notice = resultNotice; error = false;
+      if (resultNotice) window.CompanionToast?.(resultNotice);
+      render();
+      return;
+    }
+    // Refresh on stale-token or concurrent decision conflicts; normal clicks emit 0 GET fanout.
+    if (resultCode === "expression_view_stale" || resultCode === "expression_decided") {
+      await read(current, "refresh");
+      if (!mounted(current)) return;
+    }
+    notice = resultNotice; error = true;
     render();
   }
   async function cleanupUnavailable() {

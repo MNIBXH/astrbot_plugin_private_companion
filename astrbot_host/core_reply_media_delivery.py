@@ -101,17 +101,40 @@ def is_optional_singing_message(message):
             and getattr(chain[0], "_companion_v2_optional_singing", False))
 
 
+async def send_discord_core_reply(event, state, message):
+    """Report a managed Discord send only after its final native acknowledgement."""
+    from astrbot.core.platform.astr_message_event import AstrMessageEvent
+    from companion_v2.adapters.astrbot.discord_private import DiscordNotSent, send_discord_chain
+
+    prepared = state["prepared"]
+    try:
+        await send_discord_chain(prepared["connection_lease"].platform, prepared["context"].scope,
+                                 message, before_send=state["_authorize_delivery"], event=event)
+    except DiscordNotSent:
+        return False
+    # Keep the SDK's message bookkeeping after acknowledged delivery.
+    await AstrMessageEvent.send(event, message)
+    return True
+
+
+_FACE_NATIVE_PLATFORMS = frozenset((
+    "aiocqhttp", "qq_official", "qq_official_webhook", "lark", "weixin_oc", "discord",
+))
+
+
 async def native_wire_message(event, message):
     """The SDK's Image conversion drops sub_type; keep it for owned QQ stickers."""
     getter = getattr(event, "get_platform_name", None)
-    if callable(getter) and getter() in ("wechat_native", "telegram"):
-        telegram = getter() == "telegram"
-        chain = getattr(message, "chain", ())
-        if any(isinstance(part, Face) or telegram and type(part) is Record for part in chain):
-            return _derive(message, [Plain(text=f"[QQ表情 {part.id}]") if isinstance(part, Face)
-                                     else telegram_voice(part) if telegram else part for part in chain])
+    platform_name = getter() if callable(getter) else None
+    if not isinstance(platform_name, str) or not platform_name:
         return message
-    if not callable(getter) or getter() != "aiocqhttp":
+    if platform_name != "aiocqhttp":
+        if platform_name not in _FACE_NATIVE_PLATFORMS:
+            telegram = platform_name == "telegram"
+            chain = getattr(message, "chain", None) or ()
+            if any(isinstance(part, Face) or telegram and type(part) is Record for part in chain):
+                return _derive(message, [Plain(text=f"[QQ表情 {part.id}]") if isinstance(part, Face)
+                                         else telegram_voice(part) if telegram else part for part in chain])
         return message
     chain = getattr(message, "chain", None)
     if not isinstance(chain, (list, tuple)):

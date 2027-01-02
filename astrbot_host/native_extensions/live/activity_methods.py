@@ -1,5 +1,7 @@
 """V2 live activity services."""
 from __future__ import annotations
+from contextlib import nullcontext
+
 from .common import *
 
 
@@ -378,8 +380,15 @@ class LiveActivityMethods:
     async def _start_bili_live(self, room_id: int) -> str:
         if not self._is_bili_live_enabled():
             return 'B站直播功能未启用，请先在插件配置中开启 bilibili_enabled。'
-        if self._bili_live_task and (not self._bili_live_task.done()):
-            return 'B站直播弹幕监听已在运行。'
+        async with self._bili_session_lock:
+            if self._is_bili_live_running():
+                return 'B站直播弹幕监听已在运行。'
+            # A finished listener's callback may still be waiting for this lock.
+            if self._bili_session_events:
+                await self._write_private_companion_live_summary()
+            return self._start_bili_listener(room_id)
+
+    def _start_bili_listener(self, room_id: int) -> str:
         bili_type = self._get_bili_live_type()
         if bili_type == 'laplace':
             laplace_cfg = self._get_laplace_config()
@@ -419,28 +428,32 @@ class LiveActivityMethods:
         return f'已启动 B站直播弹幕监听（{bili_type}{backend_text}）{room_text}'
 
     async def _stop_bili_live(self) -> str:
-        await self._write_private_companion_live_summary()
-        if self._bili_live_client:
-            await self._bili_live_client.stop()
-            self._bili_live_client = None
-        if self._bili_live_task:
-            if not self._bili_live_task.done():
-                self._bili_live_task.cancel()
-                try:
-                    await self._bili_live_task
-                except asyncio.CancelledError:
-                    pass
-            else:
-                try:
-                    self._bili_live_task.exception()
-                except BaseException:
-                    pass
-            self._bili_live_task = None
-        self._bili_session_started_at = 0.0
-        self._bili_session_id = ''
-        self._bili_events.clear()
-        self._bili_session_events.clear()
+        async with self._bili_session_lock:
+            task = self._bili_live_task
+            if task:
+                task.remove_done_callback(self._on_bili_live_task_done)
+            try:
+                if self._bili_live_client:
+                    await self._bili_live_client.stop()
+            finally:
+                if task:
+                    if not task.done():
+                        task.cancel()
+                    await asyncio.gather(task, return_exceptions=True)
+                self._bili_live_client = None
+                self._bili_live_task = None
+                # Count events delivered during shutdown before releasing this session.
+                await self._write_private_companion_live_summary()
+                self._bili_session_started_at = 0.0
+                self._bili_session_id = ''
+                self._bili_events.clear()
+                self._bili_session_events.clear()
         return '已停止 B站直播弹幕监听。'
+
+    async def _summarize_finished_bili_listener(self, task: asyncio.Task) -> None:
+        async with self._bili_session_lock:
+            if self._bili_live_task in (None, task) and self._bili_session_events:
+                await self._write_private_companion_live_summary()
 
     def _on_bili_live_task_done(self, task: asyncio.Task) -> None:
         if task.cancelled():
@@ -451,7 +464,7 @@ class LiveActivityMethods:
         if self._bili_session_events:
             _spawn_managed_task(
                 self,
-                self._write_private_companion_live_summary(),
+                self._summarize_finished_bili_listener(task),
                 name='companion-v2:live-bili-summary',
             )
 
@@ -459,9 +472,10 @@ class LiveActivityMethods:
         self._bili_events.append(event)
         self._bili_session_events.append(event)
         await self._write_private_companion_live_event(event)
-        memory_task = asyncio.create_task(self._record_bilibili_ai_live_event(event))
-        self._bilibili_ai_memory_tasks.add(memory_task)
-        memory_task.add_done_callback(self._bilibili_ai_memory_tasks.discard)
+        if self.config.get('bilibili_ai_memory_integration_enabled', False):
+            memory_task = asyncio.create_task(self._record_bilibili_ai_live_event(event))
+            self._bilibili_ai_memory_tasks.add(memory_task)
+            memory_task.add_done_callback(self._bilibili_ai_memory_tasks.discard)
         if self._should_collect_for_auto_reply(event):
             self._bili_pending_reply_events.append(event)
             self._schedule_bili_auto_reply()
@@ -542,14 +556,8 @@ class LiveActivityMethods:
     def _bili_live_air_guard_threshold(self) -> float:
         return max(0.1, self._safe_parse_float(self.config.get('bili_live_auto_reply_air_guard_threshold'), 2.5))
 
-    def _bili_live_air_guard_simple_greeting(self, text: Any) -> bool:
-        compact = re.sub('\\s+', '', str(text or '')).strip().lower()
-        if not compact:
-            return False
-        patterns = ('^(hi|hello|hey|哈喽|嗨|你好|主播好|晚上好|早上好|中午好|下午好)$', '^(来了|来啦|我来了|打卡|签到|冒泡|路过)$', '^(贴贴|摸摸|抱抱|亲亲|啵啵|蹭蹭)$', '^(哈哈+|草+|笑死|乐|绷|6+|666+|？+|\\?+|啊？|啥|好家伙)$', '^(嗯+|哦+|噢+|喔+|好|ok|收到|知道了|了解|拜拜|晚安|辛苦了)$')
-        return any((re.fullmatch(pattern, compact, flags=re.IGNORECASE) for pattern in patterns))
-
     def _bili_live_air_guard_has_new_work_signal(self, text: Any) -> bool:
+        """Delegate semantic signal detection to companion Laya/JEV air-guard; structural-only fallback."""
         compact = re.sub('\\s+', '', str(text or '')).strip()
         if not compact:
             return False
@@ -560,24 +568,33 @@ class LiveActivityMethods:
                 return bool(checker(compact))
             except Exception:
                 pass
-        markers = ('吗', '？', '?', '怎么', '咋', '为什么', '如何', '能不能', '可以', '帮我', '看看', '查一下', '解释', '总结', '翻译', '写', '改', '生成', '推荐', '谁', '哪里', '什么时候', '不对', '错了', '不是', '你说', '刚才')
-        return any((marker in compact for marker in markers))
+        # Structural punctuation fallback only; semantic judgment stays in model intent.
+        return '?' in compact or '？' in compact
 
     def _bili_live_air_guard_local_decision(self, events: list[LiveDanmakuEvent]) -> dict[str, Any]:
+        """Pure structural pre-filter delegating semantic judgment to JEV/Laya or JSON {reply, skip}."""
         if not events:
             return {'reply': False, 'reason': 'empty', 'score': 0.0, 'borderline': False}
         if self._is_bili_auto_reply_rate_exempt(events):
             return {'reply': True, 'reason': 'priority_event', 'score': 99.0, 'borderline': False}
         score = 0.0
-        simple_count = 0
         new_work_count = 0
         named_viewers: set[str] = set()
         reasons: list[str] = []
+        active_events: list[LiveDanmakuEvent] = []
         for event in events:
             if event.event_type != 'danmaku':
+                active_events.append(event)
                 score += 1.2
                 reasons.append(event.event_type)
                 continue
+            structured_decision = getattr(event, 'structured_decision', None)
+            if isinstance(structured_decision, dict):
+                if structured_decision.get('skip') is True:
+                    continue
+                if structured_decision.get('reply') is True:
+                    return {'reply': True, 'reason': 'structured_intent', 'score': 10.0, 'borderline': False}
+            active_events.append(event)
             content = str(event.content or '').strip()
             compact = re.sub('\\s+', '', content)
             if event.username:
@@ -585,34 +602,31 @@ class LiveActivityMethods:
             if self._bili_live_air_guard_has_new_work_signal(content):
                 score += 2.0
                 new_work_count += 1
-                reasons.append('new_work')
+                reasons.append('question_or_new_work')
+            if '@' in content:
+                score += 0.8
+                reasons.append('mention')
             if len(compact) >= 12:
                 score += 0.8
                 reasons.append('detail')
-            if re.search('(喜欢|好看|可爱|厉害|牛|笑死|绷不住|难受|开心|破防|离谱|确实|感觉|觉得)', compact):
-                score += 0.7
-                reasons.append('emotion')
-            if re.search('(主播|bot|机器人|你|老婆|姐姐|老师|米|圈米)', compact, flags=re.IGNORECASE):
-                score += 0.5
-                reasons.append('address')
-            if self._bili_live_air_guard_simple_greeting(content):
-                simple_count += 1
-        if len(named_viewers) >= 3 and len(events) >= 3:
+        if len(named_viewers) >= 3 and len(active_events) >= 3:
             score += 0.8
             reasons.append('many_viewers')
         idle_seconds = time.time() - float(self._bili_last_auto_reply_at or 0.0)
-        if idle_seconds >= 75 and len(events) >= 3:
+        if idle_seconds >= 75 and len(active_events) >= 3:
             score += 0.8
             reasons.append('idle_batch')
         threshold = self._bili_live_air_guard_threshold()
         if new_work_count > 0:
             return {'reply': True, 'reason': 'new_work_signal', 'score': score, 'borderline': False}
-        if simple_count >= len(events) and len(events) < 3 and (idle_seconds < 75):
-            return {'reply': False, 'reason': 'simple_greeting_or_reaction', 'score': score, 'borderline': False}
         if score >= threshold:
             return {'reply': True, 'reason': ','.join(reasons[:4]) or 'score', 'score': score, 'borderline': False}
-        borderline = score >= max(0.8, threshold - 1.0)
-        return {'reply': False, 'reason': ','.join(reasons[:4]) or 'low_signal', 'score': score, 'borderline': borderline}
+        # Route ambiguous non-skipped danmaku to the structured LLM/JEV gate instead of static wordlists.
+        borderline = bool(active_events) and (
+            score >= max(0.5, threshold - 1.5)
+            or any(len(str(e.content or '').strip()) >= 4 for e in active_events)
+        )
+        return {'reply': False, 'reason': ','.join(reasons[:4]) or 'needs_semantic_gate', 'score': score, 'borderline': borderline}
 
     def _extract_json_object(self, raw: Any) -> dict[str, Any] | None:
         text = str(raw or '').strip()
@@ -767,7 +781,7 @@ class LiveActivityMethods:
         companion = self._get_v2_live_state_owner()
         store = self._v2_live_state_store(companion) if companion else {}
         living_memory = self._live_memory_status()
-        return {'bili_live': {'enabled': self._is_bili_live_enabled(), 'running': self._is_bili_live_running(), 'room_id': self._bili_live_client.real_room_id if self._bili_live_client and self._bili_live_client.real_room_id else self._get_config_room_id(), 'session_events': len(self._bili_session_events), 'last_error': (getattr(self._bili_live_client, 'last_error', '') if self._bili_live_client else '') or self._get_bili_live_task_error()}, 'auto_reply': {'enabled': bool(self.config.get('bili_live_auto_reply_enabled', False)), 'mode': str(self.config.get('bili_live_auto_reply_mode') or 'native'), 'identity': self._bili_live_reply_identity_label(), 'streamer': self._bili_live_streamer_identity(), 'force_tts': bool(self.config.get('bili_live_auto_reply_force_full_tts', True)), 'sync_tts_subtitle': self._bili_live_auto_reply_sync_tts_subtitle(), 'local_playback': bool(self.config.get('bili_live_tts_local_playback_enabled', True)), 'web_playback': self._bili_live_tts_web_playback_enabled(), 'pending': len(self._bili_pending_reply_events)}, 'subtitle': {'enabled': self._is_subtitle_enabled(), 'scope': self._subtitle_scope(), 'running': self._subtitle_server is not None}, 'live_native': {'available': companion is not None, 'context_enabled': bool(self.config.get('live_relationship_context_enabled', self.config.get('private_companion_live_context_enabled', True))), 'writeback_enabled': self._private_companion_writeback_enabled(), 'viewer_activity_enabled': bool(self.config.get('live_viewer_activity_enabled', self.config.get('private_companion_viewer_activity_enabled', True))), 'viewer_count': len(store.get('viewer_activity') if isinstance(store.get('viewer_activity'), dict) else {}), 'memory_count': len(store.get('memory_items') if isinstance(store.get('memory_items'), list) else {}), 'summary_count': len(store.get('summaries') if isinstance(store.get('summaries'), list) else [])}, 'living_memory': living_memory, 'bilibili_ai_memory': {'enabled': bool(self.config.get('bilibili_ai_memory_integration_enabled', True)), 'available': self._get_bilibili_ai_bot_api() is not None, 'pending_writes': len(self._bilibili_ai_memory_tasks)}}
+        return {'bili_live': {'enabled': self._is_bili_live_enabled(), 'running': self._is_bili_live_running(), 'room_id': self._bili_live_client.real_room_id if self._bili_live_client and self._bili_live_client.real_room_id else self._get_config_room_id(), 'session_events': len(self._bili_session_events), 'last_error': (getattr(self._bili_live_client, 'last_error', '') if self._bili_live_client else '') or self._get_bili_live_task_error()}, 'auto_reply': {'enabled': bool(self.config.get('bili_live_auto_reply_enabled', False)), 'mode': str(self.config.get('bili_live_auto_reply_mode') or 'native'), 'identity': self._bili_live_reply_identity_label(), 'streamer': self._bili_live_streamer_identity(), 'force_tts': bool(self.config.get('bili_live_auto_reply_force_full_tts', True)), 'sync_tts_subtitle': self._bili_live_auto_reply_sync_tts_subtitle(), 'local_playback': bool(self.config.get('bili_live_tts_local_playback_enabled', True)), 'web_playback': self._bili_live_tts_web_playback_enabled(), 'pending': len(self._bili_pending_reply_events)}, 'subtitle': {'enabled': self._is_subtitle_enabled(), 'scope': self._subtitle_scope(), 'running': self._subtitle_server is not None}, 'live_native': {'available': companion is not None, 'context_enabled': bool(self.config.get('live_relationship_context_enabled', self.config.get('private_companion_live_context_enabled', True))), 'writeback_enabled': self._private_companion_writeback_enabled(), 'viewer_activity_enabled': bool(self.config.get('live_viewer_activity_enabled', self.config.get('private_companion_viewer_activity_enabled', True))), 'viewer_count': len(store.get('viewer_activity') if isinstance(store.get('viewer_activity'), dict) else {}), 'memory_count': len(store.get('memory_items') if isinstance(store.get('memory_items'), list) else {}), 'summary_count': len(store.get('summaries') if isinstance(store.get('summaries'), list) else [])}, 'living_memory': living_memory, 'bilibili_ai_memory': {'enabled': bool(self.config.get('bilibili_ai_memory_integration_enabled', False)), 'available': self._get_bilibili_ai_bot_api() is not None, 'pending_writes': len(self._bilibili_ai_memory_tasks)}}
 
     def _format_integration_status(self) -> str:
         payload = self._integration_status_payload()
@@ -1181,19 +1195,17 @@ class LiveActivityMethods:
             return
         self._private_companion_writeback_seen.add(event_key)
         try:
-            lock = getattr(plugin, '_data_lock', None)
-            if lock is not None:
-                async with lock:
-                    changed = self._write_private_companion_live_event_locked(plugin, event, event_key)
-                    if changed:
-                        self._save_private_companion(plugin)
-            else:
+            async with getattr(plugin, '_data_lock', None) or nullcontext():
                 changed = self._write_private_companion_live_event_locked(plugin, event, event_key)
-                if changed:
-                    self._save_private_companion(plugin)
         except Exception as e:
             self._private_companion_writeback_seen.discard(event_key)
             logger.debug(f'[Live] 写入 V2 直播状态事件失败: {e}')
+            return
+        if changed:
+            try:
+                await self._live_state_store.save_async()
+            except OSError as e:
+                logger.warning(f'[Live] 保存 V2 直播状态失败，已安排重试: {e}')
 
     def _write_private_companion_live_event_locked(self, plugin: Any, event: LiveDanmakuEvent, event_key: str) -> bool:
         changed = False
@@ -1588,36 +1600,32 @@ class LiveActivityMethods:
         if not self._live_setting('live_summary_enabled', 'private_companion_live_summary_enabled', True):
             return
         session_events = self._twitch_events if platform == 'twitch' else self._bili_session_events
-        events = list(session_events)
-        if not events:
+        if not session_events:
             return
         flag_name = '_twitch_summary_written_for_session' if platform == 'twitch' else '_bili_summary_written_for_session'
         if getattr(self, flag_name, False):
             return
-        setattr(self, flag_name, True)
         plugin = self._get_v2_live_state_owner()
         if plugin is None:
-            setattr(self, flag_name, False)
             return
-        changed = False
         try:
-            lock = getattr(plugin, '_data_lock', None)
-            if lock is not None:
-                async with lock:
-                    changed = self._write_private_companion_live_summary_locked(plugin, events, platform=platform)
-                    if changed:
-                        self._save_private_companion(plugin)
+            async with getattr(plugin, '_data_lock', None) or nullcontext():
+                if getattr(self, flag_name, False) or not session_events:
+                    return
+                changed = self._write_private_companion_live_summary_locked(plugin, list(session_events), platform=platform)
+                if not changed:
+                    return
+                # Commit exactly once in memory before yielding to the disk worker.
+                setattr(self, flag_name, True)
+                session_events.clear()
+                setattr(self, '_twitch_session_started_at' if platform == 'twitch' else '_bili_session_started_at', 0.0)
+            store = self._live_state_store
+            if callable(getattr(store, "save_async", None)):
+                await store.save_async(force=True)
             else:
-                changed = self._write_private_companion_live_summary_locked(plugin, events, platform=platform)
-                if changed:
-                    self._save_private_companion(plugin)
+                await asyncio.to_thread(store.save)
         except Exception as e:
-            logger.debug(f'[B站直播] 写入 V2 直播小结失败: {e}')
-            setattr(self, flag_name, False)
-            return
-        if changed:
-            session_events.clear()
-            setattr(self, '_twitch_session_started_at' if platform == 'twitch' else '_bili_session_started_at', 0.0)
+            logger.warning(f'[Live] 写入 V2 直播小结失败: {e}')
 
     def _write_private_companion_live_summary_locked(self, plugin: Any, events: list[LiveDanmakuEvent], *, platform: str = 'bili') -> bool:
         data = getattr(plugin, 'data', None)
@@ -1680,13 +1688,6 @@ class LiveActivityMethods:
     def _private_companion_today_key(self, suffix: str='') -> str:
         today = time.strftime('%Y-%m-%d', time.localtime())
         return f'{suffix}-{today}' if suffix else today
-
-    def _save_private_companion(self, plugin: Any) -> None:
-        saver = getattr(getattr(self, '_live_state_store', None), 'save', None)
-        if not callable(saver):
-            saver = getattr(plugin, '_save_data_sync', None)
-        if callable(saver):
-            saver()
 
     def _inject_vts_command_fallback_instruction(self, event: AstrMessageEvent, req: ProviderRequest) -> None:
         """避免 VTS 命令未路由时，模型编造跨平台操作指引。"""

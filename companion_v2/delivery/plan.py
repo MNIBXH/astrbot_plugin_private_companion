@@ -33,21 +33,28 @@ MAX_MENTIONS = 8
 MAX_FACES = 8
 MAX_POKE_COUNT = 3
 MAX_SPEECH_CHARS = 2000
+MAX_VOICE_INSTRUCTIONS_CHARS = 500
+MAX_VOICE_TIMEOUT_SECONDS = 300
+MAX_VOICE_PROVIDER_ID_CHARS = 512
+
+
+def account_id_is_valid(value, *, allow_opaque=False):
+    """Reject signed numeric account ids; native boundaries may carry opaque ids."""
+    if type(value) is not str:
+        return False
+    if value.isascii() and value.isdecimal():
+        return 1 <= len(value) <= 20 and not value.startswith("0")
+    if not allow_opaque or not value or value != value.strip():
+        return False
+    if value.isdecimal() or (value[0] in "+-" and value[1:].isdecimal()) or value in {"+", "-"}:
+        return False
+    return True
 
 
 def _number(value, *, field_name):
-    """A platform message number or account id, in its canonical decimal form.
-
-    OneBot v11 identifiers are signed; SnowLuma and some other implementations
-    return negative message ids, so the sign is part of the identifier.
-    """
-    if type(value) is not str or not value.isascii():
+    """A platform account id, in its canonical positive decimal form."""
+    if not account_id_is_valid(value):
         raise ValueError(f"{field_name} requires the platform's decimal identifier")
-    digits = value[1:] if value.startswith("-") else value
-    if not digits.isdecimal():
-        raise ValueError(f"{field_name} requires the platform's decimal identifier")
-    if not 1 <= len(digits) <= 20 or digits.startswith("0"):
-        raise ValueError(f"{field_name} is outside the supported identifier range")
     return value
 
 
@@ -139,24 +146,30 @@ class VoicePlan:
     timeout_seconds: int = 120
     position: str = "after_text"
     delivery_mode: str = "voice_and_text"
+    instructions: str = ""
 
     def __post_init__(self):
         if (type(self.speech) is not str or not self.speech.strip()
                 or len(self.speech) > MAX_SPEECH_CHARS):
             raise ValueError("prepared speech must be short nonempty text")
-        if type(self.provider_id) is not str or len(self.provider_id) > 128:
+        if type(self.provider_id) is not str or len(self.provider_id) > MAX_VOICE_PROVIDER_ID_CHARS:
             raise ValueError("voice provider identifier is invalid")
-        if type(self.timeout_seconds) is not int or not 1 <= self.timeout_seconds <= 120:
+        if type(self.timeout_seconds) is not int or not 1 <= self.timeout_seconds <= MAX_VOICE_TIMEOUT_SECONDS:
             raise ValueError("voice synthesis timeout is outside its range")
         if self.position not in VOICE_POSITIONS:
             raise ValueError("voice position is unsupported")
         if self.delivery_mode not in VOICE_DELIVERY_MODES:
             raise ValueError("voice delivery mode is unsupported")
+        if type(self.instructions) is not str or len(self.instructions) > MAX_VOICE_INSTRUCTIONS_CHARS:
+            raise ValueError("voice instructions must be bounded text")
 
     def document(self):
-        return {"speech": self.speech, "provider_id": self.provider_id,
-                "timeout_seconds": self.timeout_seconds, "position": self.position,
-                "delivery_mode": self.delivery_mode}
+        doc = {"speech": self.speech, "provider_id": self.provider_id,
+               "timeout_seconds": self.timeout_seconds, "position": self.position,
+               "delivery_mode": self.delivery_mode}
+        if self.instructions:
+            doc["instructions"] = self.instructions
+        return doc
 
     @classmethod
     def parse(cls, value):
@@ -164,8 +177,9 @@ class VoicePlan:
             return None
         if isinstance(value, cls):
             return value
-        if type(value) is not dict or set(value) != {"speech", "provider_id", "timeout_seconds",
-                                                     "position", "delivery_mode"}:
+        required = {"speech", "provider_id", "timeout_seconds", "position", "delivery_mode"}
+        optional = {"instructions"}
+        if type(value) is not dict or not required <= set(value) or set(value) - (required | optional):
             raise ValueError("voice plan contains unknown fields")
         return cls(**value)
 
@@ -249,4 +263,4 @@ def parse_json_document(value, *, field_name):
 
 
 __all__ = ["CONTENT_KINDS", "DeliveryContent", "OutboundPlan", "PokePlan", "VoicePlan",
-           "content_digest", "parse_json_document", "plan_from_document"]
+           "account_id_is_valid", "content_digest", "parse_json_document", "plan_from_document"]

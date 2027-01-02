@@ -166,6 +166,73 @@ class ImageServiceTests(QzoneServiceFixture):
         return asyncio.run(self.service.publish(self.context, text=text, images=images or (picture(),),
                                                operation_key=key, **PUBLISH))
 
+    def test_automatic_post_skips_if_upload_crosses_cutoff_without_counting_it(self):
+        self.install_transport()
+        self.settings.values["life_publish_enabled"] = True
+        self.service.now = self.clock.now
+        self.clock.advance(timedelta(hours=10, minutes=59))  # 22:59 Beijing time
+        send = self.transport.send
+
+        async def finish_upload_at_cutoff(request, *, timeout):
+            result = await send(request, timeout=timeout)
+            if request.description == "image.upload":
+                self.clock.advance(timedelta(minutes=1))
+            return result
+
+        arguments = dict(text="带图测试", images=(picture(),), operation_key="closing-window",
+                         automatic_life=True, **PUBLISH)
+        with patch.object(self.transport, "send", side_effect=finish_upload_at_cutoff):
+            result = asyncio.run(self.service.publish(self.context, **arguments))
+        self.assertEqual((result["status"], result["reason"]), ("skipped", "out_of_window"))
+        self.assertEqual([request.description for request in self.transport.sent], ["image.upload"])
+        self.assertEqual(self.service.state(self.context).publish_count, 0)
+        self.clock.advance(timedelta(hours=10))  # the next opening
+        self.assertEqual(asyncio.run(self.service.publish(self.context, **arguments)), result)
+        self.assertEqual(len(self.transport.sent), 1)
+
+    def test_automatic_post_checks_quota_again_if_upload_crosses_midnight(self):
+        self.settings.values.update(life_publish_enabled=True, life_publish_active_hours="22-6",
+                                    life_publish_max_daily=1, publish_max_daily=3)
+        self.service.now = self.clock.now
+        self.clock.advance(timedelta(hours=11, minutes=59))
+        for other_posts, status in ((0, "done"), (1, "skipped")):
+            with self.subTest(other_posts=other_posts):
+                self.install_transport()
+                start = self.clock.now()
+                self.service.store.write(owner_key(self.context), Y.QzoneRuntimeState(), at=start)
+                send = self.transport.send
+
+                async def finish_upload_after_midnight(request, *, timeout):
+                    result = await send(request, timeout=timeout)
+                    if request.description == "image.upload":
+                        self.clock.advance(timedelta(minutes=1))
+                        now = self.clock.now()
+                        if other_posts:
+                            self.service.store.write(owner_key(self.context),
+                                Y.QzoneRuntimeState(publish_day=Y.local_day(now), publish_count=other_posts),
+                                at=now)
+                    return result
+
+                with patch.object(self.transport, "send", side_effect=finish_upload_after_midnight):
+                    result = asyncio.run(self.service.publish(self.context, text="带图测试", images=(picture(),),
+                        operation_key=f"cross-midnight-{other_posts}", automatic_life=True, **PUBLISH))
+                self.assertEqual(result["status"], status)
+                if other_posts:
+                    self.assertEqual(result["reason"], "daily_limit")
+                requests = [request.description for request in self.transport.sent]
+                self.assertEqual(requests.count("post.publish"), 1 - other_posts)
+                published = self.service.state(self.context)
+                today = Y.local_day(self.clock.now())
+                self.assertNotEqual(today, Y.local_day(start))
+                self.assertEqual((published.publish_day, published.publish_count), (today, 1))
+                self.clock.advance(timedelta(hours=23, minutes=59))
+
+    def test_manual_post_is_available_outside_the_automatic_window(self):
+        self.install_transport()
+        self.service.now = self.clock.now
+        self.clock.advance(timedelta(hours=12))  # 00:00 the next day
+        self.assertTrue(self.publish()["verified"])
+
     def test_two_uploads_are_attached_and_verified_against_the_returned_post(self):
         self.install_transport(photos=2, psc=True)
         result = self.publish(images=(picture(), picture("red")))
@@ -340,6 +407,142 @@ class ImageServiceTests(QzoneServiceFixture):
                 with self.assertRaises(TaskError) as denied:
                     album_images(app, self.context, NOW, [outfit_id])
                 self.assertEqual(denied.exception.code, "authorization_revoked")
+            finally:
+                runtime.close()
+
+    def test_proactive_and_qzone_life_album_images_resolve_directly_with_auth_and_hidden_guards(self):
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+        from astrbot_host.qzone_life_publish import QzoneLifePublisher
+        from companion_v2.conversation.media.generated import GeneratedAlbumImage, GeneratedImages
+        from companion_v2.conversation.media.models import ImageDescriptor
+        from companion_v2.qzone import life_publish
+        from companion_v2.qzone.life_images import INVOCATION_PREFIX as QZONE_LIFE_PREFIX
+        from companion_v2.storage.generated_album import ALBUM_HIDDEN_KEY_PREFIX
+        from companion_v2.storage.runtime import StorageRuntime
+        from tests.test_proactive_generated_album import _seed_proactive_contact
+
+        proactive_img = picture("teal")
+        life_img = picture("purple")
+        regular_img = picture("orange")
+        with TemporaryDirectory(prefix="qzone-proactive-album-test-") as tmp:
+            runtime = StorageRuntime.open(data_root=Path(tmp), installation_id=self.context.scope.installation_id)
+            try:
+                proactive_id, _ = _seed_proactive_contact(
+                    runtime,
+                    self.context,
+                    contact_id="contact-qzone-1696",
+                    payload=proactive_img.content,
+                    created_at=NOW,
+                    prompt_in_generated="窗边热可可和冬日窗景",
+                )
+                life_id = f"generated-image:{QZONE_LIFE_PREFIX}sample-life-001:0"
+                regular_id = "generated-image:native-tool-regular-001:0"
+
+                messages = SimpleNamespace(
+                    runtime=runtime,
+                    authorize=lambda ctx, at: None,
+                )
+                generated = GeneratedImages(messages)
+                app = SimpleNamespace(
+                    runtime=runtime,
+                    tasks=SimpleNamespace(
+                        identity=SimpleNamespace(authorize=lambda *args, **kwargs: Outcome.success(True))
+                    ),
+                    messages=SimpleNamespace(generated_images=generated),
+                    qzone_life_images=None,
+                )
+
+                # 1) Proactive image appears in list_album_candidates and resolves via album_images
+                listed = list_album_candidates(app, self.context, NOW, limit=10)
+                self.assertIn(proactive_id, [entry["image_id"] for entry in listed])
+
+                resolved, candidates = album_images(app, self.context, NOW, [proactive_id])
+                self.assertEqual(len(resolved), 1)
+                self.assertEqual(resolved[0].content, proactive_img.content)
+                self.assertEqual(resolved[0].content_hash, proactive_img.content_hash)
+                self.assertEqual(resolved[0].source_id, proactive_id)
+                self.assertEqual(candidates, (proactive_id,))
+
+                # 2) QzoneLifePublisher._prepare_images works end-to-end when draft selects proactive album image
+                plan = life_publish.parse_plan(
+                    json.dumps({
+                        "event_summary": "冬日热可可",
+                        "text": "窗外冷飕飕的，捧杯热可可真舒服",
+                        "fallback_text": "",
+                        "image_source": "album",
+                        "album_image_id": proactive_id,
+                        "image_prompt": "",
+                        "include_character": True,
+                    }, ensure_ascii=False),
+                    allowed_album_ids=[proactive_id],
+                    allow_generate=False,
+                )
+                prepared_imgs, prepared_refs = asyncio.run(
+                    QzoneLifePublisher._prepare_images(
+                        app, self.context, plan, at=NOW, operation_key="qzone-life-proactive-album"
+                    )
+                )
+                self.assertEqual(len(prepared_imgs), 1)
+                self.assertEqual(prepared_imgs[0].content_hash, proactive_img.content_hash)
+                self.assertEqual(prepared_refs, (proactive_id,))
+
+                # 3) Missing PUBLISH_ACTION authorization is still rejected
+                app.tasks.identity = SimpleNamespace(
+                    authorize=lambda *args, **kwargs: Outcome.failed("authorization_revoked", "revoked")
+                )
+                with self.assertRaises(TaskError) as denied:
+                    album_images(app, self.context, NOW, [proactive_id])
+                self.assertEqual(denied.exception.code, "authorization_revoked")
+
+                # 4) Hidden proactive album image is rejected
+                app.tasks.identity = SimpleNamespace(authorize=lambda *args, **kwargs: Outcome.success(True))
+                with runtime.transaction() as conn:
+                    conn.execute(
+                        "INSERT INTO runtime_metadata(key, value) VALUES (?, ?)",
+                        (ALBUM_HIDDEN_KEY_PREFIX + self.context.key, json.dumps([proactive_id])),
+                    )
+                with self.assertRaises(TaskError) as hidden_err:
+                    album_images(app, self.context, NOW, [proactive_id])
+                self.assertEqual(hidden_err.exception.code, "qzone_image_invalid")
+
+                # 5) QZone life-image prefix also resolves directly; regular generated-image stays on SharePlanner
+                life_item = GeneratedAlbumImage(
+                    life_id,
+                    NOW.isoformat(),
+                    "qzone.life_image",
+                    ImageDescriptor(0, "image/png", life_img.width, life_img.height,
+                                    len(life_img.content), life_img.content_hash),
+                    life_img.content,
+                )
+                regular_item = GeneratedAlbumImage(
+                    regular_id,
+                    NOW.isoformat(),
+                    "image.generate",
+                    ImageDescriptor(0, "image/png", regular_img.width, regular_img.height,
+                                    len(regular_img.content), regular_img.content_hash),
+                    regular_img.content,
+                )
+                stub_generated = SimpleNamespace(
+                    album_image=lambda ctx, at, iid: life_item if iid == life_id else regular_item,
+                    album_share_candidate=GeneratedImages.album_share_candidate,
+                )
+                app_stub = SimpleNamespace(
+                    runtime=runtime,
+                    tasks=SimpleNamespace(
+                        identity=SimpleNamespace(authorize=lambda *args, **kwargs: Outcome.success(True))
+                    ),
+                    messages=SimpleNamespace(generated_images=stub_generated),
+                )
+                life_resolved, life_cands = album_images(app_stub, self.context, NOW, [life_id])
+                self.assertEqual(len(life_resolved), 1)
+                self.assertEqual(life_resolved[0].content, life_img.content)
+                self.assertEqual(life_cands, (life_id,))
+
+                # Regular native-tool generated-image MUST still pass through SharePlanner (fails when unseeded)
+                with self.assertRaises(TaskError) as planner_err:
+                    album_images(app_stub, self.context, NOW, [regular_id])
+                self.assertEqual(planner_err.exception.code, "source_not_found")
             finally:
                 runtime.close()
 

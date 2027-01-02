@@ -19,7 +19,8 @@ from companion_v2.identity_policy.models import AuthorizationTier
 from companion_v2.proactive.configuration import GROUP, target_for
 from companion_v2.proactive.prompts import contact_output, history_round_materials
 from companion_v2.proactive.service import CONTACT_KIND
-from companion_v2.model_gateway.models import Amount, BudgetPolicy
+from companion_v2.model_gateway.failures import ModelFailure
+from companion_v2.model_gateway.models import Amount, BudgetPolicy, ProviderResponse
 from companion_v2.adapters.astrbot.model_wire import build_wire
 from tests.proactive_support import ContactFixture
 from tests.test_management_access import INSTALLATION, NOW, ROLE, SCOPE
@@ -82,7 +83,7 @@ class ProactiveContactTests(ContactFixture, unittest.IsolatedAsyncioTestCase):
 
     async def test_selected_relationship_candidate_is_the_only_saved_and_prompted_origin(self):
         app = await self.enabled()
-        self.settings(app, {"chat.enabled": True, "care.enabled": True}).unwrap()
+        self.settings(app, {"automatic_enabled": True, "chat.enabled": True, "care.enabled": True}).unwrap()
         opportunity = self.opportunity("mixed-chat-relationship-candidates")
         role_instruction = "這是原角色人格，保持自然。"
         intents = (
@@ -131,9 +132,11 @@ class ProactiveContactTests(ContactFixture, unittest.IsolatedAsyncioTestCase):
         self.model_behavior = segmented
 
         task = (await self.contact(app)).unwrap().task
-        await self.until(lambda: len(self.sent) == 2)
+        await self.until(
+            lambda: [row["state"] for row in app.proactive._delivery_rows(task.task_id)] == ["delivered", "delivered"]
+        )
 
-        self.assertIn(marker, self.called[0].original.instruction)
+        self.assertIn(marker, self.called[0].original.user_instruction)
         self.assertEqual([message.text for message in self.sent], ["第一句。", "第二句。"])
         self.assertEqual([message.sequence for message in self.sent], [0, 1])
         rows = app.proactive._delivery_rows(task.task_id)
@@ -664,6 +667,36 @@ class ProactiveContactTests(ContactFixture, unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.sent[0].text, "按原约定提醒喝水")
         self.assertEqual(self.called, [])
 
+    async def test_rejected_contact_wire_retries_once_with_known_usage_before_delivery(self):
+        app = await self.enabled()
+        async def recover(envelope):
+            if len(self.called) == 1:
+                return ProviderResponse("unknown", usage=Amount(12, 30), failure=ModelFailure.WIRE_DECODE,
+                                        receipt_ref="contact-invalid-wire")
+            return answered('{"decision":"send","text":"刚才那本书，还有个细节想跟你说。","decision_confidence":0.9}')
+        self.model_behavior = recover
+        task = (await self.contact(app)).unwrap().task
+        self.assertEqual(len(self.called), 2)
+        first, second = self.called
+        self.assertIn("后续短句", first.original.user_instruction)
+        self.assertEqual(first.original.instruction, second.original.instruction)
+        self.assertIn("校验错误", second.original.user_instruction)
+        await self.delivery_state(app, task.task_id, "delivered")
+        self.assertEqual(len(self.sent), 1)
+        calls = self.runtime.read_all("SELECT position, actual_tokens FROM model_calls WHERE task_id=? ORDER BY position",
+                                      (task.task_id,))
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(calls[0]["actual_tokens"], 12)
+
+    async def test_malformed_wire_never_converts_prose_to_send_or_retries_unknown_usage(self):
+        app = await self.enabled()
+        async def unknown(envelope):
+            return ProviderResponse("unknown", failure=ModelFailure.WIRE_DECODE, receipt_ref="unknown-usage")
+        self.model_behavior = unknown
+        await self.contact(app)
+        self.assertEqual(len(self.called), 1)
+        self.assertFalse(self.sent)
+
     async def test_invalid_model_contract_keeps_usage_and_cannot_be_sent(self):
         app = await self.enabled()
         async def invalid(envelope):
@@ -952,3 +985,63 @@ class ProactiveContactTests(ContactFixture, unittest.IsolatedAsyncioTestCase):
         self.assertFalse(json.loads(row["record_json"])["segmentation_settings"].get("role_sleepy", False))
         intent = next(item for item in self.called[-1].original.context.materials if item.purpose == "contact_intent")
         self.assertEqual(json.loads(intent.payload)["role_state"]["sleep"], "睡得很好，不困了")
+
+    async def test_near_expiry_admitted_opportunity_gets_minimum_execution_deadline_floor(self):
+        from datetime import datetime
+        from companion_v2.proactive.service import (
+            CONTACT_BUDGET_SECONDS,
+            PLAN_BUDGET_SECONDS,
+            _admitted_contact_deadline,
+        )
+
+        # Pure helper invariants: near-expiry gets floored, generous windows & 7-day cap preserved.
+        self.assertEqual(
+            _admitted_contact_deadline(NOW + timedelta(seconds=52), at=NOW, two_stage=False),
+            NOW + timedelta(seconds=CONTACT_BUDGET_SECONDS),
+        )
+        self.assertEqual(
+            _admitted_contact_deadline(NOW + timedelta(seconds=52), at=NOW, two_stage=True),
+            NOW + timedelta(seconds=PLAN_BUDGET_SECONDS + CONTACT_BUDGET_SECONDS),
+        )
+        self.assertEqual(
+            _admitted_contact_deadline(NOW + timedelta(minutes=10), at=NOW, two_stage=False),
+            NOW + timedelta(minutes=10),
+        )
+        self.assertEqual(
+            _admitted_contact_deadline(NOW + timedelta(days=10), at=NOW, two_stage=False),
+            NOW + timedelta(days=7),
+        )
+
+        # End-to-end contact admitted with only 52s left on the opportunity window,
+        # whose model generation takes 60s (past opportunity.expires_at but well
+        # within the CONTACT_BUDGET_SECONDS execution floor): succeeds & delivers.
+        app = await self.enabled()
+        near_expiry_opp = replace(
+            self.opportunity("near-expiry-floor"),
+            opened_at=NOW - timedelta(minutes=4, seconds=8),
+            expires_at=NOW + timedelta(seconds=52),
+        )
+
+        async def slow_compose(_envelope):
+            self.clock.advance(timedelta(seconds=60))
+            return answered('{"decision":"send","text":"刚好忙完手头的事，来问一句。"}')
+
+        self.model_behavior = slow_compose
+        task = (await self.contact(app, near_expiry_opp)).unwrap().task
+        self.model_behavior = None
+        self.assertEqual(task.spec.deadline_at, NOW + timedelta(seconds=CONTACT_BUDGET_SECONDS))
+        row = app.runtime.read_one("SELECT record_json FROM proactive_contacts WHERE task_id = ?", (task.task_id,))
+        self.assertEqual(
+            datetime.fromisoformat(json.loads(row["record_json"])["expires_at"]),
+            NOW + timedelta(seconds=CONTACT_BUDGET_SECONDS),
+        )
+        await self.delivery_state(app, task.task_id, "delivered")
+
+        # Already-expired opportunity is still rejected at admission.
+        now_after = self.clock.now()
+        expired_opp = replace(
+            self.opportunity("already-expired"),
+            opened_at=now_after - timedelta(minutes=5),
+            expires_at=now_after,
+        )
+        self.assertEqual((await self.contact(app, expired_opp)).failure.code, "opportunity_not_current")

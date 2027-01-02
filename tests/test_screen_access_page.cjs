@@ -137,7 +137,7 @@ test("版本变化时仅通过确认后提交精确旧包信息升级", async ()
   assert.equal(confirmations.length, 1);
   assert.match(confirmations[0].message, /当前私聊授权会保留/);
   assert.equal(calls[1].method, "POST");
-  assert.equal(calls[1].path, "staging/upgrade-screen");
+  assert.equal(calls[1].path, "/screen-access/upgrade-screen");
   assert.equal(JSON.stringify(calls[1].body), JSON.stringify({
     previous_version: "3.3.0", previous_hash: "old-hash", expected_revision: 2,
   }));
@@ -217,7 +217,7 @@ test("截图来源单独保存，不提交私聊授权或主动设置，不显�
       : {saved: true, capture_source: {...source, revision: "source-b"}}});
   await settle();
   assert.match(node.innerHTML, /截图来源/);
-  assert.match(node.innerHTML, /已设置，留空保留/);
+  assert.match(node.innerHTML, /已保存 · 留空保留/);
   assert.match(node.innerHTML, /type="password"[^>]*value=""/);
   node.fire("save-source");
   await settle();

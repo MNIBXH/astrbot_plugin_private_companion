@@ -391,8 +391,9 @@ test("learning-hub.css 清理串扰、非法 -var()、双栏独立滚动、对�
   assert.match(hubCss, /\.learning-review-workspace \.lh-review-empty-state\{/);
   assert.match(hubCss, /@container learning-hub \(max-width:820px\)/);
 
-  // 选中行与三色语义徽章对比度分离（无伪装融合）
-  assert.match(hubCss, /\.learning-review-workspace \.lh-review-row-wrap\.is-selected\{[^}]*border-color:var\(--t-accent\);background:var\(--t-surface-raised\);box-shadow:inset 3px 0 0 var\(--t-accent-solid\)/);
+  // 选中行与三色语义徽章对比度分离（无伪装融合），且使用圆角防裁切内缩 ::before 胶囊竖条
+  assert.match(hubCss, /\.learning-review-workspace \.lh-review-row-wrap\.is-selected\{[^}]*border-color:var\(--t-accent\);background:var\(--t-surface-raised\)/);
+  assert.match(hubCss, /\.learning-review-workspace \.lh-review-row-wrap\.is-selected::before\{[^}]*border-radius:var\(--r-pill\);background:var\(--t-accent-solid\)/);
   assert.match(hubCss, /\.learning-review-workspace \.lh-review-meta-grid\{[^}]*grid-template-columns:minmax\(0,1\.8fr\) minmax\(0,0\.9fr\) minmax\(0,0\.9fr\)/);
   assert.match(hubCss, /\.learning-review-workspace \.lh-review-type\.is-growth\{background:var\(--t-accent-quiet\);color:var\(--t-accent-ink\)\}/);
   assert.match(hubCss, /\.learning-review-workspace \.lh-review-type\.is-style\{background:var\(--t-warn-quiet\);color:var\(--t-warn-ink\)\}/);
@@ -400,9 +401,9 @@ test("learning-hub.css 清理串扰、非法 -var()、双栏独立滚动、对�
 
   // 学习工作台通用响应式修复：外框圆角与内层单行滚动轨解耦 + 窄容器尾部柔和渐隐 + 5 列看板 auto-fit 防挤压
   assert.match(hubCss, /\.learning-hub\{[^}]*container-type:inline-size;container-name:learning-hub/);
-  assert.match(hubCss, /\.learning-hub-nav\{[^}]*border:1px solid var\(--t-line\);border-radius:var\(--r-md\)/);
+  assert.match(hubCss, /\.learning-hub-nav\{[^}]*border:1px solid var\(--t-line\);border-radius:var\(--t-tab-track-radius\)/);
   assert.match(hubCss, /\.learning-hub-tabs\{[^}]*display:flex;flex-wrap:nowrap[^}]*overflow-x:auto/);
-  assert.match(hubCss, /\.learning-hub-tab\.is-active,\.learning-hub-tab\.is-active:hover\{[^}]*background:var\(--t-accent-solid\);color:var\(--t-on-solid\)/);
+  assert.match(hubCss, /\.learning-hub-tab\.is-active,\.learning-hub-tab\.is-active:hover\{[^}]*background:var\(--t-tab-active-bg\);color:var\(--t-tab-active-fg\)/);
   assert.match(hubCss, /@container learning-hub \(max-width:740px\)\{[\s\S]*?\.learning-hub-tabs\{[\s\S]*?mask-image:linear-gradient\(to right,black 0,black calc\(100% - 22px\),transparent 100%\)/);
   assert.match(hubCss, /\.lh-overview-lanes\{[^}]*grid-template-columns:repeat\(auto-fit,minmax\(min\(220px,100%\),1fr\)\)/);
   const posMedia1320 = hubCss.indexOf("@media(max-width:1320px)");
@@ -413,4 +414,378 @@ test("learning-hub.css 清理串扰、非法 -var()、双栏独立滚动、对�
     posMedia1320 > 0 && posMedia1320 < posMedia880 && posMedia880 < posContainer740 && posContainer740 < posMedia520,
     "学习导航断点必须按 1320 -> 880 -> 740 -> 520 严格降序排列，避免宽断点覆盖窄容器",
   );
+});
+
+test("审阅中心按 unavailable_reason 准确展示文案，不将窗口轮换误报为依据不可读取", async () => {
+  const h = createHarness({
+    style: [
+      {
+        signal_id: "s-rotated",
+        source_kind: "conversation_input",
+        proposal: "窗口轮换条目",
+        created_at: "2026-11-30T10:00:00+08:00",
+        actions: ["reject"],
+        unavailable_reason: "expression_rule_window_rotated",
+        view_token: "t-rot",
+        evidence: [],
+      },
+      {
+        signal_id: "s-revoked",
+        source_kind: "conversation_input",
+        proposal: "样本已撤回条目",
+        created_at: "2026-11-30T09:00:00+08:00",
+        actions: ["reject"],
+        unavailable_reason: "expression_rule_review_revoked",
+        view_token: "t-rev",
+        evidence: [],
+      },
+      {
+        signal_id: "s-damaged",
+        source_kind: "conversation_input",
+        proposal: "依据损坏条目",
+        created_at: "2026-11-30T08:00:00+08:00",
+        actions: ["reject"],
+        unavailable_reason: "expression_sample_changed",
+        view_token: "t-dmg",
+        evidence: [],
+      },
+      {
+        signal_id: "s-unknown",
+        source_kind: "conversation_input",
+        proposal: "未知原因条目",
+        created_at: "2026-11-30T07:00:00+08:00",
+        actions: ["reject"],
+        unavailable_reason: "some_legacy_reason",
+        view_token: "t-unk",
+        evidence: [],
+      },
+    ],
+  });
+  await h.mount();
+
+  const detailHtml = () => h.root.innerHTML.slice(h.root.innerHTML.indexOf('<article class="lh-review-detail">'));
+
+  h.click("[data-review-select]", {reviewSelect: "role-a::style::s-rotated"});
+  assert.match(detailHtml(), /该条目所属会话窗口已轮换，无法在当前窗口采纳。/);
+  assert.doesNotMatch(detailHtml(), /依据已不可读取，只能驳回。/);
+
+  h.click("[data-review-select]", {reviewSelect: "role-a::style::s-revoked"});
+  assert.match(detailHtml(), /相关样本审批已撤回或驳回，无法采纳。/);
+
+  h.click("[data-review-select]", {reviewSelect: "role-a::style::s-damaged"});
+  assert.match(detailHtml(), /依据原文已不可读取，无法采纳，只能驳回。/);
+
+  h.click("[data-review-select]", {reviewSelect: "role-a::style::s-unknown"});
+  assert.match(detailHtml(), /依据已不可读取，只能驳回。/);
+
+  h.page.unmount();
+});
+
+test("进展核实因目标升版过期时展示真实标题与清晰版本提示，仅目标真不可读时兜底目标已不可读取", async () => {
+  const h = createHarness({
+    growth: [
+      {
+        review_id: "g-stale-v3",
+        growth_id: "goal-water",
+        growth_title: "每天喝水 2000ml",
+        base_revision: 2,
+        current_revision: 3,
+        current_state: "active",
+        progress_note: null,
+        created_at: "2026-12-01T12:00:00+08:00",
+        actions: ["reject"],
+        unavailable_reason: "growth_revision_conflict",
+        view_token: "t-v3",
+        evidence: [],
+      },
+      {
+        review_id: "g-stale-legacy",
+        growth_id: "goal-sleep",
+        growth_title: "规律作息",
+        base_revision: 2,
+        progress_note: null,
+        created_at: "2026-12-01T11:30:00+08:00",
+        actions: ["reject"],
+        unavailable_reason: "growth_revision_conflict",
+        view_token: "t-leg",
+        evidence: [],
+      },
+      {
+        review_id: "g-stale-achieved",
+        growth_id: "goal-done",
+        growth_title: "完成水彩初阶练习",
+        base_revision: 2,
+        current_revision: 3,
+        current_state: "achieved",
+        progress_note: null,
+        created_at: "2026-12-01T11:00:00+08:00",
+        actions: ["reject"],
+        unavailable_reason: "growth_revision_conflict",
+        view_token: "t-ach",
+        evidence: [],
+      },
+      {
+        review_id: "g-receipt-changed",
+        growth_id: "goal-water",
+        growth_title: "每天喝水 2000ml",
+        base_revision: 2,
+        current_revision: 2,
+        current_state: "active",
+        progress_note: null,
+        created_at: "2026-12-01T10:30:00+08:00",
+        actions: ["reject"],
+        unavailable_reason: "growth_progress_receipt_changed",
+        view_token: "t-rcpt",
+        evidence: [],
+      },
+      {
+        review_id: "g-review-gone",
+        growth_id: "goal-water",
+        growth_title: "每天喝水 2000ml",
+        base_revision: 2,
+        progress_note: null,
+        created_at: "2026-12-01T10:00:00+08:00",
+        actions: ["reject"],
+        unavailable_reason: "growth_progress_review_unavailable",
+        view_token: "t-gone",
+        evidence: [],
+      },
+      {
+        review_id: "g-scope-mismatch",
+        growth_id: "goal-water",
+        growth_title: "每天喝水 2000ml",
+        base_revision: 2,
+        progress_note: null,
+        created_at: "2026-12-01T09:30:00+08:00",
+        actions: ["reject"],
+        unavailable_reason: "source_scope_mismatch",
+        view_token: "t-scope",
+        evidence: [],
+      },
+      {
+        review_id: "g-deleted",
+        growth_id: "goal-missing",
+        growth_title: null,
+        base_revision: 2,
+        progress_note: null,
+        created_at: "2026-12-01T09:00:00+08:00",
+        actions: ["reject"],
+        unavailable_reason: "growth_record_unavailable",
+        view_token: "t-del",
+        evidence: [],
+      },
+      {
+        review_id: "g-unknown",
+        growth_id: "goal-unknown",
+        growth_title: null,
+        base_revision: 2,
+        progress_note: null,
+        created_at: "2026-12-01T08:30:00+08:00",
+        actions: ["reject"],
+        unavailable_reason: "some_unknown_growth_reason",
+        view_token: "t-unk-g",
+        evidence: [],
+      },
+    ],
+  });
+  await h.mount();
+
+  const detailHtml = () => h.root.innerHTML.slice(h.root.innerHTML.indexOf('<article class="lh-review-detail">'));
+
+  h.click("[data-review-select]", {reviewSelect: "role-a::growth::g-stale-v3"});
+  assert.match(detailHtml(), /<h2>每天喝水 2000ml<\/h2>/);
+  assert.doesNotMatch(detailHtml(), /目标已不可读取/);
+  assert.match(detailHtml(), /该成长目标已更新至第 3 版，这条基于第 2 版的进展建议已过期，直接驳回清理即可。/);
+  assert.doesNotMatch(detailHtml(), /依据已不可读取，只能驳回。/);
+  assert.doesNotMatch(detailHtml(), /data-review-stage="accept"/);
+  assert.match(detailHtml(), /data-review-stage="reject"/);
+
+  h.click("[data-review-select]", {reviewSelect: "role-a::growth::g-stale-legacy"});
+  assert.match(detailHtml(), /<h2>规律作息<\/h2>/);
+  assert.doesNotMatch(detailHtml(), /目标已不可读取/);
+  assert.match(detailHtml(), /该成长目标已更新至新版本，这条基于旧版本的进展建议已过期，直接驳回清理即可。/);
+
+  h.click("[data-review-select]", {reviewSelect: "role-a::growth::g-stale-achieved"});
+  assert.match(detailHtml(), /<h2>完成水彩初阶练习<\/h2>/);
+  assert.match(detailHtml(), /该成长目标已达成（当前第 3 版），这条基于第 2 版的进展建议已过期，直接驳回清理即可。/);
+
+  h.click("[data-review-select]", {reviewSelect: "role-a::growth::g-receipt-changed"});
+  assert.match(detailHtml(), /<h2>每天喝水 2000ml<\/h2>/);
+  assert.match(detailHtml(), /这条进展对应的原始经历记录已变更或撤回，无法再采纳，只能驳回。/);
+
+  h.click("[data-review-select]", {reviewSelect: "role-a::growth::g-review-gone"});
+  assert.match(detailHtml(), /这条进展审阅记录已失效，请刷新列表或驳回清理。/);
+
+  h.click("[data-review-select]", {reviewSelect: "role-a::growth::g-scope-mismatch"});
+  assert.match(detailHtml(), /原始依据所属会话范围与当前视图不一致，无法采纳，只能驳回。/);
+
+  h.click("[data-review-select]", {reviewSelect: "role-a::growth::g-deleted"});
+  assert.match(detailHtml(), /<h2>目标已不可读取<\/h2>/);
+  assert.match(detailHtml(), /对应的成长目标已不存在或不在当前授权范围内，无法采纳，只能驳回。/);
+
+  h.click("[data-review-select]", {reviewSelect: "role-a::growth::g-unknown"});
+  assert.match(detailHtml(), /<h2>目标已不可读取<\/h2>/);
+  assert.match(detailHtml(), /依据已不可读取，只能驳回。/);
+
+  h.page.unmount();
+});
+
+test("审阅中心单击乐观增量更新 0 次 GET 扇出，批量风格裁决合并为单次 /style/command/batch 请求", async () => {
+  const now = "2026-12-29T10:00:00+08:00";
+  const getCalls = [];
+  const postCalls = [];
+  const styleItems = [
+    {signal_id: "s1", dimension: "punctuation", source_kind: "conversation_input", proposal: "句尾轻停顿",
+      observation: "轻松回复时常用波浪号", confidence: 0.9, prereview_tier: "A",
+      expression: {kind: "style", pattern: "好呀~", situation: "轻松回应"},
+      created_at: now, actions: ["adopt", "reject"], view_token: "tok-1", evidence: ["好呀~", "行呀~"]},
+    {signal_id: "s2", dimension: "diction", source_kind: "conversation_input", proposal: "口语确认",
+      observation: "确认时简洁说行", confidence: 0.88, prereview_tier: "A",
+      expression: {kind: "style", pattern: "行吧", situation: "确认小事"},
+      created_at: "2026-12-29T09:50:00+08:00", actions: ["adopt", "reject"], view_token: "tok-2", evidence: ["行吧", "行吧行吧"]},
+    {signal_id: "s3", dimension: "sentence_rhythm", source_kind: "conversation_input", proposal: "短句接话",
+      observation: "简短自然接话", confidence: 0.86, prereview_tier: "C",
+      expression: {kind: "grammar", pattern: "先确认再补一句", situation: "日常聊天"},
+      created_at: "2026-12-29T09:40:00+08:00", actions: ["adopt", "reject"], view_token: "tok-3", evidence: ["嗯，我看看"]},
+  ];
+  const bridge = {
+    apiGet: async route => {
+      getCalls.push(route);
+      return {status: "ok", data: {items: route.endsWith("/style") ? styleItems.slice() : [], next_cursor: null}};
+    },
+    apiPost: async (route, body) => {
+      postCalls.push({route, body});
+      if (route.endsWith("/style/command/batch")) {
+        return {status: "ok", data: {
+          results: body.items.map(it => ({signal_id: it.signal_id, ok: true, state: it.action === "adopt" ? "adopted" : "rejected"})),
+          succeeded: body.items.length, failed: 0,
+        }};
+      }
+      return {status: "ok", data: {signal_id: body.signal_id, state: "adopted", counts_delta: {pending: -1, adopted: 1}}};
+    },
+  };
+  const listeners = new Map();
+  const winListeners = new Map();
+  const root = {
+    isConnected: true, innerHTML: "",
+    ownerDocument: {querySelector: () => null},
+    addEventListener: (k, cb) => listeners.set(k, cb),
+    removeEventListener: k => listeners.delete(k),
+    querySelector: () => null, querySelectorAll: () => [],
+  };
+  const win = {
+    CompanionProduct: {bridgeNow: () => bridge, unwrap: v => v},
+    lucide: {createIcons() {}},
+    addEventListener: (k, cb) => winListeners.set(k, cb),
+    removeEventListener: k => winListeners.delete(k),
+  };
+  const ctx = vm.createContext({window: win, setTimeout, clearTimeout, Date, Math, Number, Object, Array, String, Set, Map});
+  vm.runInContext(reviewSource, ctx);
+  const page = ctx.window.CompanionLearningReviewPage;
+  page.mount(root, {sources: [SOURCE]});
+  for (let i = 0; i < 60 && page.state?.loading; i += 1) await flush();
+  assert.equal(page.state.items.length, 3);
+  const getsAfterMount = getCalls.length;
+
+  // 1. Single click decide via keyboard shortcut 'a' -> 1 POST /style/command, ZERO follow-up GET fanout!
+  winListeners.get("keydown")({
+    key: "a", metaKey: false, ctrlKey: false, altKey: false, defaultPrevented: false,
+    target: {tagName: "BODY", isContentEditable: false, getAttribute: () => null, closest: () => null},
+    preventDefault() {},
+  });
+  for (let i = 0; i < 40 && page.state?.writing; i += 1) await flush();
+  assert.equal(page.state.items.length, 2);
+  assert.equal(getCalls.length, getsAfterMount, "单击审阅不得触发任何全源 GET 扇出刷新");
+  assert.equal(postCalls.length, 1);
+  assert.match(postCalls[0].route, /\/style\/command$/);
+
+  // 2. Batch select remaining 2 items and accept -> ONE POST /style/command/batch, ZERO follow-up GETs!
+  for (const item of page.state.items) {
+    const k = `${item._source.key}::style::${item.signal_id}`;
+    listeners.get("change")({
+      target: {checked: true, closest: s => s === "[data-review-check]" ? {checked: true, dataset: {reviewCheck: k}} : null},
+    });
+  }
+  listeners.get("click")({target: {closest: s => s === "[data-review-bulk]" ? {dataset: {reviewBulk: "accept"}} : null}});
+  listeners.get("click")({target: {closest: s => s === "[data-review-confirm]" ? {dataset: {reviewConfirm: "yes"}} : null}});
+  for (let i = 0; i < 40 && page.state?.writing; i += 1) await flush();
+  assert.equal(page.state.items.length, 0);
+  assert.equal(getCalls.length, getsAfterMount, "批量审阅不得触发任何全源 GET 扇出刷新");
+  assert.equal(postCalls.length, 2);
+  assert.match(postCalls[1].route, /\/style\/command\/batch$/);
+  assert.equal(postCalls[1].body.items.length, 2);
+  page.unmount();
+});
+
+test("多来源共享同一待审 style signal_id 时，单击与批量裁决跨来源去重且同步摘除兄弟副本", async () => {
+  const dualSources = [
+    {key: "src-1", label: "来源甲", growthApi: `${PREFIX}targets/profile-a/roles/role-a/growth`, replyApi: `${PREFIX}targets/profile-a/roles/role-a/reply`},
+    {key: "src-2", label: "来源乙", growthApi: `${PREFIX}targets/profile-b/roles/role-a/growth`, replyApi: `${PREFIX}targets/profile-b/roles/role-a/reply`},
+  ];
+  const postCalls = [];
+  const styleRows = [
+    {signal_id: "sig-shared-1", proposal: "共享待审规则一", created_at: "2026-12-01T12:00:00Z", actions: ["adopt", "reject"], view_token: "tv-1", evidence: []},
+    {signal_id: "sig-shared-2", proposal: "共享待审规则二", created_at: "2026-12-01T11:00:00Z", actions: ["adopt", "reject"], view_token: "tv-2", evidence: []},
+    {signal_id: "sig-shared-3", proposal: "共享待审规则三", created_at: "2026-12-01T10:00:00Z", actions: ["adopt", "reject"], view_token: "tv-3", evidence: []},
+  ];
+  const bridge = {
+    apiGet: async route => ({status: "ok", data: {items: route.endsWith("/style") ? styleRows.map(r => ({...r})) : [], next_cursor: null}}),
+    apiPost: async (route, body) => {
+      postCalls.push({route, body});
+      if (route.endsWith("/style/command/batch")) {
+        return {status: "ok", data: {
+          results: body.items.map(it => ({signal_id: it.signal_id, ok: true, state: "adopted"})),
+          succeeded: body.items.length, failed: 0,
+        }};
+      }
+      return {status: "ok", data: {signal_id: body.signal_id, state: "adopted"}};
+    },
+  };
+  const listeners = new Map();
+  const winListeners = new Map();
+  const root = {
+    isConnected: true, innerHTML: "",
+    ownerDocument: {querySelector: () => null},
+    addEventListener: (k, cb) => listeners.set(k, cb),
+    removeEventListener: k => listeners.delete(k),
+    querySelector: () => null, querySelectorAll: () => [],
+  };
+  const win = {
+    CompanionProduct: {bridgeNow: () => bridge, unwrap: v => v},
+    lucide: {createIcons() {}},
+    addEventListener: (k, cb) => winListeners.set(k, cb),
+    removeEventListener: k => winListeners.delete(k),
+  };
+  const ctx = vm.createContext({window: win, setTimeout, clearTimeout, Date, Math, Number, Object, Array, String, Set, Map});
+  vm.runInContext(reviewSource, ctx);
+  const page = ctx.window.CompanionLearningReviewPage;
+  page.mount(root, {sources: dualSources});
+  for (let i = 0; i < 60 && page.state?.loading; i += 1) await flush();
+  // Both src-1 and src-2 returned all 3 signals -> 6 raw items before deduping on decide
+  assert.equal(page.state.items.length, 6);
+
+  // 1. Single decide on sig-shared-1 drops BOTH src-1 and src-2 copies!
+  winListeners.get("keydown")({
+    key: "a", metaKey: false, ctrlKey: false, altKey: false, defaultPrevented: false,
+    target: {tagName: "BODY", isContentEditable: false, getAttribute: () => null, closest: () => null},
+    preventDefault() {},
+  });
+  for (let i = 0; i < 40 && page.state?.writing; i += 1) await flush();
+  assert.equal(page.state.items.filter(it => it.signal_id === "sig-shared-1").length, 0, "sibling copy of sig-shared-1 must be dropped");
+  assert.equal(page.state.items.length, 4);
+
+  // 2. Select all 4 remaining items (2 signals x 2 sources) -> batch deduplicates by signal_id (only 1 POST with 2 unique items!)
+  for (const item of page.state.items) {
+    const k = `${item._source.key}::style::${item.signal_id}`;
+    listeners.get("change")({
+      target: {checked: true, closest: s => s === "[data-review-check]" ? {checked: true, dataset: {reviewCheck: k}} : null},
+    });
+  }
+  listeners.get("click")({target: {closest: s => s === "[data-review-bulk]" ? {dataset: {reviewBulk: "accept"}} : null}});
+  listeners.get("click")({target: {closest: s => s === "[data-review-confirm]" ? {dataset: {reviewConfirm: "yes"}} : null}});
+  for (let i = 0; i < 40 && page.state?.writing; i += 1) await flush();
+  assert.equal(page.state.items.length, 0, "all duplicate sibling items must be cleared after batch");
+  assert.equal(postCalls.length, 2, "must NOT send duplicate POST to second source");
+  assert.equal(postCalls[1].body.items.length, 2, "batch payload must contain each unique signal_id once");
+  page.unmount();
 });

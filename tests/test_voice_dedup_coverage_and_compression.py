@@ -261,11 +261,16 @@ class VoiceSemanticCoverageTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(spoken, ["晚安，早点睡吧。"])
         self.assertEqual([type(part) for part in result.chain], [Record])
 
-        # User requested text-only: must NOT fall back to voice.
+        # User requested text-only (authoritative TurnIntentBundle): must NOT fall back to voice.
+        from companion_v2.decision.turn_intent_bundle import parse_turn_intent_bundle
+
         spoken = []
         event2 = FakeEvent()
-        prepared2 = {"context": object(), "event_id": "fb-2", "event_ref": "fb-2",
-                     "voice_reply_policy": policy, "native_input": NS(text="这次只发文字，不要语音")}
+        prepared2 = {
+            "context": object(), "event_id": "fb-2", "event_ref": "fb-2",
+            "voice_reply_policy": policy, "native_input": NS(text="这次只发文字，不要语音"),
+            "laya_turn_bundle": parse_turn_intent_bundle({"media_request": "text_only"}),
+        }
         prepare_core_reply_event(event2, prepared2, authorize=_allow)
         result2 = await prepare_core_reply_voice_message(
             event2, prepared2, MessageChain(chain=[Plain("好的，只发文字。")]),
@@ -295,7 +300,11 @@ class VoiceSemanticCoverageTests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertTrue(policy.uses_model_tags)
         response = LLMResponse(role="assistant", completion_text="这是一段普通回复。")
-        self.assertTrue(_should_repair({"prepared": {"voice_reply_policy": policy}}, response))
+        # Ambient partial turn with 0 authored tags does not force repair; explicit request still repairs.
+        self.assertFalse(_should_repair({"prepared": {"voice_reply_policy": policy}}, response))
+        self.assertTrue(
+            _should_repair({"prepared": {"voice_reply_policy": policy, "voice_explicit_request": True}}, response)
+        )
 
         provider = NS(
             provider_config={"type": "fishaudio_tts_api", "model": "drama-3"},
@@ -479,6 +488,46 @@ class VoiceCompressionAndFaultIsolationTests(unittest.IsolatedAsyncioTestCase):
         self.assertGreaterEqual(len(records), 2)
         self.assertEqual(report["failed"], 0)
         self.assertEqual("".join(r.text for r in records), long_chunk)
+
+    def test_read_audio_unlinks_one_shot_fishaudio_temp_files_in_finally(self):
+        raw_wav = _synth_wav_bytes(0.2)
+        with TemporaryDirectory(prefix="companion-v2-temp-") as tmp, \
+                TemporaryDirectory(prefix="companion-v2-data-") as data_dir:
+            fish_ok = Path(tmp) / "fishaudio_tts_api_20261130_01.wav"
+            fish_ok.write_bytes(raw_wav)
+            fish_big = Path(tmp) / "fishaudio_tts_api_20261130_02.wav"
+            fish_big.write_bytes(raw_wav)
+            regular_temp = Path(tmp) / "audio.wav"
+            regular_temp.write_bytes(raw_wav)
+            data_file = Path(data_dir) / "fishaudio_tts_api_saved.wav"
+            data_file.write_bytes(raw_wav)
+
+            with patch("astrbot_host.voice.get_astrbot_temp_path", return_value=tmp), \
+                    patch("astrbot_host.voice.get_astrbot_data_path", return_value=data_dir):
+                # 1. Normal read unlinks disposable fishaudio_tts_api_* file in temp dir.
+                result = _read_audio(fish_ok)
+                self.assertEqual(result, raw_wav)
+                self.assertFalse(fish_ok.exists())
+
+                # 2. Oversize error still unlinks the disposable temp file via finally.
+                with patch("astrbot_host.voice.MAX_RAW_AUDIO_BYTES", 64), \
+                        self.assertLogs("astrbot_host.voice", level="WARNING"):
+                    with self.assertRaises(VoiceAudioTooLargeError):
+                        _read_audio(fish_big)
+                self.assertFalse(fish_big.exists())
+
+                # 3. Non-fishaudio temp files and files under data dir are never deleted.
+                self.assertEqual(_read_audio(regular_temp), raw_wav)
+                self.assertTrue(regular_temp.exists())
+                self.assertEqual(_read_audio(data_file, allow_data=True), raw_wav)
+                self.assertTrue(data_file.exists())
+
+                # 4. Transient unlink OSError does not fail an already-read voice payload.
+                fish_locked = Path(tmp) / "fishaudio_tts_api_locked.wav"
+                fish_locked.write_bytes(raw_wav)
+                with patch.object(Path, "unlink", side_effect=OSError("file in use")):
+                    self.assertEqual(_read_audio(fish_locked), raw_wav)
+                self.assertTrue(fish_locked.exists())
 
 
 if __name__ == "__main__":

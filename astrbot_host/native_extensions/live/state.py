@@ -8,15 +8,21 @@ not a plugin discovery or compatibility bridge.
 
 from __future__ import annotations
 
+import asyncio
+import copy
 import json
 import os
 from pathlib import Path
+import threading
 import time
 from types import SimpleNamespace
 from typing import Any
 
 
 SCHEMA = "companion.live-state.v1"
+DEFAULT_SAVE_DEBOUNCE_SECONDS = 5.0
+DEFAULT_VIEWER_TTL_DAYS = 30
+_VIEWER_PRUNE_INTERVAL_SECONDS = 3600.0
 
 
 def _empty_state() -> dict[str, Any]:
@@ -52,6 +58,13 @@ class LiveStateStore:
         self.data = self._load()
         self._profile_refresh_at = 0.0
         self._profile_route = None
+        self._save_lock = threading.Lock()
+        self._save_revision = 0
+        self._last_saved_monotonic = 0.0
+        self._last_viewer_prune_monotonic = 0.0
+        self._saved_revision = 0 if self.path.is_file() else -1
+        self._debounce_task: asyncio.Task | None = None
+        self._debounce_seconds = DEFAULT_SAVE_DEBOUNCE_SECONDS
         # Existing activity code uses the owner object as a narrow data service.
         # Keeping this facade local makes it impossible to accidentally discover
         # another AstrBot plugin at runtime.
@@ -89,13 +102,142 @@ class LiveStateStore:
         state["schema"] = SCHEMA
         return state
 
-    def save(self) -> None:
+    def prune_stale_viewers(self, *, ttl_days: int = DEFAULT_VIEWER_TTL_DAYS, now_ts: float | None = None) -> int:
+        """Evict viewer observation/activity records inactive for more than *ttl_days*."""
+        cutoff = (float(now_ts) if now_ts is not None else time.time()) - (max(1, int(ttl_days)) * 86400.0)
+        nested = self.data.get("live_stream_companion")
+        if not isinstance(nested, dict):
+            return 0
+        removed = 0
+        # Twitch (and any other per-platform writer) stores the same viewer
+        # buckets under ``platforms.<name>``; prune every platform's copy too.
+        containers = [nested]
+        platforms = nested.get("platforms")
+        if isinstance(platforms, dict):
+            containers.extend(item for item in platforms.values() if isinstance(item, dict))
+        for container in containers:
+            for bucket_name in ("viewer_observations", "viewer_activity"):
+                removed += self._prune_viewer_bucket(container, bucket_name, cutoff)
+        return removed
+
+    @staticmethod
+    def _prune_viewer_bucket(container: dict[str, Any], bucket_name: str, cutoff: float) -> int:
+        bucket = container.get(bucket_name)
+        if not isinstance(bucket, dict) or not bucket:
+            return 0
+        removed = 0
+        for key, entry in list(bucket.items()):
+            if not isinstance(entry, dict):
+                continue
+            ts = None
+            for field in ("last_seen", "updated_at", "last_active_at", "timestamp", "ts"):
+                raw = entry.get(field)
+                if type(raw) in (int, float) and raw > 0:
+                    ts = float(raw)
+                    break
+            if ts is not None and ts < cutoff:
+                bucket.pop(key, None)
+                removed += 1
+        return removed
+
+    @property
+    def _dirty(self) -> bool:
+        return self._save_revision > self._saved_revision
+
+    def _serialize_compact(self) -> tuple[int, str]:
         self.data["worldbook_member_profiles"] = self.data.get("profiles", {})
-        self.data_dir.mkdir(parents=True, exist_ok=True)
-        temporary = self.path.with_suffix(".tmp")
-        temporary.write_text(json.dumps(self.data, ensure_ascii=False, indent=2) + "\n",
-                             encoding="utf-8", newline="\n")
-        os.replace(temporary, self.path)
+        return self._save_revision, json.dumps(self.data, ensure_ascii=False, separators=(",", ":")) + "\n"
+
+    def _write_serialized(self, snapshot: tuple[int, str]) -> None:
+        revision, payload = snapshot
+        with self._save_lock:
+            # A newer queued event must not suppress a stop snapshot. Only a
+            # newer durable snapshot can supersede it, and stale workers lose.
+            if revision <= self._saved_revision:
+                return
+            self.data_dir.mkdir(parents=True, exist_ok=True)
+            temporary = self.path.with_suffix(".tmp")
+            temporary.write_text(payload, encoding="utf-8", newline="\n")
+            os.replace(temporary, self.path)
+            self._last_saved_monotonic = time.monotonic()
+            self._saved_revision = revision
+
+    def _prepare_save(self, force: bool) -> tuple[int, str] | None:
+        now_mono = time.monotonic()
+        if now_mono - self._last_viewer_prune_monotonic >= _VIEWER_PRUNE_INTERVAL_SECONDS:
+            self.prune_stale_viewers()
+            self._last_viewer_prune_monotonic = now_mono
+        if not force and self._last_saved_monotonic > 0.0 and (now_mono - self._last_saved_monotonic) < self._debounce_seconds:
+            try:
+                loop = asyncio.get_running_loop()
+            except RuntimeError:
+                loop = None
+            if loop is not None and not loop.is_closed():
+                self.schedule_async_save()
+                return
+        self._save_revision += 1
+        return self._serialize_compact()
+
+    def save(self, *, force: bool = False) -> None:
+        snapshot = self._prepare_save(force)
+        if snapshot is not None:
+            self._write_serialized(snapshot)
+
+    async def _cancel_debounce(self) -> None:
+        task = self._debounce_task
+        if task is not None and task is not asyncio.current_task() and not task.done():
+            self._debounce_task = None
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+
+    async def save_async(self, *, force: bool = False) -> None:
+        """Capture consistent state on the owner loop and await the atomic write off-loop."""
+        if force:
+            await self._cancel_debounce()
+        snapshot = self._prepare_save(force)
+        if snapshot is None:
+            return
+        try:
+            await asyncio.to_thread(self._write_serialized, snapshot)
+        except (OSError, asyncio.CancelledError):
+            # The mutation is already in memory. Retry the write, never the mutation.
+            self.schedule_async_save()
+            raise
+
+    def schedule_async_save(self, *, delay_seconds: float | None = None) -> asyncio.Task | None:
+        """Schedule a coalesced off-loop write (default >= 5s debounce)."""
+        self._save_revision += 1
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return None
+        if loop.is_closed():
+            return None
+        if self._debounce_task is not None and not self._debounce_task.done():
+            return self._debounce_task
+        wait_s = max(0.05, float(self._debounce_seconds if delay_seconds is None else delay_seconds))
+
+        async def _debounced() -> None:
+            try:
+                while self._dirty:
+                    await asyncio.sleep(wait_s)
+                    if self._dirty:
+                        await self.flush_async()
+            finally:
+                if self._debounce_task is asyncio.current_task():
+                    self._debounce_task = None
+
+        self._debounce_task = loop.create_task(_debounced(), name="companion:live-state-debounced-save")
+        return self._debounce_task
+
+    async def flush_async(self) -> None:
+        """Immediately flush any dirty live state off the event loop via ``asyncio.to_thread``."""
+        await self._cancel_debounce()
+        if not self._dirty:
+            return
+        self.prune_stale_viewers()
+        self._last_viewer_prune_monotonic = time.monotonic()
+        await asyncio.to_thread(self._write_serialized, self._serialize_compact())
 
     def _default_nickname(self) -> str:
         settings = getattr(self.controller, "settings", None)

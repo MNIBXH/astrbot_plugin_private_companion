@@ -11,8 +11,10 @@ const read = rel => fs.readFileSync(path.join(ROOT, rel), "utf8");
 test("persona hub trims redundant mode cards and guide bar into a single slim sticky bar", () => {
   const appSource = read("pages/陪伴小屋/app.js");
   const stylesCss = read("pages/陪伴小屋/styles.css");
+  const governance = read("pages/陪伴小屋/index.html").match(/<template data-route-bundle="governance">([\s\S]*?)<\/template>/);
 
-  assert.match(stylesCss, /\.persona-hub-bar\{[^}]*position:sticky;top:0;/);
+  assert.match(governance?.[1] || "", /src="persona-designer-memory\.js/);
+  assert.match(stylesCss, /\.persona-hub-bar\{[^}]*position:sticky;top:var\(--shell-sticky-top,0px\);/);
   assert.doesNotMatch(stylesCss, /\.persona-mode-grid\{/);
   assert.doesNotMatch(stylesCss, /\.persona-guide\{/);
   assert.match(appSource, /class="persona-hub-back" data-self-pane="profile"/);
@@ -60,6 +62,7 @@ test("persona hub trims redundant mode cards and guide bar into a single slim st
     setItem() { throw new Error("SecurityError"); },
   };
   const ctx = vm.createContext({
+    route: "manage", manageTab: "governance", selfPane: "questionnaire",
     localStorage: throwingStorage,
     I: name => `<i data-icon="${name}"></i>`,
     roleName: () => "测试角色",
@@ -80,7 +83,8 @@ test("persona hub trims redundant mode cards and guide bar into a single slim st
       },
     },
   });
-  vm.runInContext(appSource.slice(startHelpers, endHelpers) + "\n" + appSource.slice(startHub, endHub), ctx);
+  const storage = appSource.slice(appSource.indexOf("function safeStorageArea("), appSource.indexOf("let state = structuredClone(initial)"));
+  vm.runInContext(storage + "\n" + appSource.slice(startHelpers, endHelpers) + "\n" + appSource.slice(startHub, endHub), ctx);
 
   assert.equal(vm.runInContext("personaRecreationMode", ctx), "questionnaire");
   const html = ctx.renderPersonaPage();

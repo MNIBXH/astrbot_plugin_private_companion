@@ -7,7 +7,12 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 from uuid import uuid4
+
+from companion_v2.secret_mask import mask_secret
+
+_BEARER_PREFIX_RE = re.compile(r"^(?:bearer\s+)+", re.IGNORECASE)
 
 
 def merged(defaults, saved):
@@ -18,8 +23,12 @@ def merged(defaults, saved):
 
 
 class ExtensionSettings(dict):
+    @staticmethod
+    def data_directory(root: Path | str, extension_id: str) -> Path:
+        return Path(root) / "extensions" / extension_id
+
     def __init__(self, root, extension_id):
-        self.root = Path(root) / "extensions" / extension_id
+        self.root = self.data_directory(root, extension_id)
         self.root.mkdir(parents=True, exist_ok=True)
         self.path = self.root / "config.json"
         packaged = Path(__file__).parent / extension_id
@@ -55,6 +64,21 @@ class ExtensionSettings(dict):
         return any(part in key for part in ("token", "secret", "password", "cookie", "api_key", "access_key",
                                            "sessdata", "auth_code", "authorization"))
 
+    @staticmethod
+    def _strip_bearer_secret(name):
+        key = name.casefold()
+        if any(part in key for part in ("password", "cookie", "sessdata")):
+            return False
+        return any(part in key for part in ("api_key", "access_token", "token", "authorization"))
+
+    @staticmethod
+    def _strip_url_or_model_field(name):
+        key = name.casefold()
+        return (
+            key in {"base_url", "api_base", "url", "endpoint", "proxy", "model"}
+            or key.endswith(("_url", "_base", "_endpoint", "_proxy", "_model"))
+        )
+
     def public(self):
         def redact(value):
             if isinstance(value, dict):
@@ -63,6 +87,7 @@ class ExtensionSettings(dict):
                     result[key] = "" if self.secret(key) else redact(item)
                     if self.secret(key):
                         result[key + "_configured"] = bool(item)
+                        result[key + "_hint"] = mask_secret(item) if item else ""
                 return result
             if type(value) is list:
                 return [redact(item) for item in value]
@@ -72,7 +97,19 @@ class ExtensionSettings(dict):
     def update_fields(self, updates):
         def validate(changes, schema):
             result = {}
+            cleared_secrets = set()
             for key, value in changes.items():
+                if key.startswith("clear_"):
+                    target_key = key[6:]
+                    target_field = schema.get(target_key)
+                    if (isinstance(target_field, dict)
+                            and self.secret(target_key)
+                            and target_field.get("type") in ("string", "text", None)):
+                        if type(value) is not bool:
+                            raise ValueError("invalid setting type: " + key)
+                        if value:
+                            cleared_secrets.add(target_key)
+                        continue
                 field = schema.get(key)
                 if not isinstance(field, dict):
                     raise ValueError("unknown extension setting: " + key)
@@ -114,9 +151,25 @@ class ExtensionSettings(dict):
                                 values["__template_key"] = template
                             rows.append(values)
                         value = rows
-                    if self.secret(key) and value == "":
+                    if type(value) is str:
+                        if self.secret(key):
+                            cleaned = value.lstrip()
+                            if cleaned and self._strip_bearer_secret(key):
+                                cleaned = _BEARER_PREFIX_RE.sub("", cleaned).strip()
+                            else:
+                                cleaned = cleaned.strip()
+                            if cleaned == "":
+                                continue
+                            value = cleaned
+                        elif self._strip_url_or_model_field(key):
+                            value = value.strip()
+                    elif self.secret(key) and value == "":
                         continue
                     result[key] = value
+            for secret_key in cleared_secrets:
+                if secret_key in result and result[secret_key]:
+                    raise ValueError("conflicting secret update and clear: " + secret_key)
+                result[secret_key] = ""
             return result
         checked = validate(updates, self.schema)
         json.dumps(checked, allow_nan=False)
