@@ -1,20 +1,131 @@
 """Private life management, provenance and concurrent persona routing."""
 
 import asyncio
+import json
 from datetime import timedelta
+from threading import Event
 import unittest
 from unittest.mock import patch
 
 from tests.multi_life_support import MultiLifeFixture
 from tests.group_host_support import group_config
+from tests.test_core_reply_owner_tools import NativeOwnerCalls
+from astrbot_host.core_reply_tool_execution import executor_for
 from astrbot_host.management_identity import dashboard_operator
 from companion_v2.execution.models import digest
+from companion_v2.host.tick_offload import _scan_life_routine_sync
 from companion_v2.role_work.life.management import RoleLifeManagement
+from companion_v2.role_work.models import RoleActivityState
 from companion_v2.identity_policy.models import AuthorizationTier
 from companion_v2.identity_policy.object_access import ObjectAccessPolicy
 
 
-class MultiLifeTests(MultiLifeFixture, unittest.IsolatedAsyncioTestCase):
+class MultiLifeTests(NativeOwnerCalls, MultiLifeFixture, unittest.IsolatedAsyncioTestCase):
+    async def test_reading_uses_bounded_completed_earlier_spans_of_one_book(self):
+        await self.initialize()
+        await self.enable(reading_previous_chars=20)
+        text = "".join(part.rjust(6000, "。") for part in ("红线在门后", "他以为是绳", "回想那根线", "秘密在明天"))
+        await self.command("add_text", title="小院", text=text)
+        parts = sorted((await self.status())["reading_activities"], key=lambda item: item["start_offset"])
+        await self.start()
+        prompts = []
+
+        async def capture(payload, tools):
+            for message in payload["messages"]:
+                if message["role"] == "user":
+                    for material in json.loads(message["content"]).get("materials", []):
+                        if material["purpose"] == "original_reading_span":
+                            prompts.append(json.loads(material["text"]))
+            return await self.model(payload, tools)
+
+        self.native.provider.client.state.behavior = capture
+        for index in (0, 1, 3, 2):
+            await self.command("read", key=f"span-{index}", item=parts[index])
+            await self.settled()
+        self.assertEqual(len(prompts), 4)
+        self.assertNotIn("previous_read_excerpts", prompts[0])
+        excerpts = prompts[-1]["previous_read_excerpts"]
+        self.assertEqual([item["end"] for item in excerpts], [6000, 12000])
+        self.assertEqual(sum(len(item["text"]) for item in excerpts), 20)
+        self.assertTrue(excerpts[0]["text"].endswith("红线在门后"))
+        self.assertNotIn("秘密在明天", str(prompts[-1]))
+        self.assertEqual(sum(bool(item["reflection"]) for item in (await self.status())["reading_activities"]), 4)
+
+    async def test_native_bookshelf_reads_and_starts_only_the_current_role_next_part(self):
+        self.app = await self.initialize()
+        await self.enable(reading_enabled=True)
+        await self.enable("second")
+        own = await self.book()
+        other = await self.book("second")
+        await self.start()
+
+        event = self.event(identifier="native-bookshelf", text="我给你放了本书，你看看")
+        _prepared, request = await self.bind(event)
+        shelf = await self.call(event, request, "role.bookshelf.list", {}, "shelf")
+        self.assertEqual(shelf["books"], [{
+            "title": "firstrole-a", "completed_segments": 0, "total_segments": 1,
+            "reading_now": False, "next_activity_id": own["activity_id"],
+        }], shelf)
+        self.assertEqual(self.native.provider.client.state.calls, [])
+        denied = await self.call(event, request, "role.bookshelf.start",
+                                 {"activity_id": other["activity_id"]}, "wrong-role")
+        self.assertEqual(denied["state"], "failed", denied)
+
+        arguments = {"activity_id": own["activity_id"]}
+        started = await self.call(event, request, "role.bookshelf.start", arguments, "read-this")
+        self.assertEqual(started["reading_state"], "started", started)
+        replay = await self.call(event, request, "role.bookshelf.start", arguments, "read-this")
+        self.assertTrue(replay["replayed"], replay)
+        await self.settled()
+
+        completed = await self.call(event, request, "role.bookshelf.list", {"query": "《firstrole-a》"}, "read-shelf")
+        self.assertEqual(completed["books"][0]["completed_segments"], 1, completed)
+        self.assertIsNone(completed["books"][0]["next_activity_id"])
+        self.assertEqual((await self.status("second"))["activities"][0]["state"], "planned")
+        self.assertEqual(len(self.native.provider.client.state.calls), 1)
+
+    async def test_committed_reading_survives_a_cancelled_tool_and_earlier_maintenance_snapshot(self):
+        self.app = await self.initialize()
+        await self.enable(reading_enabled=True)
+        book = await self.book()
+        await self.start()
+        event = self.event(identifier="bookshelf-interrupted", text="现在开读吧")
+        prepared, request = await self.bind(event)
+        arguments = {"activity_id": book["activity_id"]}
+        executor = executor_for(self.app)
+        local = executor.local
+        loop = asyncio.get_running_loop()
+        committed = asyncio.Event()
+        allow_return = Event()
+
+        def pause_after_commit(*args):
+            result = local(*args)
+            loop.call_soon_threadsafe(committed.set)
+            if not allow_return.wait(10):
+                raise TimeoutError("test did not release the committed command")
+            return result
+
+        with patch.object(executor, "local", side_effect=pause_after_commit):
+            pending = asyncio.create_task(self.call(event, request, "role.bookshelf.start", arguments, "read"))
+            try:
+                await asyncio.wait_for(committed.wait(), timeout=8)
+                pending.cancel()
+                with self.assertRaises(asyncio.CancelledError):
+                    await pending
+                life = self.app.life_runtime.for_context(prepared["context"])
+                await asyncio.to_thread(_scan_life_routine_sync, life, frozenset(), False,
+                                        frozenset(), check_config=False)
+                activity = await asyncio.to_thread(life.activity, book["activity_id"])
+                self.assertIs(activity.state, RoleActivityState.ACTIVE)
+            finally:
+                allow_return.set()
+
+        await self.until(lambda: len(self.native.provider.client.state.calls) == 1)
+        await self.settled()
+        self.assertEqual((await self.status())["activities"][0]["state"], "completed")
+        replay = await self.call(event, request, "role.bookshelf.start", arguments, "read")
+        self.assertTrue(replay["replayed"], replay)
+
     async def test_inventory_private_routes_and_two_accounts_two_personas_keep_own_books(self):
         app = await self.initialize(group_config())
         ids, receipts = set(), set()
@@ -147,11 +258,16 @@ class MultiLifeTests(MultiLifeFixture, unittest.IsolatedAsyncioTestCase):
         self.clock.advance(timedelta(seconds=60))
         app.notify()
         await self.until(lambda: any(a.work.kind == "sleep" and a.state.value == "completed" for a in self.routine("second", "role-b").activities()))
+        for target, role, _ in pairs:
+            routine = self.routine(target, role)
+            sleep = next(a for a in routine.activities() if a.work.kind == "sleep")
+            await self.until(lambda: sleep.activity_id in routine.results)
         await self.settled()
         for target, role, persona in pairs:
             status = await self.status(target, role)
             dreams = [j for j in status["journals"] if j["kind"] == "dream"]
             self.assertEqual(len(dreams), 1, status)
+            self.assertEqual(status["sleep_activities"][0]["dream_state"], "active")
             self.assertIn(persona, dreams[0]["body"])
             self.assertIsNone((await self.status(target, role))["failure_code"])
         generations = app.configuration.store.read_all(

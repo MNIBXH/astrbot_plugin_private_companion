@@ -20,11 +20,35 @@ from companion_v2.execution.service import TaskSupervisor, outcome
 from companion_v2.conversation.messages import source_from_document
 from companion_v2.conversation.native_tool_media import publish_native_images, read_native_images
 from companion_v2.conversation.media.generated import IMAGE_ACTIONS
-from companion_v2.conversation.tool_failures import failure_guidance, retry_disposition_for
+from companion_v2.conversation.tool_failures import (
+    failure_guidance,
+    retry_disposition_for,
+    sanitize_upstream_detail,
+)
 from companion_v2.sources.dependencies import link
 
 
 logger = logging.getLogger(__name__)
+_GENERIC_PROXY_CALL_IDS = frozenset({"astrbot_invoke_tool", "astrbot_tool_search"})
+
+
+def _is_generic_tool_call_id(call_id, action: str) -> bool:
+    """Return True when the provider reused a generic tool/proxy name as call_id."""
+    if not isinstance(call_id, str):
+        return False
+    normalized = call_id.strip()
+    if not normalized:
+        return True
+    if normalized in _GENERIC_PROXY_CALL_IDS or normalized == action:
+        return True
+    if normalized.startswith("companion_v2_"):
+        return True
+    expected_native = "companion_v2_" + re.sub(r"[^a-zA-Z0-9_]", "_", str(action or ""))
+    if len(expected_native) > 64:
+        expected_native = expected_native[:47] + "_" + digest(str(action or ""))[:16]
+    return normalized == expected_native
+
+
 def supports_native_external(action):
     return True
 
@@ -72,20 +96,52 @@ class CoreReplyToolExecutor:
                 "ON CONFLICT(key) DO UPDATE SET value = excluded.value", (self._key(row["invocation_id"]), encode(row)))
 
     def _existing(self, session, call_id, action, arguments, *, external=False):
-        identifier = "native-tool-" + digest([session.turn_id, call_id])
-        saved = self.runtime.read_one("SELECT value FROM runtime_metadata WHERE key = ?", (self._key(identifier),))
-        if saved is not None:
-            row = json.loads(saved["value"])
-            if (row["origin_key"], row["action"], row["arguments_json"]) != (session.context.key, action, encode(arguments)):
-                raise TaskError("tool_call_conflict", "a native call ID cannot change its original arguments")
-            return identifier, row
+        canonical_args = encode(arguments)
+        if _is_generic_tool_call_id(call_id, action):
+            existing = self.runtime.read_one(
+                """SELECT value FROM runtime_metadata WHERE key LIKE ?
+                AND json_extract(value, '$.origin_key') = ?
+                AND json_extract(value, '$.turn_id') = ?
+                AND json_extract(value, '$.call_id') = ?
+                AND json_extract(value, '$.action') = ?
+                AND json_extract(value, '$.arguments_json') = ?
+                LIMIT 1""",
+                (PREFIX + "%", session.context.key, session.turn_id, call_id, action, canonical_args),
+            )
+            if existing is not None:
+                row = json.loads(existing["value"])
+                return row["invocation_id"], row
+            prior_count_row = self.runtime.read_one(
+                """SELECT COUNT(*) AS n FROM runtime_metadata WHERE key LIKE ?
+                AND json_extract(value, '$.origin_key') = ?
+                AND json_extract(value, '$.turn_id') = ?
+                AND json_extract(value, '$.call_id') = ?""",
+                (PREFIX + "%", session.context.key, session.turn_id, call_id),
+            )
+            seq = int(prior_count_row["n"]) if prior_count_row is not None and prior_count_row["n"] is not None else 0
+            args_digest = digest([action, canonical_args])
+            identifier = "native-tool-" + digest([session.turn_id, call_id, seq, action, args_digest])
+            saved = self.runtime.read_one("SELECT value FROM runtime_metadata WHERE key = ?", (self._key(identifier),))
+            if saved is not None:
+                row = json.loads(saved["value"])
+                if (row["origin_key"], row["action"], row["arguments_json"]) != (session.context.key, action, canonical_args):
+                    raise TaskError("tool_call_conflict", "a native call ID cannot change its original arguments")
+                return identifier, row
+        else:
+            identifier = "native-tool-" + digest([session.turn_id, call_id])
+            saved = self.runtime.read_one("SELECT value FROM runtime_metadata WHERE key = ?", (self._key(identifier),))
+            if saved is not None:
+                row = json.loads(saved["value"])
+                if (row["origin_key"], row["action"], row["arguments_json"]) != (session.context.key, action, canonical_args):
+                    raise TaskError("tool_call_conflict", "a native call ID cannot change its original arguments")
+                return identifier, row
         if external:
             return identifier, None
         unresolved = self.runtime.read_one("""SELECT value FROM runtime_metadata WHERE key LIKE ?
             AND json_extract(value, '$.origin_key') = ? AND json_extract(value, '$.action') = ?
             AND json_extract(value, '$.arguments_json') = ?
             AND json_extract(value, '$.state') IN ('queued', 'running', 'unknown') LIMIT 1""",
-            (PREFIX + "%", session.context.key, action, encode(arguments)))
+            (PREFIX + "%", session.context.key, action, canonical_args))
         if unresolved is not None:
             raise TaskError("external_effect_unresolved", "resolve the original unknown operation before repeating it")
         return identifier, None
@@ -105,22 +161,54 @@ class CoreReplyToolExecutor:
             return result
 
     async def local_async(self, session, call_id, action, arguments, command, *, effectful=False):
-        """Track another SQLite owner's awaited command without replaying uncertainty."""
+        _, result = await self.local_async_operation(
+            session, call_id, action, arguments, lambda _: command(), effectful=effectful,
+        )
+        return result
+
+    async def local_async_operation(self, session, call_id, action, arguments, command, *, effectful=False):
+        """Keep the provider call ID for dispatch and a distinct ID for the owner's records."""
+        ephemeral_read_only = (not effectful) and (not getattr(session, "_persist_group_dir", True))
+        if ephemeral_read_only:
+            canonical_args = encode(arguments)
+            mem = session.state.setdefault("_ephemeral_tool_invocations", {})
+            key = (call_id, action, canonical_args)
+            prior = mem.get(key)
+            if prior is not None:
+                if prior["state"] in ("succeeded", "failed"):
+                    return prior, {**prior["result"], "replayed": True}
+                return prior, {"state": "unknown", "effect": prior["effect"], "invocation_id": prior["invocation_id"]}
+            identifier = "native-tool-" + digest([session.turn_id, call_id, len(mem), action, canonical_args])
+            owner_call_id = identifier if _is_generic_tool_call_id(call_id, action) else call_id
+            row = {"invocation_id": identifier, "origin_key": session.context.key, "turn_id": session.turn_id,
+                "call_id": call_id, "owner_call_id": owner_call_id, "action": action,
+                "arguments_json": canonical_args, "state": "running", "effect": "none", "result": None}
+            mem[key] = row
+            try:
+                result = await command(owner_call_id)
+                row.update(state=result["state"], effect=result["effect"], result=result)
+                return row, result
+            except BaseException:
+                row.update(state="unknown")
+                raise
         with self.runtime.transaction():
             identifier, prior = self._existing(session, call_id, action, arguments)
             if prior is not None:
+                # Older offers and authoring subcalls used the original provider ID.
                 if prior["state"] in ("succeeded", "failed"):
-                    return {**prior["result"], "replayed": True}
-                return {"state": "unknown", "effect": prior["effect"], "invocation_id": identifier}
+                    return prior, {**prior["result"], "replayed": True}
+                return prior, {"state": "unknown", "effect": prior["effect"], "invocation_id": identifier}
+            owner_call_id = identifier if _is_generic_tool_call_id(call_id, action) else call_id
             row = {"invocation_id": identifier, "origin_key": session.context.key, "turn_id": session.turn_id,
-                "call_id": call_id, "action": action, "arguments_json": encode(arguments), "state": "running",
+                "call_id": call_id, "owner_call_id": owner_call_id, "action": action,
+                "arguments_json": encode(arguments), "state": "running",
                 "effect": "unknown" if effectful else "none", "result": None}
             self._save(row)
         try:
-            result = await command()
+            result = await command(owner_call_id)
             row.update(state=result["state"], effect=result["effect"], result=result)
             self._save(row)
-            return result
+            return row, result
         except BaseException:
             row.update(state="unknown")
             self._save(row)
@@ -138,7 +226,7 @@ class CoreReplyToolExecutor:
         self.external.admit(provider.descriptor, spec.context, at)
         return True
 
-    def _turn_image_limit(self, session):
+    def _turn_image_policy(self, session):
         from companion_v2.conversation.media.output_settings import (
             DEFAULT_MAX_CALLS_PER_TURN,
             effective_settings,
@@ -146,16 +234,72 @@ class CoreReplyToolExecutor:
         try:
             settings = effective_settings(self.runtime, session.context)
             limit = settings.get("max_calls_per_turn", DEFAULT_MAX_CALLS_PER_TURN)
+            delivery_mode = str(settings.get("image_delivery_mode") or "auto_send").strip()
         except Exception:
             limit = DEFAULT_MAX_CALLS_PER_TURN
-        return limit if type(limit) is int else DEFAULT_MAX_CALLS_PER_TURN
+            delivery_mode = "auto_send"
+        resolved_limit = limit if type(limit) is int else DEFAULT_MAX_CALLS_PER_TURN
+        return resolved_limit, delivery_mode
 
-    def _enforce_turn_image_limit(self, session, limit):
-        if type(limit) is not int or limit < 0:
+    def _turn_image_limit(self, session):
+        limit, _delivery_mode = self._turn_image_policy(session)
+        return limit
+
+    @staticmethod
+    def _submitted_review_image_count(session) -> int:
+        state = getattr(session, "state", None)
+        if not isinstance(state, dict):
+            return 0
+        delivered_artifacts: set[str] = set()
+        delivery = state.get("_generated_image_delivery")
+        if isinstance(delivery, dict):
+            delivered_artifacts.update(str(a) for a in (delivery.get("returned_artifacts") or ()) if a)
+            delivered_artifacts.update(str(a) for a in (delivery.get("published_artifacts") or ()) if a)
+            cached = delivery.get("cached") or {}
+            cached_artifacts = delivery.get("cached_artifacts") or {}
+            for locators, status in cached.items():
+                if status in {"returned", "ambiguous_ack"}:
+                    artifact = cached_artifacts.get(locators)
+                    if artifact:
+                        delivered_artifacts.add(str(artifact))
+        review_ledger = state.get("_generated_image_review_ledger")
+        if isinstance(review_ledger, dict):
+            delivered_artifacts.update(
+                str(a) for a in (review_ledger.get("submitted_artifacts") or ()) if a
+            )
+        # Map delivered artifacts back to unique generating call keys so a single multi-image
+        # call never grants more than 1 call credit against ``used`` (which counts tool calls).
+        artifact_to_call = {}
+        for source_map in (delivery, review_ledger):
+            if isinstance(source_map, dict):
+                for offer_key, offer_arts in (source_map.get("offers") or {}).items():
+                    for art in offer_arts or ():
+                        if art:
+                            artifact_to_call[str(art)] = offer_key
+        submitted_call_units = set()
+        for art_id in delivered_artifacts:
+            submitted_call_units.add(artifact_to_call.get(art_id, ("artifact", art_id)))
+        ledger_generated = 0
+        ledger = state.get("_turn_delivery_ledger")
+        entries = getattr(ledger, "entries", None)
+        if isinstance(entries, (list, tuple)):
+            ledger_generated = sum(
+                1
+                for item in entries
+                if getattr(item, "confirmed", False)
+                and getattr(item, "is_current_session", False)
+                and getattr(item, "has_generated_image", False)
+            )
+        return max(len(submitted_call_units), ledger_generated)
+
+    def _enforce_turn_image_limit(self, session, limit, *, delivery_mode: str = "auto_send"):
+        has_turn_cap = type(limit) is int and limit >= 0
+        if not has_turn_cap and delivery_mode != "model_review":
             return
         placeholders = ",".join("?" for _ in IMAGE_ACTIONS)
         row = self.runtime.read_one(
-            f"""SELECT COUNT(*) AS n FROM runtime_metadata
+            f"""SELECT COUNT(*) AS n
+            FROM runtime_metadata
             WHERE key LIKE ?
               AND json_extract(value, '$.origin_key') = ?
               AND json_extract(value, '$.turn_id') = ?
@@ -164,11 +308,19 @@ class CoreReplyToolExecutor:
             (PREFIX + "%", session.context.key, session.turn_id, *IMAGE_ACTIONS),
         )
         used = int(row["n"]) if row is not None and row["n"] is not None else 0
-        if used >= limit:
+        if has_turn_cap and used >= limit:
             raise TaskError(
                 "image_turn_limit_reached",
                 f"this turn has already reached the image generation limit ({limit})",
             )
+        if delivery_mode == "model_review":
+            from .core_reply_image_prompt import MODEL_REVIEW_MAX_REDRAWS_PER_TURN
+            unsubmitted = max(0, used - self._submitted_review_image_count(session))
+            if unsubmitted >= 1 + MODEL_REVIEW_MAX_REDRAWS_PER_TURN:
+                raise TaskError(
+                    "image_turn_limit_reached",
+                    f"this turn has already reached the model_review redraw limit ({MODEL_REVIEW_MAX_REDRAWS_PER_TURN})",
+                )
 
     async def execute(self, session, call_id, action, arguments):
         if self._closed:
@@ -177,7 +329,10 @@ class CoreReplyToolExecutor:
         provider = self.providers.get(action)
         if provider is None:
             raise TaskError("core_external_unavailable", "this action requires an unavailable native adapter")
-        turn_image_limit = self._turn_image_limit(session) if action in IMAGE_ACTIONS else None
+        if action in IMAGE_ACTIONS:
+            turn_image_limit, delivery_mode = self._turn_image_policy(session)
+        else:
+            turn_image_limit, delivery_mode = None, "auto_send"
         with self.runtime.transaction():
             self.external.admit(provider.descriptor, session.context, self.tasks.now())
             identifier, prior = self._existing(session, call_id, action, arguments, external=True)
@@ -188,7 +343,7 @@ class CoreReplyToolExecutor:
                 return prior
             now = self.tasks.now()
             if action in IMAGE_ACTIONS:
-                self._enforce_turn_image_limit(session, turn_image_limit)
+                self._enforce_turn_image_limit(session, turn_image_limit, delivery_mode=delivery_mode)
                 self.application.messages.image_quota.admit_native(session.context, now)
             deadline = now + timedelta(seconds=provider.descriptor.timeout_seconds)
             row = {"invocation_id": identifier, "origin_key": session.context.key, "turn_id": session.turn_id,
@@ -298,13 +453,21 @@ class CoreReplyToolExecutor:
                 link(self.runtime, source.reference, response.dependencies, self.tasks.now())
             images = publish_native_images(self.application.messages, invocation.context, source.reference,
                 invocation.descriptor.tool.action, response.images, at=self.tasks.now()) if response.images else []
-            code = (None if response.state == "succeeded" else response.error_code
-                    or ("external_not_started" if response.state == "failed" else "external_result_unknown"))
+            code = response.error_code
+            if code is None and response.state != "succeeded":
+                code = "external_not_started" if response.state == "failed" else "external_result_unknown"
             retry_disposition = response.retry_disposition or retry_disposition_for(code, response.state)
+            result_doc = {
+                "state": response.state, "effect": response.effect, "invocation_id": invocation.invocation_id,
+                "operation_id": response.operation_id, "receipt_ref": response.receipt_ref,
+                "code": code, "retry_disposition": retry_disposition,
+            }
+            if response.state == "failed":
+                upstream_detail = sanitize_upstream_detail(getattr(response, "error_detail", None))
+                if upstream_detail:
+                    result_doc["upstream_detail"] = upstream_detail
             row.update(state=response.state, effect=response.effect,
-                result={"state": response.state, "effect": response.effect, "invocation_id": invocation.invocation_id,
-                        "operation_id": response.operation_id, "receipt_ref": response.receipt_ref,
-                        "code": code, "retry_disposition": retry_disposition},
+                result=result_doc,
                 source=json.loads(encode(source.reference)) if source is not None else None,
                 source_hash=digest(source) if source is not None else None, images=images)
             self._save(row)
@@ -319,7 +482,23 @@ class CoreReplyToolExecutor:
                                   else "external_result_unknown")
             if result.get("retry_disposition") is None:
                 result["retry_disposition"] = retry_disposition_for(result.get("code"), result["state"])
-            result.update(failure_guidance(result.get("code"), result["state"], action=row["action"]))
+            upstream_detail = (
+                sanitize_upstream_detail(result.get("upstream_detail"))
+                if result.get("state") == "failed"
+                else ""
+            )
+            if upstream_detail:
+                result["upstream_detail"] = upstream_detail
+            else:
+                result.pop("upstream_detail", None)
+            result.update(
+                failure_guidance(
+                    result.get("code"),
+                    result["state"],
+                    action=row["action"],
+                    upstream_detail=upstream_detail,
+                )
+            )
         if row["state"] == "succeeded":
             task = require(self.tasks.read(context, row["task_id"]))
             task_row = self.runtime.read_one("SELECT record_json FROM execution_tasks WHERE task_id = ?",
@@ -343,7 +522,7 @@ class CoreReplyToolExecutor:
                     capability=provider.descriptor.binding.capability,
                     authorizer=_SourceAccess(self.external, provider.descriptor, context), at=self.tasks.now())
             except TaskError as error:
-                return {**result, "material_state": "unavailable", "code": error.code}
+                return {**result, "material_state": "unavailable", "code": result.get("code") or error.code}
             clean = {key: value for key, value in result.items()
                      if not (key in ("code", "retry_disposition") and value is None)}
             clean["ok"] = True
@@ -368,9 +547,9 @@ class CoreReplyToolExecutor:
                 if artifact_ids:
                     clean["artifact_ids"] = artifact_ids
                 clean["status_summary"] = (
-                    f"图片生成成功（共 {image_count} 张），本回执尚未确认投递。请勿重复调用生图工具。"
-                    "用户明确索图且图片符合请求时，请在最终回复前用 send_message_to_user 投递工具给出的缓存原件。"
-                    "仍未投递时，请说明实际原因，避免只回复配文。"
+                    f"图片生成成功（共 {image_count} 张）。请勿重复调用生图工具。"
+                    "若未自动投递且图片符合用户请求，请使用 send_message_to_user 发送工具返回的缓存原件；"
+                    "若已自动投递或无法发送，请结合回执自然回复用户。"
                 )
             return clean
         return result

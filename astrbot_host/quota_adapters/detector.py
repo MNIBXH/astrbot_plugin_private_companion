@@ -28,7 +28,8 @@ DETECT_TOTAL_BUDGET_SECONDS = 4.0
 _OFFICIAL_HOST_RULES: tuple[tuple[tuple[str, ...], str, str, str, str], ...] = (
     (("api.deepseek.com",), "deepseek", "DeepSeek 官方", "CNY", "直接复用 AstrBot DeepSeek 供应商 API Key，无需额外填写凭据。"),
     (("openrouter.ai", "api.openrouter.ai"), "openrouter", "OpenRouter", "USD", "直接复用 AstrBot OpenRouter 供应商 API Key，无需额外填写凭据。"),
-    (("api.siliconflow.cn", "api.siliconflow.com"), "siliconflow", "硅基流动 SiliconFlow", "CNY", "直接复用 AstrBot 硅基流动供应商 API Key，无需额外填写凭据。"),
+    (("api.siliconflow.cn",), "siliconflow", "硅基流动 SiliconFlow", "CNY", "国内站通过模型列表验证 API Key。请在 2027 年 1 月 1 日前换用新版密钥，余额请在硅基流动控制台查看。"),
+    (("api.siliconflow.com",), "siliconflow", "硅基流动 SiliconFlow", "CNY", "直接复用 AstrBot 硅基流动供应商 API Key，无需额外填写凭据。"),
     (("api.moonshot.cn", "api.moonshot.ai"), "moonshot", "Moonshot / Kimi", "CNY", "直接复用 AstrBot Moonshot 供应商 API Key，无需额外填写凭据。"),
 )
 
@@ -55,6 +56,8 @@ class DetectionResult:
     display_type: str = ""
     symbol: str = ""
     quota_per_unit: float = 0.0
+    custom_exchange_rate: float | None = None
+    site_price: float | None = None
     requires_user_id: bool = False
     user_id_header: str = "New-Api-User"
     turnstile_enabled: bool = False
@@ -73,6 +76,8 @@ class DetectionResult:
             "display_type": self.display_type,
             "symbol": self.symbol,
             "quota_per_unit": self.quota_per_unit,
+            "custom_exchange_rate": self.custom_exchange_rate,
+            "site_price": self.site_price,
             "requires_user_id": self.requires_user_id,
             "user_id_header": self.user_id_header,
             "turnstile_enabled": self.turnstile_enabled,
@@ -110,7 +115,7 @@ async def detect_station(
         )
 
     parsed = urlsplit(root)
-    hostname = (parsed.hostname or "").lower()
+    hostname = (parsed.hostname or "").lower().rstrip(".")
 
     # 1. Instant hostname classification for known official providers (0 outbound calls).
     for hosts, adapter_id, label, currency, hint in _OFFICIAL_HOST_RULES:
@@ -207,6 +212,8 @@ async def detect_station(
                     display_type=display_type,
                     symbol=symbol,
                     quota_per_unit=per_unit,
+                    custom_exchange_rate=params.custom_rate if display_type == "CREDIT" else None,
+                    site_price=params.site_price,
                     requires_user_id=requires_uid,
                     user_id_header=uid_header or "New-Api-User",
                     turnstile_enabled=turnstile,

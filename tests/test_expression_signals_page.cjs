@@ -908,3 +908,334 @@ test("窄屏移动端表达规则库顶栏与查重面板顶栏允许自然折�
   assert.ok(dedupeHeadRule && /flex-wrap:\s*wrap/.test(dedupeHeadRule[0]) && /gap:\s*var\(--sp-2\)/.test(dedupeHeadRule[0]));
   assert.ok(capacityRule && !/white-space:\s*nowrap/.test(capacityRule[0]));
 });
+
+test("已启用规则支持置顶锁定、取消置顶、置顶优先排序与置顶停用提醒", async () => {
+  const posts = [];
+  const toasts = [];
+  const stateById = new Map([
+    ["sig-newer", {
+      ...SIGNAL_RULE("sig-newer", {
+        decided_at: "2026-10-09T12:00:00+00:00",
+        pinned: false,
+        actions: ["pin", "retire"],
+      }),
+    }],
+    ["sig-older", {
+      ...SIGNAL_RULE("sig-older", {
+        decided_at: "2026-10-08T08:00:00+00:00",
+        pinned: false,
+        actions: ["pin", "retire"],
+      }),
+    }],
+  ]);
+  const bridge = {
+    apiGet: async () => ({
+      status: "ok",
+      data: {
+        items: [...stateById.values()].map(item => ({...item, actions: [...item.actions]})),
+        next_cursor: null,
+        capacity: {active: 2, limit: 200},
+        counts: {adopted: 2, pending: 0, retired: 0, rejected: 0},
+      },
+    }),
+    apiPost: async (route, body) => {
+      posts.push({route, body});
+      if (route.endsWith("/style/command") && (body.action === "pin" || body.action === "unpin")) {
+        const nextPinned = body.action === "pin";
+        const row = stateById.get(body.signal_id);
+        row.pinned = nextPinned;
+        row.actions = [nextPinned ? "unpin" : "pin", "retire"];
+        return {status: "ok", data: {signal_id: body.signal_id, state: "adopted", pinned: nextPinned, replayed: false}};
+      }
+      return {status: "ok", data: {}};
+    },
+  };
+  const listeners = new Map();
+  const root = {
+    isConnected: true, innerHTML: "", querySelector: () => null, querySelectorAll: () => [],
+    addEventListener: (name, cb) => listeners.set(name, cb),
+    removeEventListener: name => listeners.delete(name),
+  };
+  const window = {
+    CompanionProduct: {bridgeNow: () => bridge, unwrap: value => value},
+    CompanionToast: msg => toasts.push(msg),
+    lucide: {createIcons() {}},
+  };
+  const context = vm.createContext({window, setTimeout, clearTimeout, TextEncoder, JSON, Date, Math,
+    Number, Object, Array, String, URLSearchParams, Set, Map});
+  vm.runInContext(source, context);
+  const page = context.window.CompanionExpressionSignalsPage;
+  const emit = (selector, dataset) => listeners.get("click")?.({target: {closest: probe =>
+    probe === selector ? {dataset} : null}});
+
+  await page.mount(root, {sources: singleSource});
+  await settleSignals(page);
+
+  // Capacity header shows 2 / 200 and link to learning strategy settings
+  assert.match(root.innerHTML, /待审与启用 2 \/ 200/);
+  assert.match(root.innerHTML, /href="#manage\/learning\/strategy"[^>]*>调整容量与自动归档/);
+  assert.ok(root.innerHTML.indexOf("说法 sig-newer") < root.innerHTML.indexOf("说法 sig-older"),
+    "未置顶时较新的规则排在前面");
+  assert.match(root.innerHTML, /data-signal-action="pin" data-id="source-a::sig-older"/);
+
+  // Pin the older rule -> moves to top, shows badge, switches button to unpin, triggers toast
+  emit("[data-signal-action]", {id: "source-a::sig-older", signalAction: "pin"});
+  await settleSignals(page);
+
+  const pinPost = posts.find(call => call.route.endsWith("/style/command") && call.body.action === "pin");
+  assert.ok(pinPost, "点击置顶必须发送 action=pin 到 /style/command");
+  assert.equal(pinPost.body.signal_id, "sig-older");
+  assert.equal(page.state.items.length, 2, "置顶不得把规则移出已启用列表");
+  assert.equal(page.state.items[0].signal_id, "sig-older", "已置顶规则应排在未置顶规则之前");
+  assert.match(root.innerHTML, /已置顶 · 免自动淘汰/);
+  assert.match(root.innerHTML, /data-signal-action="unpin" data-id="source-a::sig-older"/);
+  assert.match(root.innerHTML, /规则已置顶锁定，将免于自动淘汰。/);
+  assert.equal(toasts.at(-1), "规则已置顶锁定，将免于自动淘汰。");
+
+  // Clicking retire on a pinned rule warns that it is pinned
+  emit("[data-signal-action]", {id: "source-a::sig-older", signalAction: "retire"});
+  assert.match(root.innerHTML, /这条规则已置顶锁定，确定要停用吗？/);
+  emit("[data-signal-confirm]", {signalConfirm: "no"});
+
+  // Unpin restores normal state & order
+  emit("[data-signal-action]", {id: "source-a::sig-older", signalAction: "unpin"});
+  await settleSignals(page);
+
+  const unpinPost = posts.find(call => call.route.endsWith("/style/command") && call.body.action === "unpin");
+  assert.ok(unpinPost, "点击取消置顶必须发送 action=unpin");
+  assert.doesNotMatch(root.innerHTML, /已置顶 · 免自动淘汰/);
+  assert.match(root.innerHTML, /已取消置顶锁定。/);
+  assert.equal(toasts.at(-1), "已取消置顶锁定。");
+  assert.ok(root.innerHTML.indexOf("说法 sig-newer") < root.innerHTML.indexOf("说法 sig-older"));
+  page.unmount();
+});
+
+test("已停用标签页突出展示自动择优软归档徽标说明并支持一键恢复启用", async () => {
+  const posts = [];
+  let retiredList = [
+    SIGNAL_RULE("sig-auto-archived", {
+      state: "retired",
+      pinned: false,
+      auto_retired: true,
+      retire_reason: "capacity_auto_evict",
+      actions: ["restore"],
+    }),
+  ];
+  const bridge = {
+    apiGet: async (_route, query) => ({
+      status: "ok",
+      data: {
+        items: query?.state === "retired" ? retiredList : [],
+        next_cursor: null,
+        capacity: {active: 200, limit: 200},
+        counts: {adopted: 200, pending: 0, retired: retiredList.length, rejected: 0},
+      },
+    }),
+    apiPost: async (route, body) => {
+      posts.push({route, body});
+      if (route.endsWith("/style/command") && body.action === "restore") {
+        retiredList = retiredList.filter(item => item.signal_id !== body.signal_id);
+      }
+      return {status: "ok", data: {signal_id: body.signal_id, state: "adopted"}};
+    },
+  };
+  const {page, root, emit} = signalsHarness({bridge});
+  await page.mount(root, {sources: singleSource});
+  await settleSignals(page);
+
+  emit("[data-signal-state]", {signalState: "retired"});
+  await settleSignals(page);
+
+  assert.match(root.innerHTML, /data-signal-auto-retired="true"/);
+  assert.match(root.innerHTML, /自动择优归档/);
+  assert.match(root.innerHTML, /规则库达上限时按低频低分软归档，点击「恢复启用」可随时找回。/);
+  assert.doesNotMatch(root.innerHTML, /capacity_auto_evict/, "不应把内部归档原因码暴露在界面文本里");
+  assert.match(root.innerHTML, /data-signal-action="restore" data-id="source-a::sig-auto-archived"/);
+
+  emit("[data-signal-action]", {id: "source-a::sig-auto-archived", signalAction: "restore"});
+  await settleSignals(page);
+
+  const restorePost = posts.find(call => call.route.endsWith("/style/command") && call.body.action === "restore");
+  assert.ok(restorePost);
+  assert.equal(restorePost.body.signal_id, "sig-auto-archived");
+  assert.match(root.innerHTML, /规则已恢复启用。/);
+  assert.equal(page.state.items.length, 0);
+  page.unmount();
+});
+
+test("配置编辑器为表达规则上限与满库自动软归档提供中文说明与搜索别名", () => {
+  const wbSrc = fs.readFileSync(path.join(__dirname, "..", "pages", "陪伴小屋", "workbench-page.js"), "utf8");
+  const ceSrc = fs.readFileSync(path.join(__dirname, "..", "pages", "陪伴小屋", "config-editor.js"), "utf8");
+  const ctx = vm.createContext({window: {}, document: {}, sessionStorage: {}, Intl, Date, Object});
+  vm.runInContext(wbSrc, ctx);
+  vm.runInContext(ceSrc, ctx);
+  const spec = ctx.window.CompanionConfigEditors.spec["expression.learning"];
+  assert.ok(spec, "expression.learning spec must exist");
+  assert.equal(spec.labels.active_signal_limit, "待审与启用规则上限");
+  assert.match(spec.helps.active_signal_limit, /200/);
+  assert.match(spec.helps.active_signal_limit, /12–480/);
+  assert.equal(spec.labels.auto_eviction_enabled, "满库自动择优软归档");
+  assert.match(spec.helps.auto_eviction_enabled, /默认开启/);
+  assert.match(spec.helps.auto_eviction_enabled, /已停用/);
+  assert.match(spec.helps.auto_eviction_enabled, /置顶锁/);
+  assert.ok(spec.order.includes("auto_eviction_enabled"));
+  const rotation = spec.sections.find(section => section.id === "rotation");
+  assert.ok(rotation && rotation.fields.includes("active_signal_limit") && rotation.fields.includes("auto_eviction_enabled"));
+});
+
+test("expression-signals-page 乐观更新在多状态桶或 stateFilter=all 下迁移至新桶、不误扣轮换容量并处理冲突刷新", async () => {
+  const src = fs.readFileSync(path.join(__dirname, "..", "pages", "陪伴小屋", "expression-signals-page.js"), "utf8");
+  assert.match(src, /const nextBucket = nextState && nextState !== prevState \? stateMap\?\.\[nextState\] : null;/);
+  assert.match(src, /const staysInView = Boolean\(nextBucket\) \|\| \(Boolean\(nextState\) && nextState === prevState\) \|\| stateFilter === "all";/);
+  assert.match(src, /nextBucket\.items = \[moved, \.\.\.nextBucket\.items\.filter\(row =>/);
+  assert.match(src, /if \(!replayed && srcKey && kindCountsBySource\[srcKey\] && !staysInView\)/);
+  assert.match(src, /nextCanPin \? \["retire", "pin"\] : \["retire"\]/);
+  assert.match(src, /auto_retired: false, retire_reason: ""/);
+  assert.match(src, /resultCode === "expression_view_stale" \|\| resultCode === "expression_decided"/);
+
+  // Real runtime behavior test:
+  // 1) restore (retired with backend injectable=false, can_pin=false) MUST increment capacity.active by +1!
+  // 2) reconsider (rejected with backend injectable=false, can_pin=false) MUST increment capacity.active by +1!
+  // 3) retire on rotated adopted rule MUST NOT decrement capacity.active and MUST decrement rotatedRules!
+  // 4) retire on normal adopted rule MUST decrement capacity.active by -1!
+  let getCalls = 0;
+  const rowsByState = {
+    retired: [SIGNAL_RULE("sig-ret-1", { state: "retired", injectable: false, can_pin: false, actions: ["restore"] })],
+    rejected: [SIGNAL_RULE("sig-rej-1", { state: "rejected", injectable: false, can_pin: false, actions: ["reconsider"] })],
+    adopted: [
+      SIGNAL_RULE("sig-rot-1", {
+        state: "adopted",
+        injectable: false,
+        can_pin: false,
+        unavailable_reason: "expression_rule_window_rotated",
+        actions: ["retire"],
+      }),
+      SIGNAL_RULE("sig-ok-1", { state: "adopted", injectable: true, can_pin: true, actions: ["retire", "pin"] }),
+    ],
+  };
+  let serverActive = 10;
+  let serverRotated = 2;
+  const bridge = {
+    apiGet: async (_route, query) => {
+      getCalls += 1;
+      const st = query?.state || "adopted";
+      return {
+        status: "ok",
+        data: {
+          items: rowsByState[st] || [],
+          next_cursor: null,
+          capacity: { active: serverActive, limit: 20 },
+          rotated_rules: serverRotated,
+          counts: { adopted: 2, pending: 0, retired: 1, rejected: 1 },
+        },
+      };
+    },
+    apiPost: async (_route, body) => {
+      const nextState = body.action === "restore" ? "adopted"
+        : body.action === "reconsider" ? "pending"
+        : body.action === "retire" ? "retired" : "rejected";
+      return { status: "ok", data: { signal_id: body.signal_id, state: nextState, replayed: false } };
+    },
+  };
+
+  // (1) restore retired rule (injectable=false) -> active 10 -> 11 with 0 extra GET
+  const { page, root, emit } = signalsHarness({ bridge });
+  await page.mount(root, { sources: singleSource });
+  await settleSignals(page);
+  emit("[data-signal-state]", { signalState: "retired" });
+  await settleSignals(page);
+  const getsBeforeRestore = getCalls;
+  assert.match(root.innerHTML, /10 \/ 20/);
+  emit("[data-signal-action]", { id: "source-a::sig-ret-1", signalAction: "restore" });
+  await settleSignals(page);
+  assert.equal(getCalls, getsBeforeRestore, "optimistic restore must not trigger GET fanout");
+  assert.match(root.innerHTML, /11 \/ 20/, "restoring retired rule with injectable=false must increment capacity active");
+
+  // (2) reconsider rejected rule (injectable=false) -> active 10 -> 11
+  emit("[data-signal-state]", { signalState: "rejected" });
+  await settleSignals(page);
+  const getsBeforeReconsider = getCalls;
+  assert.match(root.innerHTML, /10 \/ 20/);
+  emit("[data-signal-action]", { id: "source-a::sig-rej-1", signalAction: "reconsider" });
+  await settleSignals(page);
+  assert.equal(getCalls, getsBeforeReconsider);
+  assert.match(root.innerHTML, /11 \/ 20/, "reconsidering rejected rule with injectable=false must increment capacity active");
+
+  // (3) & (4) active tab: retire rotated rule keeps 10/20 AND preserves adopted tab count (2),
+  // while decrementing rotated 2->1; retire normal rule drops 10->9 and adopted count 2->1
+  emit("[data-signal-state]", { signalState: "active" });
+  await settleSignals(page);
+  assert.match(root.innerHTML, /10 \/ 20/);
+  assert.match(root.innerHTML, /另有 2 条/);
+  assert.match(root.innerHTML, /已启用<span>2<\/span>/);
+  emit("[data-signal-action]", { id: "source-a::sig-rot-1", signalAction: "retire" });
+  emit("[data-signal-confirm]", { id: "source-a::sig-rot-1", signalConfirm: "yes" });
+  await settleSignals(page);
+  assert.match(root.innerHTML, /10 \/ 20/, "retiring rotated rule must NOT decrement active capacity");
+  assert.match(root.innerHTML, /另有 1 条/, "retiring rotated rule must decrement rotated rule count");
+  assert.match(root.innerHTML, /已启用<span>2<\/span>/, "retiring rotated rule must NOT decrement adopted tab count");
+  emit("[data-signal-action]", { id: "source-a::sig-ok-1", signalAction: "retire" });
+  emit("[data-signal-confirm]", { id: "source-a::sig-ok-1", signalConfirm: "yes" });
+  await settleSignals(page);
+  assert.match(root.innerHTML, /9 \/ 20/, "retiring normal injectable rule must decrement active capacity");
+  assert.match(root.innerHTML, /已启用<span>1<\/span>/, "retiring normal injectable rule must decrement adopted tab count");
+  page.unmount();
+});
+
+test("多来源共享同一 signal_id 时，乐观停用与置顶同步更新全部兄弟来源且不原地复活", async () => {
+  let getCalls = 0;
+  const dualSources = [
+    { key: "src-a", scopeKey: "scope-a", label: "来源甲", replyApi: `/${HOST}/targets/profile-a/roles/role-a/reply` },
+    { key: "src-b", scopeKey: "scope-b", label: "来源乙", replyApi: `/${HOST}/targets/profile-b/roles/role-a/reply` },
+  ];
+  const bridge = {
+    apiGet: async (_route, query) => {
+      getCalls += 1;
+      const st = query?.state || "adopted";
+      if (st !== "adopted") {
+        return { status: "ok", data: { items: [], next_cursor: null, capacity: { active: 2, limit: 20 }, counts: { adopted: 2, pending: 0, retired: 0, rejected: 0 } } };
+      }
+      return {
+        status: "ok",
+        data: {
+          items: [
+            SIGNAL_RULE("sig-shared-1", { state: "adopted", injectable: true, can_pin: true, pinned: false, actions: ["retire", "pin"] }),
+            SIGNAL_RULE("sig-shared-2", { state: "adopted", injectable: true, can_pin: true, pinned: false, actions: ["retire", "pin"] }),
+          ],
+          next_cursor: null,
+          capacity: { active: 2, limit: 20 },
+          counts: { adopted: 2, pending: 0, retired: 0, rejected: 0 },
+        },
+      };
+    },
+    apiPost: async (_route, body) => {
+      if (body.action === "pin") {
+        return { status: "ok", data: { signal_id: body.signal_id, state: "adopted", pinned: true, view_token: "tok-pinned", replayed: false } };
+      }
+      return { status: "ok", data: { signal_id: body.signal_id, state: "retired", counts_delta: { adopted: -1, retired: 1 }, replayed: false } };
+    },
+  };
+  const { page, root, emit, change } = signalsHarness({ bridge });
+  await page.mount(root, { sources: dualSources });
+  await settleSignals(page);
+  const getsAfterMount = getCalls;
+  assert.deepEqual(page.state.items.map(r => r.signal_id).sort(), ["sig-shared-1", "sig-shared-2"]);
+
+  // Pin sig-shared-2 -> reflected in BOTH all-source view and sibling source-b filter with 0 extra GET
+  emit("[data-signal-action]", { id: "src-a::sig-shared-2", signalAction: "pin" });
+  await settleSignals(page);
+  assert.equal(getCalls, getsAfterMount);
+  change({ closest: probe => probe === "[data-rule-source-filter]" ? { value: "src-b" } : null });
+  assert.ok(page.state.items.find(r => r.signal_id === "sig-shared-2")?.pinned === true, "sibling source must reflect pinned state");
+  change({ closest: probe => probe === "[data-rule-source-filter]" ? { value: "all" } : null });
+
+  // Retire sig-shared-1 -> removed from BOTH src-a and src-b (NEVER resurrects from src-b!)
+  emit("[data-signal-action]", { id: "src-a::sig-shared-1", signalAction: "retire" });
+  emit("[data-signal-confirm]", { id: "src-a::sig-shared-1", signalConfirm: "yes" });
+  await settleSignals(page);
+  assert.equal(getCalls, getsAfterMount);
+  assert.deepEqual(page.state.items.map(r => r.signal_id), ["sig-shared-2"], "retired shared signal must NOT resurrect from sibling source");
+  change({ closest: probe => probe === "[data-rule-source-filter]" ? { value: "src-b" } : null });
+  assert.deepEqual(page.state.items.map(r => r.signal_id), ["sig-shared-2"], "sibling source filter must also have retired signal removed");
+  page.unmount();
+});

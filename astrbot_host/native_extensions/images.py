@@ -11,7 +11,8 @@ from uuid import uuid4
 from PIL import Image, ImageChops
 
 from companion_v2.conversation.external_tools import ExternalToolResponse
-from companion_v2.conversation.media.models import CapturedImage, ImageDescriptor, PromptImage, check_manifest
+from companion_v2.conversation.media.codec import fit_outfit_image_budget
+from companion_v2.conversation.media.models import MAX_IMAGE_BYTES, CapturedImage, ImageDescriptor, PromptImage, check_manifest
 from companion_v2.execution.models import TaskError, digest, encode, require
 from companion_v2.foundation.refs import ScopeKind, SourceRef, VersionRef
 from companion_v2.sources.models import SourceRecord
@@ -19,13 +20,38 @@ from companion_v2.storage.image_payloads import load_image
 
 from ..media import inspect_image
 from .image_native.references import ReferenceSelectionError, edit_role, select_edit_tickets
-from .image_native.types import (MAX_REFERENCE_IMAGES, NativeImageError,
+from .image_native.types import (DAILY_OUTFIT_CALL_ID, MAX_REFERENCE_IMAGES, MAX_SUBJECT_LABEL, NativeImageError,
                                  inspect_image as inspect_reference_image)
 
 
 IMAGE_ACTIONS = frozenset({"image.generate", "image.edit", "image.mask_edit"})
-IMAGE_REFERENCE_ROLES = frozenset({"identity", "outfit", "pose", "scene", "style", "background", "continuity",
+IMAGE_REFERENCE_ROLES = frozenset({"identity", "co_character", "outfit", "pose", "scene", "style", "background", "continuity",
                                    "edit_source", "edit_mask"})
+
+
+def _role_reference_hints(references, context, asset) -> tuple[str, str]:
+    subject_name = ""
+    outfit_lock = ""
+    assets_repo = getattr(references, "assets", None)
+    owner_fn = getattr(references, "owner", None)
+    if assets_repo is not None and callable(owner_fn) and callable(getattr(assets_repo, "usage_of", None)):
+        try:
+            usage = assets_repo.usage_of(owner_fn(context), asset.asset_id)
+            if isinstance(usage, dict):
+                subject_name = str(usage.get("subject_name") or "").strip()
+                raw_lock = str(usage.get("outfit_lock") or "").strip()
+                if raw_lock == "reference":
+                    outfit_lock = "reference"
+        except Exception:
+            subject_name = ""
+            outfit_lock = ""
+    raw = subject_name or str(getattr(asset, "label", "") or "").strip()
+    cleaned = " ".join(raw.replace("\x00", " ").split())
+    return cleaned[:MAX_SUBJECT_LABEL], outfit_lock
+
+
+def _role_reference_subject_label(references, context, asset) -> str:
+    return _role_reference_hints(references, context, asset)[0]
 
 
 @dataclass(frozen=True, slots=True)
@@ -303,6 +329,7 @@ class ImageReferenceLease:
             if position >= MAX_REFERENCE_IMAGES:
                 raise TaskError("native_reference_limit", "the current edit has too many image references")
             asset, raw, roles = references.read_asset(invocation.context, asset_id)
+            subject_label, outfit_lock = _role_reference_hints(references, invocation.context, asset)
             handle = uuid4().hex
             ticket = {
                 "reference_handle": handle,
@@ -319,6 +346,8 @@ class ImageReferenceLease:
                 "role": None,
                 "roles": roles,
                 "registered_asset": asset,
+                "subject_label": subject_label,
+                "outfit_lock": outfit_lock,
             }
             self._tickets.append(ticket)
             self._by_handle[handle] = ticket
@@ -332,6 +361,12 @@ class ImageReferenceLease:
             if ticket.get("registered_asset") is not None:
                 offer["roles"] = tuple(role.value if hasattr(role, "value") else role
                                         for role in ticket["roles"] if role in IMAGE_REFERENCE_ROLES)
+                subject_label = str(ticket.get("subject_label") or "").strip()
+                if subject_label:
+                    offer["subject_label"] = subject_label
+                outfit_lock = str(ticket.get("outfit_lock") or "").strip()
+                if outfit_lock == "reference":
+                    offer["outfit_lock"] = "reference"
             offers.append(offer)
         return tuple(offers)
 
@@ -546,6 +581,25 @@ def _protect_masked_output(source, mask, output):
     return stream.getvalue()
 
 
+def _fit_daily_outfit(artifact, position):
+    """Keep the native receipt bound to the original, and adopt a bounded display copy."""
+    try:
+        info = inspect_reference_image(artifact.content)
+        if (info["frame_count"] != 1 or info["sha256"] != artifact.content_hash
+                or info["media_type"] != artifact.mime_type or info["size_bytes"] != artifact.size_bytes):
+            raise TaskError("native_image_mismatch", "outfit image differs from its original receipt")
+        fitted, *_ = fit_outfit_image_budget({
+            **info, "content": artifact.content, "mime_type": artifact.mime_type, "content_hash": artifact.content_hash,
+        })
+    except TaskError as error:
+        if error.code != "contact_outfit_oversized":
+            raise
+        raise TaskError("host_image_limit", "outfit photo exceeds the image budget") from error
+    except (NativeImageError, ValueError, OSError) as error:
+        raise TaskError("host_image_limit", "outfit photo could not be fitted to the image budget") from error
+    return inspect_image(fitted, position)
+
+
 def image_result_handler(invocation, native_result, *, observed_at=None, input_references=(), error_code=None):
     """Keep the original receipt; only declared image actions can offer images."""
     images = []
@@ -564,6 +618,13 @@ def image_result_handler(invocation, native_result, *, observed_at=None, input_r
             or sum(item.get("role") == "edit_mask" for item in used) != 1):
         raise TaskError("mask_references_unavailable", "masked editing requires one verified source and one verified mask")
     for position, artifact in enumerate(native_result.artifacts):
+        if (getattr(invocation, "tool_call_id", None) == DAILY_OUTFIT_CALL_ID
+                and action in ("image.generate", "image.edit") and len(artifact.content) > MAX_IMAGE_BYTES):
+            image = _fit_daily_outfit(artifact, position)
+            protection.append({"algorithm": "outfit-fit.v1", "backend_sha256": artifact.content_hash,
+                               "final_sha256": image.descriptor.content_hash})
+            images.append(image)
+            continue
         image = inspect_image(artifact.content, position)
         if (type(image.descriptor) is not ImageDescriptor
                 or image.descriptor.mime_type != artifact.mime_type

@@ -6,12 +6,15 @@ import base64
 import binascii
 from dataclasses import dataclass, field
 from hashlib import sha256
-from io import BytesIO
-import warnings
 
 from PIL import Image, UnidentifiedImageError
 
+from companion_v2.conversation.media.codec import check_static_frame
 from companion_v2.conversation.media.external_generated_album import EXTERNAL_IMAGE_PREFIX
+from companion_v2.conversation.media.models import ImageDecodeBoundsError, open_bounded_image
+from companion_v2.conversation.media.proactive_generated_album import (
+    INVOCATION_PREFIX as PROACTIVE_INVOCATION_PREFIX,
+)
 from companion_v2.execution.models import TaskError, require
 from companion_v2.foundation.refs import RoleOwnerRef
 from companion_v2.qzone.capability import PUBLISH_ACTION
@@ -41,21 +44,23 @@ class PublishImage:
     source_id: str = ""
 
     @classmethod
-    def read(cls, content, *, mime_type="", source_id=""):
+    def read(cls, content, *, mime_type="", source_id="", generated=False):
         if not isinstance(content, bytes) or not content or len(content) > MAX_IMAGE_BYTES:
             raise TaskError("qzone_image_invalid", "图片为空或超过 12 MiB")
         try:
-            with warnings.catch_warnings():
-                warnings.simplefilter("error", Image.DecompressionBombWarning)
-                with Image.open(BytesIO(content)) as picture:
-                    actual = Image.MIME.get(picture.format, "")
-                    width, height = picture.size
-                    if actual not in MIME_FORMATS or (mime_type and actual != mime_type):
-                        raise ValueError("image format mismatch")
-                    picture.verify()
-                with Image.open(BytesIO(content)) as picture:
-                    picture.load()
-        except (ValueError, OSError, UnidentifiedImageError, Image.DecompressionBombError,
+            with open_bounded_image(content, image_module=Image) as picture:
+                actual = Image.MIME.get(picture.format, "")
+                width, height = picture.size
+                if actual not in MIME_FORMATS or (mime_type and actual != mime_type):
+                    raise ValueError("image format mismatch")
+                if generated:
+                    check_static_frame(picture)
+                picture.verify()
+            with open_bounded_image(content, image_module=Image) as picture:
+                picture.load()
+        except ImageDecodeBoundsError:
+            raise TaskError("qzone_image_invalid", "图片分辨率超出安全限制，请缩小图片后再试") from None
+        except (ValueError, OSError, SyntaxError, UnidentifiedImageError, Image.DecompressionBombError,
                 Image.DecompressionBombWarning):
             raise TaskError("qzone_image_invalid", "图片损坏或格式不支持，请选择 PNG、JPEG、WebP 或 GIF") from None
         return cls(content, actual, width, height, sha256(content).hexdigest(), source_id)
@@ -107,7 +112,7 @@ def _outfit_album_image(application, context, at, image_id):
     return image
 
 
-def _external_album_image(application, context, at, generated, image_id):
+def _direct_album_image(application, context, at, generated, image_id):
     require(application.tasks.identity.authorize(
         context.actor, scope=context.scope, capability=PUBLISH_ACTION, observed_at=at))
     if generated is None or image_id in hidden_album_ids(application.runtime, context):
@@ -118,6 +123,20 @@ def _external_album_image(application, context, at, generated, image_id):
     if image.content_hash != item.descriptor.content_hash:
         raise TaskError("qzone_image_invalid", "相册图片与原始素材不一致")
     return image
+
+
+_external_album_image = _direct_album_image
+
+
+def _is_direct_generated_album_id(image_id):
+    """Return True for role-owned album projections stored outside ``sources``/``assets``."""
+    if not isinstance(image_id, str) or not image_id.startswith("generated-image:"):
+        return False
+    from .life_images import INVOCATION_PREFIX as QZONE_LIFE_INVOCATION_PREFIX
+    return image_id.startswith((
+        f"generated-image:{PROACTIVE_INVOCATION_PREFIX}",
+        f"generated-image:{QZONE_LIFE_INVOCATION_PREFIX}",
+    ))
 
 
 def album_images(application, context, at, image_ids, *, planner=None):
@@ -138,8 +157,11 @@ def album_images(application, context, at, image_ids, *, planner=None):
             images.append(_outfit_album_image(application, context, at, image_id))
             candidates.append(image_id)
             continue
-        if isinstance(image_id, str) and image_id.startswith(EXTERNAL_IMAGE_PREFIX):
-            images.append(_external_album_image(application, context, at, generated, image_id))
+        if isinstance(image_id, str) and (
+            image_id.startswith(EXTERNAL_IMAGE_PREFIX)
+            or _is_direct_generated_album_id(image_id)
+        ):
+            images.append(_direct_album_image(application, context, at, generated, image_id))
             candidates.append(image_id)
             continue
         if generated is None:
@@ -188,7 +210,8 @@ def _outfit_summary(record):
     return "；".join(part for part in parts if part)[:160]
 
 
-def list_album_candidates(application, context, at, *, limit=12):
+def list_album_candidates(application, context, at, *, limit=12,
+                          exclude_image_ids=(), exclude_content_hashes=()):
     """Return bounded, metadata-only visible role album entries for post selection."""
     from .life_images import KIND as LIFE_IMAGE_KIND
     try:
@@ -202,6 +225,8 @@ def list_album_candidates(application, context, at, *, limit=12):
         hidden = hidden_album_ids(runtime, context)
     except Exception:
         hidden = set()
+    excluded_ids = {str(item).strip() for item in (exclude_image_ids or ()) if str(item or "").strip()}
+    excluded_hashes = {str(item).strip() for item in (exclude_content_hashes or ()) if str(item or "").strip()}
     entries = []
     seen = set()
     generated = getattr(getattr(application, "messages", None), "generated_images", None)
@@ -218,6 +243,12 @@ def list_album_candidates(application, context, at, *, limit=12):
                         continue
                     seen.add(image_id)
                     descriptor = getattr(item, "descriptor", None)
+                    content_hash = str(getattr(descriptor, "content_hash", "") or "").strip()
+                    source_id = str(getattr(item, "source_id", "") or "").strip()
+                    if (image_id in excluded_ids
+                            or (source_id and source_id in excluded_ids)
+                            or (content_hash and content_hash in excluded_hashes)):
+                        continue
                     entries.append({
                         "image_id": image_id,
                         "created_at": str(getattr(item, "created_at", "") or ""),
@@ -241,6 +272,9 @@ def list_album_candidates(application, context, at, *, limit=12):
             if image_id in seen:
                 continue
             seen.add(image_id)
+            content_hash = str(record.get("content_hash") or "").strip()
+            if image_id in excluded_ids or (content_hash and content_hash in excluded_hashes):
+                continue
             item = {
                 "image_id": image_id,
                 "created_at": str(record.get("created_at") or ""),

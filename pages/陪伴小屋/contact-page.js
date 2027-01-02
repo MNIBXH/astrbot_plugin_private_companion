@@ -224,8 +224,14 @@ window.CompanionContactPage = (() => {
     bridge_unavailable:"页面还没有接上 AstrBot。若这是从管理界面打开的插件页，刷新一次通常就好；若反复出现，请确认插件已启用。",
     bridge_timeout:"未收到服务确认，请刷新核对。",
     invalid_response:"服务返回的数据不完整，请刷新核对。",
+    prospective_unavailable:"双人默契与前瞻小约定暂时无法读取，请稍后重试。",
+    prospective_dismiss_failed:"这条小约定暂时未能淡忘，请稍后重试。",
+    prospective_item_not_found:"这条小约定已不在当前列表中，请刷新查看最新状态。",
+    prospective_target_unavailable:"对应的私聊窗口当前不可用，请刷新后重试。",
     material_pool_unavailable:"角色共享素材暂时无法读取，请稍后重试。",
     proactive_quiet_hours:"当前处于免打扰时段。", proactive_paused:"当前已暂停主动联系。",
+    cross_platform_chat_active:"同一人在另一平台刚聊过，跨平台防打扰中，静默期结束后自动恢复。",
+    cross_platform_contact_in_flight:"同一人在另一平台已有主动联系正在处理。",
     proactive_disabled:"主动联系总开关已关闭。", contact_automatic_disabled:"后台自动联系未开启。",
     contact_intensity_off:"强度档位已关闭自动联系。",
     model_task_unregistered:"请先登记主动联系模型。", host_not_running:"当前运行实例尚未启动。",
@@ -328,6 +334,8 @@ window.CompanionContactPage = (() => {
     screen:'<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><rect x="3.4" y="5" width="17.2" height="11.4" rx="1.8"/><path d="M9.4 19.8h5.2"/></svg>',
     context:'<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M5 6.4h14M5 11.2h9M5 16h7"/><circle cx="18" cy="16.4" r="2.4"/></svg>',
     purse:'<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><rect x="3.6" y="7.4" width="16.8" height="11.2" rx="2"/><path d="M3.6 11.6h16.8"/><path d="M15.4 15.4h2.2"/></svg>',
+    spark:'<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3.5 14.1 9.9 20.5 12l-6.4 2.1L12 20.5l-2.1-6.4L3.5 12l6.4-2.1z"/></svg>',
+    chevron:'<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="m6 9 6 6 6-6"/></svg>',
   };
   /* 哪个字段属于盘面的哪一部分。改动后只闪那一片：
      整盘一起动等于什么都没说清，用户看不出自己改的是哪一圈。
@@ -338,11 +346,12 @@ window.CompanionContactPage = (() => {
     enable_daily_greetings:"greet", allow_insomnia_night_message:"greet",
     insomnia_night_start:"greet", insomnia_night_end:"greet",
     greeting_morning_window:"greet", greeting_noon_window:"greet", greeting_evening_window:"greet",
+    custom_anchor_windows:"greet",
     quiet_timezone:"cursor",
     enabled:"center", automatic_enabled:"center",
     proactive_intensity_preset:"tier",
   };
-  let root = null, bridge = null, version = 0, data = null, pendingFocus = null;
+  let root = null, bridge = null, version = 0, prospectiveSeq = 0, data = null, pendingFocus = null, pendingView = "";
   /* 联系设置有不少页面内筛选与未保存草稿。路由切换会卸载本页，按安装
      和管理账号在内存保留这些普通字段；令牌不进入缓存，回来后由真实接口
      重新读取。 */
@@ -365,7 +374,10 @@ window.CompanionContactPage = (() => {
       recipients:null, recipientDraft:"", recipientsLoading:false, recipientSaving:false, recipientError:"",
       confirmTest:"", testBusy:"", testUncertain:data.testUncertain || !!data.testBusy,
       testGuard:data.testGuard || (data.testBusy ? {purpose:data.testBusy, state:"pending"} : null),
-      contractError:"", contractErrorCode:"", materialsLoading:false, touched:[...data.touched],
+      contractError:"", contractErrorCode:"", materialsLoading:false,
+      prospectiveLoaded:(data.prospectiveBusyKey || data.prospectiveLoading) ? false : data.prospectiveLoaded,
+      prospectiveLoading:false, prospectiveBusyKey:"", prospectiveError:"",
+      touched:[...data.touched],
       draft:{...data.draft}, pulse:new Set(), pulseNow:[], flip:null, flipNow:null, viewShift:null, viewShiftNow:null,
     });
   }
@@ -531,6 +543,9 @@ window.CompanionContactPage = (() => {
       materialsState:"not_checked", materialsCheckedAt:"", materialsPatrolPolls:0,
       materialsSharedCount:0, materialsTraceCount:0, materialsTraceTotal:0,
       materialsTraceState:"not_checked", materialsTraceContexts:0, materialsTraceUnavailable:0,
+      prospectiveOpen:false, prospectiveLoaded:false, prospectiveLoading:false,
+      prospectiveState:"ready", prospectiveError:"", prospectiveItems:[], prospectiveCheckedAt:"", prospectiveBusyKey:"",
+      prospectivePartialCount:0, prospectiveMemory:null,
        editToken:"", configToken:"", configScope:"", configurationLoaded:false,
       /* 晨间唤醒页右边的「现实触及 · 音响叫醒」摘要：现实触及的早晨照料按用户保存，
          这里只负责读状态、扳开关和跳到详细配置，不在本页维护第二份闹钟配置。 */
@@ -676,7 +691,7 @@ window.CompanionContactPage = (() => {
     data.recipientSaving = true; render();
     try {
       const payload = await api("POST", "setup/proactive-recipient", {target_id:data.recipientDraft});
-      if (live(ticket)) { applyRecipients(payload); notice("测试收件人已保存，仅影响手动消息测试。"); }
+      if (live(ticket)) { applyRecipients(payload); notice("测试收件人已保存。启用宿主故障通知后，此私聊也会接收故障告警。"); }
     } catch (error) {
       if (live(ticket)) { data.recipientError = "收件人保存失败，请重新读取并确认核心管理员权限。"; notice(data.recipientError, true); }
     } finally {
@@ -766,6 +781,112 @@ window.CompanionContactPage = (() => {
         } else if (!["refreshing", "not_checked"].includes(data.materialsState)) {
           data.materialsPatrolPolls = 0;
         }
+      }
+    }
+  }
+  function updateProspectiveMemory(payload) {
+    data.prospectiveMemory = payload.memory_delegated === true ? {
+      label: typeof payload.external_provider_label === "string" ? payload.external_provider_label.trim() : "",
+      missing: Number(payload.external_prospective_missing_count) || 0,
+      unavailable: Number(payload.external_read_unavailable) || 0,
+    } : null;
+  }
+  function prospectiveMemoryHint() {
+    const source = data.prospectiveMemory;
+    if (!source) return "";
+    const provider = source.label ? "「" + e(source.label) + "」" : "外部记忆插件";
+    const hints = [];
+    if (source.missing > 0) {
+      hints.push(`<p data-prospective-delegated>${e(String(source.missing))} 个私聊窗口由${provider}接管长期记忆，本次未收到默契或未完话头字段。请确认外部插件已支持前瞻联动。</p>
+        <p>这里也会显示今天已接受的共同约定、私聊里的未完话头备忘录，以及外部核心记忆中按「暗号」↔ 含义或小习惯：「…」记录的条目。</p>`);
+    }
+    if (source.unavailable > 0) {
+      hints.push(`<p>${e(String(source.unavailable))} 个私聊窗口暂时无法读取${provider}的记忆，请稍后刷新。</p>`);
+    }
+    return hints.join("");
+  }
+  async function loadProspectiveItems() {
+    if (!data.nativePath || data.prospectiveLoading || data.prospectiveBusyKey) return;
+    const ticket = version;
+    const seq = ++prospectiveSeq;
+    data.prospectiveLoading = true;
+    data.prospectiveError = "";
+    render();
+    try {
+      const payload = await api("GET", data.nativePath + "/prospective");
+      if (!live(ticket) || seq !== prospectiveSeq) return;
+      if (!Array.isArray(payload?.items)) throw problem("invalid_response");
+      updateProspectiveMemory(payload);
+      data.prospectiveItems = payload.items.filter(item => item && typeof item === "object"
+        && typeof item.item_key === "string" && typeof item.title === "string");
+      data.prospectiveCheckedAt = typeof payload.checked_at === "string" ? payload.checked_at : "";
+      data.prospectiveState = typeof payload.state === "string" ? payload.state : "ready";
+      data.prospectivePartialCount = Number.isFinite(Number(payload.context_unavailable))
+        ? Math.max(0, Number(payload.context_unavailable)) : 0;
+      data.prospectiveLoaded = true;
+    } catch (error) {
+      if (!live(ticket) || seq !== prospectiveSeq) return;
+      data.prospectiveError = error.code ? reason(error.code) : "双人默契与前瞻小约定暂时无法读取，请稍后重试。";
+    } finally {
+      if (live(ticket) && seq === prospectiveSeq) {
+        data.prospectiveLoading = false;
+        render();
+      }
+    }
+  }
+  function prospectiveRowKey(contextKey, itemKey) {
+    return `${String(contextKey || "")}::${String(itemKey || "")}`;
+  }
+  async function dismissProspectiveItem(itemKey, contextKey = "") {
+    if (!data.nativePath || !itemKey || data.prospectiveLoading || data.prospectiveBusyKey) return;
+    const targetCtx = String(contextKey || "");
+    const items = data.prospectiveItems || [];
+    const item = targetCtx
+      ? items.find(entry => entry.item_key === itemKey && String(entry.context_key || "") === targetCtx)
+      : items.find(entry => entry.item_key === itemKey);
+    if (!item) return;
+    const resolvedCtx = String(item.context_key || "");
+    const ticket = version;
+    const seq = ++prospectiveSeq;
+    data.prospectiveBusyKey = prospectiveRowKey(resolvedCtx, item.item_key);
+    data.prospectiveError = "";
+    render();
+    try {
+      const payload = await api("POST", data.nativePath + "/prospective/dismiss", {
+        context_key: resolvedCtx,
+        item_key: item.item_key,
+        id: item.id || "",
+        source: item.source || "",
+        origin_kind: item.origin_kind || "",
+        memo_id: item.memo_id || "",
+        memo_revision: Number.isInteger(item.memo_revision) ? item.memo_revision : 0,
+        atom_id: item.atom_id || "",
+      });
+      if (!live(ticket) || seq !== prospectiveSeq) return;
+      if (Array.isArray(payload?.items)) {
+        updateProspectiveMemory(payload);
+        data.prospectiveItems = payload.items.filter(entry => entry && typeof entry === "object"
+          && typeof entry.item_key === "string" && typeof entry.title === "string");
+      } else {
+        data.prospectiveItems = data.prospectiveItems.filter(
+          entry => !(entry.item_key === itemKey && String(entry.context_key || "") === resolvedCtx),
+        );
+      }
+      data.prospectiveCheckedAt = typeof payload?.checked_at === "string" ? payload.checked_at : data.prospectiveCheckedAt;
+      if (typeof payload?.state === "string") data.prospectiveState = payload.state;
+      if (payload && payload.context_unavailable !== undefined) {
+        data.prospectivePartialCount = Number.isFinite(Number(payload.context_unavailable))
+          ? Math.max(0, Number(payload.context_unavailable)) : 0;
+      }
+      data.prospectiveLoaded = true;
+      notice("已温和淡忘这条默契或小约定，后续不会再主动提起。");
+    } catch (error) {
+      if (!live(ticket) || seq !== prospectiveSeq) return;
+      data.prospectiveError = error.code ? reason(error.code) : "这条小约定暂时未能淡忘，请稍后重试。";
+    } finally {
+      if (live(ticket) && seq === prospectiveSeq) {
+        data.prospectiveBusyKey = "";
+        render();
       }
     }
   }
@@ -1123,9 +1244,81 @@ window.CompanionContactPage = (() => {
      它们本来就是「按一天铺开的数据」，24 根柱子要的是横向空间，
      挤进右栏只会把每根柱子压到十来像素。
      控件顺序按「改了会立刻改变环的哪一圈」排，不按字段在注册表里的顺序。 */
+  function contactScenarioPresetStrip() {
+    const presetApi = window.CompanionPresetDiffUndo;
+    const presets = presetApi?.SCENARIO_PRESETS?.contact;
+    if (!Array.isArray(presets) || !presets.length || !settingsAvailable()) return "";
+    const undoBanner = presetApi.renderUndoBanner?.("contact") || "";
+    const cards = presets.map(preset => `<button type="button" class="preset-chip-card" data-contact-preset="${e(preset.id)}"${data.pendingWrite ? " disabled" : ""}>
+      <span class="preset-chip-card-top"><strong>${e(preset.label)}</strong><em>${e(preset.badge)}</em></span>
+      <small>${e(preset.description)}</small>
+    </button>`).join("");
+    return `<section class="preset-strip" data-contact-preset-strip aria-label="主动联系场景一键预设">
+      <div class="preset-strip-head">
+        <strong>场景快捷预设</strong>
+        <span>点击先看人话前后对比，确认后再应用；不满意随时一键撤销。</span>
+      </div>
+      <div class="preset-strip-grid">${cards}</div>
+      ${undoBanner}
+    </section>`;
+  }
+
+  function restoreContactPresetSnapshot(snapshot) {
+    if (!data || !snapshot || !Array.isArray(snapshot.changes)) return false;
+    for (const item of snapshot.changes) {
+      if (!item.wasDirty) {
+        delete data.draft[item.field];
+        data.touched.delete(item.field);
+        if (item.field === "proactive_intensity_preset") data.tierDraft = null;
+      } else {
+        data.draft[item.field] = item.before;
+        data.touched.add(item.field);
+        if (item.field === "proactive_intensity_preset") data.tierDraft = tierOf(item.before);
+      }
+      const part = PULSE_PART[item.field];
+      if (part) data.pulse.add(part);
+    }
+    notice(`已撤销「${snapshot.presetLabel}」预设，${snapshot.changes.length} 项配置已还原。`);
+    render();
+    return true;
+  }
+
+  async function applyContactPreset(presetId, triggerElement) {
+    if (!data || data.pendingWrite || !settingsAvailable()) return;
+    const presetApi = window.CompanionPresetDiffUndo;
+    const preset = (presetApi?.SCENARIO_PRESETS?.contact || []).find(item => item.id === presetId);
+    if (!preset || !presetApi) return;
+    const currentValues = {};
+    const targetValues = {};
+    for (const [field, nextVal] of Object.entries(preset.values)) {
+      if (data.settings && !Object.prototype.hasOwnProperty.call(data.settings, field)
+          && !Object.prototype.hasOwnProperty.call(data.draft, field)) continue;
+      currentValues[field] = value(field);
+      targetValues[field] = nextVal;
+    }
+    await presetApi.applyPresetWithDiff({
+      scope: "contact",
+      presetId: preset.id,
+      presetLabel: preset.label,
+      presetDesc: preset.description,
+      currentValues,
+      targetValues,
+      dirtyFields: new Set(data.touched),
+      triggerElement,
+      notify: msg => { notice(msg); render(); },
+      onApply: patch => {
+        for (const [field, val] of Object.entries(patch)) set(field, val);
+        notice(`已应用「${preset.label}」预设，保存后生效；可随时点击「撤销上次预设改动」。`);
+        render();
+      },
+      onRestore: (_patch, snapshot) => restoreContactPresetSnapshot(snapshot),
+    });
+  }
+
   function dialView() {
     const span = quietSpan();
     const quietOn = value("quiet_enabled") === true;
+    const timezoneOpen = root?.querySelector?.(".ct-timezone-override")?.open ?? data.touched.has("quiet_timezone");
     const greetingsOn = value("enable_daily_greetings") === true;
     const tier = TIER_BY_KEY[data.tierDraft || tierOf(value("proactive_intensity_preset"))];
     const v = verdict();
@@ -1146,7 +1339,7 @@ window.CompanionContactPage = (() => {
       ["tier", "三圈 · 强度档位", tier.label, tier.key !== "off"],
       ["greet", "内圈 · 问候窗口", greetingsOn ? "每日问候" : "未开启", greetingsOn],
     ];
-    return `<div class="ct-dial-wrap">
+    return `${contactScenarioPresetStrip()}<div class="ct-dial-wrap">
       <div class="ct-dial-stage${pulse.map(part => " is-pulse-" + part).join("")}">
         <div class="ct-dial-face">${dialSVG()}
           <div class="ct-center is-${v.tone}">
@@ -1173,7 +1366,10 @@ window.CompanionContactPage = (() => {
         ${fieldBlock("免打扰 · 外圈", [
           toggle("quiet_enabled", "启用免打扰时段", "免打扰只决定「现在不开口」，不改动已登记的日程。"),
           timeRow("quiet_start", "开始", "quiet_end", "结束", span && span.from > span.to ? "跨午夜：" + hm(span.from) + " 至次日 " + hm(span.to) : "", {muted: !quietOn}),
-          textRow("quiet_timezone", "时区", "Asia/Shanghai", "环上游标与免打扰判定都用这个时区。"),
+          `<details class="ct-timezone-override" data-collapsible-id="contact.quiet-timezone"${(timezoneOpen || window.CompanionCollapsibleState?.isOpen?.("contact.quiet-timezone", false)) ? " open" : ""}>
+            <summary>免打扰时区 · ${e(value("quiet_timezone") || "未设置")}</summary>
+            ${textRow("quiet_timezone", "免打扰时区", "Asia/Shanghai", "节律盘、免打扰时段和小时活跃曲线使用此时区。同频陪伴可从这里读取用户时区。")}
+          </details>`,
         ], "is-ring-quiet")}
       </div></div>
     <div class="ct-rest">
@@ -1184,24 +1380,175 @@ window.CompanionContactPage = (() => {
       ${fieldBlock("强度档位 · 三圈", [
         tierPicker(tier),
         `<div class="ct-tier-effective" role="status" aria-live="polite">
-          <span>当前生效</span>
-          <strong>${effectiveInterval === null ? "—" : e(fmtDuration(effectiveInterval))}</strong>
-          <small>两次联系至少间隔</small>
-          <strong>${effectiveIdle === null ? "—" : e(fmtDuration(effectiveIdle))}</strong>
-          <small>对话结束后至少等候</small>
+          <div class="ct-tier-status-head">
+            <span class="ct-tier-status-kicker">当前生效</span>
+            <em class="ct-tier-status-badge">${e(tier.label)}</em>
+          </div>
+          <div class="ct-tier-metrics">
+            <div class="ct-tier-metric">
+              <strong>${effectiveInterval === null ? "—" : e(fmtDuration(effectiveInterval))}</strong>
+              <small>两次联系至少间隔</small>
+            </div>
+            <div class="ct-tier-metric">
+              <strong>${effectiveIdle === null ? "—" : e(fmtDuration(effectiveIdle))}</strong>
+              <small>对话结束后至少等候</small>
+            </div>
+          </div>
         </div>`,
-        numberRow("interval_seconds", "两次联系至少间隔（基础值）", "秒", 60, 604800,
-          interval ? "当前档位实际约 " + fmtDuration(effectiveInterval) : ""),
-        numberRow("idle_seconds", "对话结束后至少等候（基础值）", "秒", 0, 86400,
-          idle !== undefined && Number.isFinite(idle) ? "当前档位实际约 " + fmtDuration(effectiveIdle) : ""),
+        `<div class="ct-tier-inputs">
+          ${numberRow("interval_seconds", "两次联系至少间隔（基础值）", "秒", 60, 604800,
+            interval ? "当前档位实际约 " + fmtDuration(effectiveInterval) : "")}
+          ${numberRow("idle_seconds", "对话结束后至少等候（基础值）", "秒", 0, 86400,
+            idle !== undefined && Number.isFinite(idle) ? "当前档位实际约 " + fmtDuration(effectiveIdle) : "")}
+        </div>`,
       ], "is-ring-tier")}
       ${fieldBlock("问候窗口 · 内圈", [
         toggle("enable_daily_greetings", "启用每日问候", "三个窗口必须当天内结束，不能跨午夜。"),
-        ...ANCHORS.map(([name, , from, to]) => textRow("greeting_" + name + "_window",
-          {morning:"早间", noon:"午间", evening:"晚间"}[name], from + "-" + to, "形如 " + from + "-" + to, {muted: !greetingsOn})),
-        toggle("allow_insomnia_night_message", "允许深夜一条", "深夜窗口显式有界，并按日限额。"),
+        `<div class="ct-greet-windows">
+          ${ANCHORS.map(([name, , from, to]) => textRow("greeting_" + name + "_window",
+            {morning:"早间", noon:"午间", evening:"晚间"}[name], from + "-" + to, "形如 " + from + "-" + to, {muted: !greetingsOn})).join("")}
+        </div>`,
+        textRow("custom_anchor_windows", "自定义轻碰面时段（可选）", "例如：午茶 15:30-16:20", "留空仅使用上方三档；支持逗号分隔最多 6 组当天 HH:MM-HH:MM，遵循免打扰与睡眠缓冲。", {muted: !greetingsOn}),
+        `<div class="ct-greet-night">
+          ${toggle("allow_insomnia_night_message", "允许深夜一条", "深夜窗口显式有界，并按日限额。")}
+        </div>`,
       ], "is-ring-greet")}
+      ${crossPlatformQuietBlock()}
+      ${prospectiveDrawerBlock()}
     </div>`;
+  }
+  function crossPlatformQuietBlock() {
+    const rawScope = String(value("cross_platform_quiet_scope") || "linked_only").trim().toLowerCase();
+    const scope = ["off", "linked_only", "same_role_private"].includes(rawScope) ? rawScope : "linked_only";
+    const quietRaw = Number(value("cross_platform_quiet_seconds"));
+    const quietSec = Number.isFinite(quietRaw) ? Math.max(0, Math.round(quietRaw)) : 0;
+    const scopeOptions = [
+      ["linked_only", "仅已关联同人账号（推荐 · 多用户安全）"],
+      ["off", "关闭跨平台防打扰"],
+      ["same_role_private", "同角色全部私聊（仅限单人自用 Bot）"],
+    ];
+    const quietHelp = scope === "off"
+      ? "跨平台防打扰已关闭；开启后可避免 QQ、微信、Telegram、Discord 等不同平台同时发起新话题。"
+      : quietSec > 0
+        ? `另一平台聊完至少静默 ${fmtDuration(quietSec)}（与「对话结束后至少等候」取较长者）。`
+        : "设为 0 表示跟随上方「对话结束后至少等候」；例如填 1800 表示跨平台至少静默 30 分钟。";
+    const warning = scope === "same_role_private"
+      ? `<div class="ct-xplat-warning" role="alert" data-xplat-same-role-warning>
+          ${ICON.alert}
+          <div>
+            <strong>仅限单人自用 Bot</strong>
+            <p>开启「同角色全部私聊」后，同角色下任意私聊活跃都会暂缓该角色对其他私聊的主动联系。多用户部署请务必保持「仅已关联同人账号」，避免用户 A 聊天误静默用户 B。</p>
+          </div>
+        </div>`
+      : "";
+    return fieldBlock("跨平台活跃防打扰", [
+      `<div class="ct-xplat-head">
+        <p class="ct-xplat-intro">在 QQ / 微信 / Telegram / Discord 等跨平台聊天活跃时，自动延后另一端的主动新话题；即使关联用户的「主动联系渠道」设为不共享，默认依然生效。</p>
+        <a class="ct-btn ct-xplat-link-btn" href="#manage/identity-people" data-xplat-account-links-shortcut>前往「关系网 → 关联用户」↗</a>
+      </div>`,
+      `<div class="ct-xplat-grid">
+        <label class="ct-field${dirty("cross_platform_quiet_scope") ? " is-dirty" : ""}">
+          <span class="ct-field-label">防打扰范围</span>
+          <select data-field="cross_platform_quiet_scope" aria-label="跨平台活跃防打扰范围">
+            ${scopeOptions.map(([key, label]) =>
+              `<option value="${e(key)}"${scope === key ? " selected" : ""}>${e(label)}</option>`
+            ).join("")}
+          </select>
+          <small class="ct-field-help">推荐使用「仅已关联同人账号」：只在「关联用户」明确关联的同一人之间共享活跃冷却，100% 隔离其他用户。</small>
+        </label>
+        ${numberRow("cross_platform_quiet_seconds", "跨平台静默时长", "秒", 0, 86400, quietHelp, {muted: scope === "off"})}
+      </div>`,
+      warning,
+    ], "is-wide is-cross-platform");
+  }
+  function prospectiveDrawerBlock() {
+    const open = data.prospectiveOpen === true;
+    const items = Array.isArray(data.prospectiveItems) ? data.prospectiveItems : [];
+    const count = items.length;
+    const countBadge = data.prospectiveLoaded
+      ? `<span class="ct-prosp-count">${count ? `${count} 条进行中` : "当前空白"}</span>`
+      : `<span class="ct-prosp-count">展开查看</span>`;
+    const distinctContexts = new Set(items.map(item => item.context_key).filter(Boolean));
+    const showWindowTag = distinctContexts.size > 1;
+    let bodyMarkup = "";
+    if (open) {
+      const partialHint = data.prospectivePartialCount > 0
+        ? `<p class="ct-prosp-detail" role="status" data-prospective-partial>另有 ${e(String(data.prospectivePartialCount))} 个私聊窗口暂未读出，可稍后点右上角刷新查看。</p>`
+        : "";
+      if (!data.prospectiveLoaded && !data.prospectiveError) {
+        bodyMarkup = `<div class="ct-prosp-empty" role="status"><span class="ct-spinner"></span><span>正在轻声翻看双人默契与前瞻小约定…</span></div>`;
+      } else if (data.prospectiveError && !data.prospectiveLoaded) {
+        bodyMarkup = `<div class="ct-prosp-empty is-error" role="alert">${ICON.alert}<strong>暂时没能读取默契清单</strong><p>${e(data.prospectiveError)}</p>
+          <button type="button" class="ct-btn ct-prosp-retry" data-action="refresh-prospective"${data.prospectiveLoading ? " disabled" : ""}>${ICON.refresh}<span>重试</span></button></div>`;
+      } else if (!count && data.prospectiveState === "unavailable") {
+        bodyMarkup = `<div class="ct-prosp-empty is-error" role="status">
+          <strong>私聊窗口暂时未能读出默契与前瞻小约定</strong>
+          <p>共有 ${e(String(data.prospectivePartialCount || 1))} 个私聊窗口当前未能读取，可稍后点右上角刷新重试。</p>
+          <button type="button" class="ct-btn ct-prosp-retry" data-action="refresh-prospective"${data.prospectiveLoading || !!data.prospectiveBusyKey ? " disabled" : ""}>${ICON.refresh}<span>重试</span></button>
+        </div>`;
+      } else if (!count) {
+        bodyMarkup = `${data.prospectiveError ? `<p class="ct-prosp-inline-error" role="alert">${e(data.prospectiveError)}</p>` : ""}${partialHint}<div class="ct-prosp-empty">
+          <strong>还没有沉淀中的双人默契或前瞻小约定</strong>
+          ${prospectiveMemoryHint() || "<p>在私聊里自然聊出共同暗号、温暖小习惯或「下次之约」后，会轻轻浮现在这里；想放下时随时点一下「淡忘」。</p>"}
+        </div>`;
+      } else {
+        const cards = items.map(item => {
+          const isExt = item.source === "external_memory";
+          const sourceLabel = item.source_label || (isExt ? "外部记忆" : "陪伴本地");
+          const kind = item.kind || "promise";
+          const kindLabel = item.kind_label || (kind === "shared_idiom" ? "双人默契" : kind === "playful_seed" ? "试探小念头" : "待兑现约定");
+          const kindClass = kind === "shared_idiom" ? "is-kind-idiom" : kind === "playful_seed" ? "is-kind-seed" : "is-kind-promise";
+          const hasGloss = Boolean(item.surface_phrase && item.true_meaning && item.surface_phrase !== item.true_meaning);
+          const rowKey = prospectiveRowKey(item.context_key, item.item_key);
+          const busy = data.prospectiveBusyKey === rowKey;
+          const windowMeta = showWindowTag && (item.target_label || item.role_label)
+            ? `<span class="ct-prosp-window">${e([item.target_label, item.role_label].filter(Boolean).join(" · "))}</span>`
+            : "";
+          const triggerMeta = item.trigger_hint
+            ? `<span class="ct-prosp-trigger">${e(item.trigger_hint)}</span>`
+            : "";
+          const detailLine = hasGloss
+            ? (item.detail && item.detail !== item.true_meaning ? `<p class="ct-prosp-detail">${e(item.detail)}</p>` : "")
+            : (item.detail && item.detail !== item.title ? `<p class="ct-prosp-detail">${e(item.detail)}</p>` : "");
+          return `<article class="ct-prosp-card" data-prospective-card data-prospective-source="${e(item.source || "pc_local")}" data-prospective-kind="${e(kind)}">
+            <header class="ct-prosp-card-head">
+              <div class="ct-prosp-pills">
+                <span class="ct-prosp-pill ${isExt ? "is-source-ext" : "is-source-local"}">${e(sourceLabel)}</span>
+                <span class="ct-prosp-pill ${kindClass}">${e(kindLabel)}</span>
+              </div>
+              <button type="button" class="ct-btn ct-prosp-dismiss" data-prospective-dismiss="${e(item.item_key)}"
+                data-prospective-dismiss-context="${e(item.context_key || "")}"
+                aria-label="淡忘「${e(item.title)}」"${busy || !!data.prospectiveBusyKey || data.prospectiveLoading ? " disabled" : ""}>${busy ? "淡忘中…" : "淡忘"}</button>
+            </header>
+            ${hasGloss
+              ? `<div class="ct-prosp-gloss" aria-label="双人默契对照">
+                  <span class="ct-prosp-surface">「${e(item.surface_phrase)}」</span>
+                  <span class="ct-prosp-arrow" aria-hidden="true">↔</span>
+                  <span class="ct-prosp-meaning">${e(item.true_meaning)}</span>
+                </div>`
+              : `<h4 class="ct-prosp-title">${e(item.title)}</h4>`}
+            ${detailLine}
+            ${triggerMeta || windowMeta ? `<footer class="ct-prosp-meta">${triggerMeta}${windowMeta}</footer>` : ""}
+          </article>`;
+        }).join("");
+        bodyMarkup = `${data.prospectiveError ? `<p class="ct-prosp-inline-error" role="alert">${e(data.prospectiveError)}</p>` : ""}${partialHint}
+          <div class="ct-prosp-grid">${cards}</div>`;
+      }
+    }
+    return `<section class="ct-block is-wide ct-prosp-drawer${open ? " is-open" : ""}" data-prospective-drawer aria-label="双人默契与前瞻小约定">
+      <div class="ct-prosp-head">
+        <button type="button" class="ct-prosp-toggle" data-prospective-toggle aria-expanded="${open ? "true" : "false"}" aria-controls="ct-prospective-panel">
+          <span class="ct-prosp-icon" aria-hidden="true">${ICON.spark}</span>
+          <span class="ct-prosp-head-copy">
+            <strong>双人默契与前瞻小约定 ${countBadge}</strong>
+            <small>私下心照不宣的暗号、随口提过的小习惯与尚未兑现的轻约定；只在时机合适时自然想起，不打卡不催促。</small>
+          </span>
+          <span class="ct-prosp-chevron" aria-hidden="true">${ICON.chevron}</span>
+        </button>
+        ${open ? `<button type="button" class="ct-btn ct-prosp-refresh" data-action="refresh-prospective" title="刷新双人默契与前瞻小约定" aria-label="刷新双人默契与前瞻小约定"${data.prospectiveLoading || !!data.prospectiveBusyKey ? " disabled" : ""}>${ICON.refresh}</button>` : ""}
+      </div>
+      <div id="ct-prospective-panel" class="ct-prosp-body"${open ? "" : " hidden"}>${bodyMarkup}</div>
+    </section>`;
   }
   function morningView() {
     const chainOn = value("morning_chain_enabled") === true;
@@ -1455,8 +1802,8 @@ window.CompanionContactPage = (() => {
         min="${min}" max="${max}" step="${step}" inputmode="decimal">
       ${help ? `<small class="ct-field-help">${e(help)}</small>` : ""}</label>`;
   }
-  /* 强度档位是一个**控件**，不是下拉：五档的差别是「更快 / 更多」，而这句话
-     只有并排画出来才成立。选中的档位给一条随档位变长的底条。 */
+  /* 强度档位是一个**控件**，不是下拉：六档按 3×2（窄屏 2×3）均衡排布，
+     各带倍率、换算预览与按 (1 − interval_factor) 变长的底条，「更快 / 更多」一目了然。 */
   function tierPicker(tier) {
     const interval = Number(value("interval_seconds"));
     const idle = Number(value("idle_seconds"));
@@ -1469,11 +1816,15 @@ window.CompanionContactPage = (() => {
         const effectiveIdle = Number.isFinite(idle)
           ? fmtDuration(Math.max(0, Math.round(idle * t.idle))) : "—";
         return `<button type="button" role="radio" aria-checked="${on}" data-tier="${t.key}"
-          class="ct-tier${on ? " is-on" : ""}${dirty("proactive_intensity_preset") ? " is-dirty" : ""}"
+          class="ct-tier${on ? " is-on" : ""}${off ? " is-off" : ""}${dirty("proactive_intensity_preset") ? " is-dirty" : ""}"
           title="${off ? "关闭自动联系" : `间隔 ×${t.interval}　等候 ×${t.idle}`}">
           <span class="ct-tier-bar" style="--fill:${(1 - t.interval) * 100}%"></span>
-          <span class="ct-tier-label">${e(t.label)}</span>
-          ${off ? `<span class="ct-tier-meta">停发自动消息</span>` :
+          <span class="ct-tier-head">
+            <span class="ct-tier-label">${e(t.label)}</span>
+            <span class="ct-tier-indicator" aria-hidden="true">${on ? ICON.check : ""}</span>
+          </span>
+          ${off ? `<span class="ct-tier-meta">停发自动消息</span>
+             <span class="ct-tier-effective">仅保留被动回应</span>` :
             `<span class="ct-tier-meta">间隔 ×${t.interval}</span>
              <span class="ct-tier-effective">约 ${e(effectiveInterval)} · 等候 ${e(effectiveIdle)}</span>`}
         </button>`;
@@ -1678,6 +2029,8 @@ window.CompanionContactPage = (() => {
   const TEST_SKIP_REASONS = {
     duplicate:"与近期已发送内容重复", low_confidence:"模型把握不足，按沉默阈值暂缓发送",
     continuation_after_silence:"刚回复过且用户未再发言，这次主动只是在接自己的话，已跳过",
+    cross_platform_chat_active:"同一人在另一平台刚聊过，跨平台防打扰中",
+    cross_platform_contact_in_flight:"同一人在另一平台已有主动联系正在处理",
     persona_review:"人格复核未放行", framework_guard:"正文含框架标记，发送前检查拦截",
     presentation_empty:"文字清理后正文为空", forbidden_word:"命中当前禁用词规则",
     source_coverage:"来源材料不足以支持当前表述", no_sendable_content:"处理后没有可发送正文",
@@ -1895,6 +2248,16 @@ window.CompanionContactPage = (() => {
     if (!Number.isFinite(numeric) || !Number.isFinite(lo) || !Number.isFinite(hi) || hi <= lo) return 0;
     return Math.max(0, Math.min(1, (numeric - lo) / (hi - lo)));
   }
+  const PURPOSE_GUIDANCE_MODES = [
+    ["default", "沿用内置默认"],
+    ["custom", "自定义本轮指导"],
+    ["off", "关闭内置表达/提问引导"],
+  ];
+  const PURPOSE_GUIDANCE_LABELS = {
+    default: "沿用内置默认",
+    custom: "自定义指导",
+    off: "已关闭内置引导",
+  };
   function purposeRow(name, label) {
     const enabled = value(name + ".enabled") !== false;
     const weight = Number(value(name + ".weight"));
@@ -1904,6 +2267,10 @@ window.CompanionContactPage = (() => {
       .sort((a, b) => Date.parse(b) - Date.parse(a))[0];
     const weightVal = Math.max(0.1, Math.min(5, Number.isFinite(weight) ? weight : 1));
     const ratio = sliderRatio(weightVal, 0.1, 5).toFixed(6);
+    const rawGuidanceMode = value(name + ".guidance_mode");
+    const guidanceMode = ["default", "custom", "off"].includes(rawGuidanceMode) ? rawGuidanceMode : "default";
+    const guidancePrompt = typeof value(name + ".guidance_prompt") === "string" ? value(name + ".guidance_prompt") : "";
+    const guidanceDirty = dirty(name + ".guidance_mode") || dirty(name + ".guidance_prompt");
     return `<article class="ct-purpose${enabled ? " is-on" : ""}"
       data-purpose="${e(name)}">
       <label class="ct-check">
@@ -1925,6 +2292,28 @@ window.CompanionContactPage = (() => {
           : status === "available" ? `<span class="ct-chip is-ok">全局默认开启</span>`
           : `<span class="ct-chip">待配置</span>`}
       </div>
+      <details class="ct-purpose-guidance${guidanceDirty ? " is-dirty" : ""}" data-collapsible-id="contact.purpose-guidance:${e(name)}"${(guidanceMode !== "default" || guidanceDirty || window.CompanionCollapsibleState?.isOpen?.(`contact.purpose-guidance:${name}`, false)) ? " open" : ""}>
+        <summary class="ct-purpose-guidance-summary">
+          <span>本轮表达指导</span>
+          <span class="ct-purpose-guidance-pill is-${e(guidanceMode)}">${e(PURPOSE_GUIDANCE_LABELS[guidanceMode])}</span>
+        </summary>
+        <div class="ct-purpose-guidance-body">
+          <label class="ct-purpose-guidance-control">
+            <span>指导模式</span>
+            <select data-field="${e(name)}.guidance_mode" aria-label="${e(label)} 本轮指导模式">
+              ${PURPOSE_GUIDANCE_MODES.map(([modeKey, modeLabel]) =>
+                `<option value="${modeKey}"${guidanceMode === modeKey ? " selected" : ""}>${e(modeLabel)}</option>`
+              ).join("")}
+            </select>
+          </label>
+          <p class="ct-purpose-guidance-hint">仅控制「${e(label)}」在本轮表达指导中的内置表达、提问与换话题引导；今日已发次数、对方回应状态、来源核验与 send/skip 协议始终保留。</p>
+          ${guidanceMode === "custom" || guidancePrompt ? `<label class="ct-purpose-guidance-prompt">
+            <span>自定义本轮指导<small>最多 2000 字${guidanceMode !== "custom" ? " · 切换为「自定义本轮指导」后生效" : ""}</small></span>
+            <textarea data-field="${e(name)}.guidance_prompt" rows="2" maxlength="2000"
+              placeholder="例如：自然分享一个具体念头即可，不必主动提问或举例。">${e(guidancePrompt)}</textarea>
+          </label>` : ""}
+        </div>
+      </details>
     </article>`;
   }
   function purposeMatches(name) {
@@ -2127,7 +2516,10 @@ window.CompanionContactPage = (() => {
     const followupOn = screenOn && value("screen_glance_followup_enabled") === true;
     const voiceOn = value("voice_action_enabled") === true;
     const pokeOn = value("poke_action_enabled") === true;
+    const reminderVoiceOn = value("reminder_persona_voice_enabled") === true;
+    const reminderFollowupOn = reminderVoiceOn && value("reminder_followup_enabled") === true;
     const judgeOn = value("enable_llm_proactive_persona_judge") === true;
+    const cacheSharingOn = value("cache_sharing_proactive") === true;
     const balanceOn = value("balance_awareness_enabled") === true;
 
     const known = [
@@ -2135,6 +2527,7 @@ window.CompanionContactPage = (() => {
         {master:srcToggle("weather_checkin_enabled", "定时天气问候", "要等定时点。", {master:true}),
           active:weatherCheckinOn, cols:1, fields:[
             srcText("weather_checkin_time", "问候时刻", "08:30", "本地时间，二十四小时制。", {compact:true}),
+            srcNumber("weather_event_window_minutes", "问候有效窗口", "分钟", 5, 240, "到达问候时刻后这段时间内可发出天气问候，默认 45 分钟。"),
           ]},
         {master:srcToggle("weather_change_enabled", "天气突变时联系", "变化幅度超过阈值时才开口。", {master:true}),
           active:weatherCheckinOn || weatherChangeOn || officialAlertOn, cols:1, fields:[
@@ -2175,6 +2568,7 @@ window.CompanionContactPage = (() => {
         {master:srcToggle("date_checkin_enabled", "生日与纪念日问候", "按本地问候时刻自动触发重要日期关心。", {master:true}),
           active:dateOn, cols:1, fields:[
             srcText("date_checkin_time", "问候时刻", "09:00", "", {compact:true}),
+            srcNumber("date_event_window_minutes", "问候有效窗口", "分钟", 5, 240, "到达问候时刻后这段时间内可发出节日或纪念日问候，默认 45 分钟。"),
             srcNumber("important_date_lookahead_days", "提前几天开始留意", "天", 0, 30, "0 表示只在当天问候；角色生日、对方资料日期和每日反思记下的重要互动纪念日会自动读取，无需再填日期清单；可在聊天中用「陪伴 日期列表」查看或删除。"),
           ]},
       ]},
@@ -2216,18 +2610,63 @@ window.CompanionContactPage = (() => {
           srcNumber("appointment_lag_minutes", "约定延后量", "分钟", 0, 180, ""),
           srcNumber("appointment_pre_silence_minutes", "约定前静默", "分钟", 0, 240, "约定前先安静一段，避免连着说两遍。", {span:true}),
         ]},
+        {master:srcToggle("reminder_persona_voice_enabled", "自然人格开口提醒（默认关闭）", "开启后，私聊到期提醒会按角色人格自然开口，进入对话上下文与记忆，并由现有语音策略决定文字或语音。", {master:true}),
+          active:reminderVoiceOn, fields:[
+            srcToggle("reminder_followup_enabled", "未回复温和追催（默认关闭）", "提醒发出后若对方尚未回复，按间隔温和追催；对方回复任意消息立即取消。", {span:true}),
+            srcNumber("reminder_followup_interval_minutes", "追催间隔", "分钟", 3, 120, "未收到回复后等待多久发出下一次追催（3–120 分钟）。", {muted:!reminderFollowupOn}),
+            srcNumber("reminder_followup_max_count", "最多追催次数", "次", 1, 5, "单次提醒最多追催几次（1–5 次）；达到上限或对方回复即停止。", {muted:!reminderFollowupOn}),
+          ]},
         {title:"生成方式与历史上下文", active:true, fields:[
+          srcSelect("compose_protocol", "主动消息起草协议",
+            [["reactive_continuation_v2","多轮热续写（推荐·复用前台缓存与语感）"],["legacy_json","经典结构化 JSON"]],
+            "多轮热续写在规划通过后直接复用前台私聊的完整角色档案与近期多轮对话自然续写纯文本，显著提升拟人语感与前缀缓存命中（若已配置规划模型，即使下方生成方式设为「一次调用」也会自动先完成规划再续写）；官方预警、余额提醒与管理诊断始终保留结构化协议。", {span:true}),
+          srcSelect("proactive_expression_style", "主动消息表达风格",
+            [["casual_im","真人随口（推荐）"],["classic_full","经典完整"]],
+            "真人随口允许 5–25 字独立短句、观察碎片与自然陈述收尾，减少铺垫解释和句尾追问；经典完整保留原有较完整展开写法。", {span:true}),
+          srcSelect("proactive_cadence_engine", "主动节奏语义辅助引擎",
+            [["auto_jev","自动优先 Laya JEV（推荐）"],["llm","轻量 LLM 辅助（复用任务路由）"],["rules_only","仅本地规则"]],
+            "在本地防单调规则之上选开场姿态并筛查 AI 模板味。自动模式检测到可用 Laya / JEV 时自动启用，未配置或离线时静默回退本地规则、绝不消耗付费 LLM；轻量 LLM 模式复用「模型与连接 → 任务路由」里的轻量模型。", {span:true}),
           srcSelect("generation_mode", "生成方式", [["single","一次调用"],["two_stage","先规划再写作"]],
             "两阶段先规划，决定发送后再写作；规划模型可在模型路由中单独设置。实际费用见运行统计。", {span:true}),
-          srcNumber("generation_history_limit", "近期对话轮数", "轮", 0, 64, "同一轮中的分段消息会合并计数，并受上下文字数预算约束。"),
-          srcNumber("history_max_chars", "历史字数上限", "字", 0, 8192, ""),
-          srcNumber("planning_history_material_limit", "双阶段规划历史材料", "项", 0, 24, "在近期对话与历史字数预算内保留的材料项数；设为 0 可停用该阶段的历史材料。"),
-          srcNumber("writing_history_material_limit", "双阶段写作历史材料", "项", 0, 24, "在近期对话与历史字数预算内保留的材料项数；设为 0 可停用该阶段的历史材料。"),
+          srcNumber("generation_history_limit", "近期对话轮数", "轮", 0, 64, (() => {
+            const raw = Number(value("generation_history_limit"));
+            const configured = Number.isFinite(raw) ? raw : 8;
+            const effective = Math.max(0, Math.min(configured, 64));
+            return `你的设置 ${configured} 轮 · 安全上限 64 轮 · 实际生效 ${effective} 轮。同一轮分段合并计数，0 表示停用。`;
+          })()),
+          srcNumber("history_max_chars", "历史字数上限", "字", 0, 8192, (() => {
+            const raw = Number(value("history_max_chars"));
+            const configured = Number.isFinite(raw) ? raw : 1800;
+            const effective = Math.max(0, Math.min(configured, 8192));
+            return `你的设置 ${configured} 字 · 安全上限 8192 字 · 实际生效 ${effective} 字。0 表示不带入历史正文。`;
+          })()),
+          srcNumber("planning_history_material_limit", "双阶段规划历史材料", "项", 0, 24, (() => {
+            const raw = Number(value("planning_history_material_limit"));
+            const configured = Number.isFinite(raw) ? raw : 8;
+            const parentZero = Number(value("generation_history_limit")) === 0 || Number(value("history_max_chars")) === 0;
+            const effective = parentZero ? 0 : Math.max(0, Math.min(configured, 24));
+            return parentZero
+              ? `你的设置 ${configured} 项 · 安全上限 24 项 · 实际生效 0 项（上方近期对话或字数总预算为 0）。`
+              : `你的设置 ${configured} 项 · 安全上限 24 项 · 实际生效 ${effective} 项。设为 0 可停用该阶段历史材料。`;
+          })()),
+          srcNumber("writing_history_material_limit", "双阶段写作历史材料", "项", 0, 24, (() => {
+            const raw = Number(value("writing_history_material_limit"));
+            const configured = Number.isFinite(raw) ? raw : 8;
+            const parentZero = Number(value("generation_history_limit")) === 0 || Number(value("history_max_chars")) === 0;
+            const effective = parentZero ? 0 : Math.max(0, Math.min(configured, 24));
+            return parentZero
+              ? `你的设置 ${configured} 项 · 安全上限 24 项 · 实际生效 0 项（上方近期对话或字数总预算为 0）。`
+              : `你的设置 ${configured} 项 · 安全上限 24 项 · 实际生效 ${effective} 项。设为 0 可停用该阶段历史材料。`;
+          })()),
         ]},
         {master:srcToggle("enable_llm_proactive_persona_judge", "开口前先自评", "多一次模型调用，按阈值决定这条要不要发。", {master:true}),
           active:judgeOn, fields:[
             srcNumber("proactive_persona_judge_threshold", "自评阈值", "", 0, 100, ""),
             srcNumber("proactive_persona_judge_cache_minutes", "自评缓存", "分钟", 0, 720, ""),
+          ]},
+        {master:srcToggle("cache_sharing_proactive", "主动消息复用前台纯净角色前缀", "开启后，主动起草与人格复核共享去除工具/通道禁令与动态时间戳后的纯净稳定角色前缀，完整保留上下文素材并保持对话交替合法。", {master:true}),
+          active:cacheSharingOn, fields:[
+            srcNumber("cache_sharing_history_turns", "复用对话轮数", "条", 0, 24, "缓存共享主动消息携带的最近真实消息条数（0–24），默认 8。"),
           ]},
       ]},
       {id:"balance", icon:ICON.purse, title:"余额与其它", hint:"余额只影响说不说、说不说金额；两个阈值是绝对值与百分比双保险。", wide:true, sections:[
@@ -2258,6 +2697,7 @@ window.CompanionContactPage = (() => {
     return `<div class="ct-sources">
       <section class="ct-source-guide"><div><strong>触发条件可在本页直接调整</strong><p>下面每张卡片的开关、时间、来源和阈值会直接写入主动联系设置。感知页提供按职责查看的状态汇总与更细的授权配置，可以从这里跳过去核对，两边不是单一入口。</p></div><div class="ct-source-guide-links">${entries.map(([title, detail, target, icon]) => `<button type="button" class="ct-source-guide-link" data-go="manage" data-manage="perception" data-perception-tab-target="${e(target)}"><span class="ct-src-icon">${icon}</span><span><b>${e(title)}</b><small>${e(detail)}</small></span><span class="ct-source-guide-arrow">查看感知状态 ${ICON.arrow}</span></button>`).join("")}</div></section>
       <div class="ct-source-summary" role="status">${fields} 项触发配置 · ${on}/${toggles} 个开关当前开启</div>
+      <aside class="laya-hub-jump-banner is-compact" role="note" aria-label="Laya 决策控制中心入口"><span class="laya-hub-jump-copy"><span>所有 Laya / JEV 开关（含主动节奏与自评联动）现已汇总至「决策 → Laya 控制中心」，可一键统调</span></span><button type="button" class="laya-hub-jump-btn" data-laya-hub-jump data-go="manage" data-manage="decision" data-manage-subtab="laya" data-decision-view="laya">前往控制中心 ›</button></aside>
       ${groups}<div data-screen-observation></div></div>`;
   }
   function sourceSection(section) {
@@ -2343,6 +2783,7 @@ window.CompanionContactPage = (() => {
     return typeof item.trace_window_id === "string" && item.trace_window_id
       ? item.trace_window_id : "legacy:" + JSON.stringify([item.trace_target || "", item.trace_role || ""]);
   }
+  const expandedMaterialCards = new Set();
   function materialCard(item) {
     const records = Array.isArray(item.usage?.records) ? item.usage.records : [];
     const search = [item.category, item.purpose, item.title, item.detail, item.note, item.source, item.url,
@@ -2386,18 +2827,34 @@ window.CompanionContactPage = (() => {
       ${usageHistory.length ? `<ol>${usageHistory.map(record => `<li><time datetime="${e(record.delivered_at || "")}">
         第 ${e(Number.isInteger(record.sequence) ? record.sequence + 1 : "-")} 段 · ${e(materialTime(record.delivered_at))}</time><span>${e(record.text || "")}</span></li>`).join("")}</ol>` : ""}
     </div>` : "";
+    const rawDetail = String(item.detail || "").trim();
+    const rawFull = String(item.full_text || item.body || "").trim();
+    const hasRicherFull = Boolean(rawFull && (rawFull.length > rawDetail.length || rawFull.includes("\n")));
+    const fullBody = hasRicherFull ? rawFull : rawDetail;
+    const canExpand = Boolean(fullBody && (hasRicherFull || rawDetail.length > 220));
+    const cardKey = String(item.id || item.url || item.title || "");
+    const expanded = canExpand && expandedMaterialCards.has(cardKey);
+    const collapsedDetail = rawDetail.length > 220 ? `${rawDetail.slice(0, 220).trimEnd()}…` : rawDetail;
+    const detailMarkup = !fullBody ? ""
+      : expanded
+        ? `<div class="ct-material-fulltext">${e(fullBody)}</div>`
+        : `<p class="ct-material-detail">${e(collapsedDetail)}</p>`;
+    const expandButton = canExpand
+      ? `<button type="button" class="ct-material-expand" data-material-expand="${e(cardKey)}" aria-expanded="${expanded ? "true" : "false"}">${expanded ? "收起 ▴" : "展开全文 ▾"}</button>`
+      : "";
     return `<article class="ct-material-card" data-material-card data-scope="${e(item.scope || "role")}"
       data-window-id="${e(item.scope === "window" ? materialWindowKey(item) : "")}"
       data-category="${e(item.category || "")}" data-search="${e(search)}">
       <header class="ct-material-card-head"><span class="ct-material-category">${e(item.category || "素材")}</span>
         <span class="ct-material-purpose">${e(item.purpose || "")}</span></header>
       <h3>${e(item.title || "主动念头")}</h3>
-      ${item.detail ? `<p class="ct-material-detail">${e(item.detail)}</p>` : ""}
+      ${detailMarkup}
       ${contextMarkup}
       ${usageMarkup}
       ${note ? `<p class="ct-material-note">${e(note)}</p>` : ""}
       <footer><span>${e(source)}</span><span>${usage ? "生成于 " : "采集于 "}${e(materialTime(item.captured_at))}</span>
         <span>${usage ? "发送轨迹" : item.expires_at ? "有效至 " + e(materialTime(item.expires_at)) : "有效期未设"}</span>
+        ${expandButton}
         ${href ? `<a class="ct-material-source-link" href="${e(href)}" target="_blank" rel="noopener noreferrer">查看来源</a>` : ""}</footer>
     </article>`;
   }
@@ -2430,8 +2887,11 @@ window.CompanionContactPage = (() => {
       content = `<div class="ct-material-empty${data.materialsState === "failed" ? " is-error" : ""}">${ICON.source}<strong>${e(message)}</strong>
         ${data.materialsError ? `<p>${e(data.materialsError)}</p>` : ""}</div>`;
     } else {
+      const emptyFilterMsg = data.materialKind === "window" && traceCount === 0
+        ? `当天（${e(data.materialDay)}）暂无主动记录，可切换上方「主动记录日期」查看前几日记录`
+        : "当前筛选没有匹配记录";
       content = `<div class="ct-material-grid">${items.map(materialCard).join("")}</div>
-        <p class="ct-material-filter-empty" hidden>当前筛选没有匹配记录</p>`;
+        <p class="ct-material-filter-empty" hidden>${emptyFilterMsg}</p>`;
     }
     const refreshed = data.materialsCheckedAt ? `最近巡视 ${e(materialTime(data.materialsCheckedAt))}` : "";
     const stale = data.materialsState === "stale" ? "最近一次资讯巡视未成功，仍显示已采集的有效外部素材"
@@ -2522,6 +2982,42 @@ window.CompanionContactPage = (() => {
   }
   let testDialogCloseTimer = null;
   let ctMainSlot = null, ctTestDialogHost = null, lastRenderedGatesReady = false, lastRenderedTestDialogHtml = "";
+  let isRendering = false, renderQueued = false;
+  function scheduleRender() {
+    if (renderQueued) return;
+    renderQueued = true;
+    const myTicket = version;
+    const flush = () => {
+      renderQueued = false;
+      if (!live(myTicket) || !root || !data) return;
+      render();
+    };
+    if (typeof queueMicrotask === "function") queueMicrotask(flush);
+    else Promise.resolve().then(flush);
+  }
+  function syncHeadInPlace() {
+    if (!ctMainSlot || !data || typeof document?.createElement !== "function") return false;
+    const oldHead = ctMainSlot.querySelector?.(".ct-head");
+    if (!oldHead) return false;
+    const tmp = document.createElement("div");
+    tmp.innerHTML = headMarkup();
+    const nextHead = tmp.firstElementChild;
+    if (!nextHead) return false;
+    const oldSave = oldHead.querySelector?.('[data-action="save"]');
+    const nextSave = nextHead.querySelector?.('[data-action="save"]');
+    if (oldSave && nextSave) {
+      const oldReset = oldHead.querySelector?.('[data-action="reset"] span');
+      const nextReset = nextHead.querySelector?.('[data-action="reset"] span');
+      if (oldReset && nextReset) oldReset.textContent = nextReset.textContent;
+      oldSave.disabled = nextSave.disabled;
+      const oldVerdict = oldHead.querySelector?.(".ct-verdict");
+      const nextVerdict = nextHead.querySelector?.(".ct-verdict");
+      if (oldVerdict && nextVerdict) oldVerdict.replaceWith(nextVerdict);
+      return true;
+    }
+    oldHead.replaceWith(nextHead);
+    return true;
+  }
   function useLiveDom() {
     return Boolean(
       root
@@ -2588,7 +3084,17 @@ window.CompanionContactPage = (() => {
     finish();
   }
   function render() {
-    if (!root) return;
+    if (!root || !data) return;
+    if (isRendering) { scheduleRender(); return; }
+    isRendering = true;
+    try {
+      renderNow();
+    } finally {
+      isRendering = false;
+    }
+  }
+  function renderNow() {
+    if (!root || !data) return;
     /* 取这一帧要闪的盘面部分并立刻清空：动效是「刚刚改了什么」的一次确认，
        不是常驻状态。类由 dialView 写进 HTML，而不是渲染后往节点上加——
        这里是整块 innerHTML 重写，渲染后加类等于加在一个马上被丢弃的节点上。 */
@@ -2605,7 +3111,29 @@ window.CompanionContactPage = (() => {
     const liveDom = ensureContactSlots();
     const appMarkup = `<div class="ct-app">${railMarkup()}<div class="ct-main">`
       + `<div class="ct-view${enter}">${headMarkup()}${noticeMarkup()}${body()}</div></div></div>`;
-    if (liveDom) ctMainSlot.innerHTML = appMarkup;
+    if (liveDom) {
+      const prevRail = ctMainSlot.querySelector(".ct-rail");
+      const prevRailScroll = prevRail && Number.isFinite(prevRail.scrollLeft) ? prevRail.scrollLeft : 0;
+      ctMainSlot.innerHTML = appMarkup;
+      const nextRail = ctMainSlot.querySelector(".ct-rail");
+      if (nextRail) {
+        if (prevRailScroll > 0) nextRail.scrollLeft = prevRailScroll;
+        const activeTab = nextRail.querySelector('[aria-pressed="true"]');
+        if (activeTab && nextRail.scrollWidth > nextRail.clientWidth + 1) {
+          const railRect = nextRail.getBoundingClientRect?.();
+          const tabRect = activeTab.getBoundingClientRect?.();
+          if (railRect && tabRect && railRect.width > 0) {
+            const pad = 12;
+            const deltaLeft = tabRect.left - railRect.left - pad;
+            const deltaRight = tabRect.right - railRect.right + pad;
+            if (deltaLeft < 0) nextRail.scrollLeft = Math.max(0, nextRail.scrollLeft + deltaLeft);
+            else if (deltaRight > 0) nextRail.scrollLeft = Math.max(0, nextRail.scrollLeft + deltaRight);
+          } else if (typeof activeTab.scrollIntoView === "function") {
+            activeTab.scrollIntoView({inline: "nearest", block: "nearest"});
+          }
+        }
+      }
+    }
     else root.innerHTML = appMarkup;
     if (data.pendingWrite) for (const field of root.querySelectorAll("[data-field]")) field.disabled = true;
     const gateSettingsArea = document.getElementById("contact-gate-settings-area");
@@ -2670,6 +3198,8 @@ window.CompanionContactPage = (() => {
     return true;
   }
   const FIELD_VIEW_OVERRIDES = {
+    cross_platform_quiet_scope: "dial",
+    cross_platform_quiet_seconds: "dial",
     note: "gates",
     pause_until: "gates",
     max_contacts_24h: "budgets",
@@ -2680,6 +3210,9 @@ window.CompanionContactPage = (() => {
     proactive_closing_grace_minutes: "budgets",
     proactive_closing_contacts_threshold: "budgets",
     proactive_share_probability: "budgets",
+    compose_protocol: "sources",
+    proactive_expression_style: "sources",
+    proactive_cadence_engine: "sources",
     generation_mode: "sources",
   };
   const SECTION_VIEW_MAP = {
@@ -2711,7 +3244,7 @@ window.CompanionContactPage = (() => {
   };
   function viewForField(field = "", section = "") {
     if (field && Object.hasOwn(FIELD_VIEW_OVERRIDES, field)) return FIELD_VIEW_OVERRIDES[field];
-    if (field && /^[a-z0-9_]+\.(enabled|weight|pause_until)$/.test(field)) return "purposes";
+    if (field && /^[a-z0-9_]+\.(enabled|weight|pause_until|guidance_mode|guidance_prompt)$/.test(field)) return "purposes";
     if (section && Object.hasOwn(SECTION_VIEW_MAP, section)) return SECTION_VIEW_MAP[section];
     return "dial";
   }
@@ -2722,16 +3255,20 @@ window.CompanionContactPage = (() => {
     if (section === "web" || section === "selflink") return "explore";
     if (section === "screen" || section === "action") return "screen";
     if (section === "balance") return "balance";
-    if (["appointment", "context", "judgement", "prompts"].includes(section) || field === "generation_mode") return "context";
+    if (["appointment", "context", "judgement", "prompts"].includes(section)
+        || ["compose_protocol", "generation_mode", "proactive_expression_style", "proactive_cadence_engine"].includes(field)) return "context";
     return "";
   }
   function expandContactDetails(node) {
-    if (!node) return;
+    if (!node) return false;
+    let expanded = false;
+    if (node.tagName === "DETAILS" && !node.open) { node.open = true; expanded = true; }
     const nearest = node.closest?.("details");
-    if (nearest) nearest.open = true;
+    if (nearest && !nearest.open) { nearest.open = true; expanded = true; }
     for (let parent = node.parentElement; parent; parent = parent.parentElement) {
-      if (parent.tagName === "DETAILS") parent.open = true;
+      if (parent.tagName === "DETAILS" && !parent.open) { parent.open = true; expanded = true; }
     }
+    return expanded;
   }
   function highlightContactTarget(node) {
     if (!node) return;
@@ -2754,7 +3291,7 @@ window.CompanionContactPage = (() => {
       const tiers = root.querySelector(".ct-tiers, [data-tier]");
       if (tiers) return tiers;
     }
-    const purposeMatch = /^([a-z0-9_]+)\.(enabled|weight|pause_until)$/.exec(field || "");
+    const purposeMatch = /^([a-z0-9_]+)\.(enabled|weight|pause_until|guidance_mode|guidance_prompt)$/.exec(field || "");
     if (purposeMatch) {
       const card = root.querySelector(`[data-purpose="${purposeMatch[1]}"]`);
       if (card) return card;
@@ -2804,11 +3341,15 @@ window.CompanionContactPage = (() => {
       if (!root || root.isConnected === false) return;
       const target = findContactTarget(field, section, targetView);
       if (target) {
-        expandContactDetails(target);
+        const hadDetailsExpanded = expandContactDetails(target);
         const reduced = Boolean(document.body?.classList?.contains("reduce-motion")
           || ["low", "off"].includes(document.documentElement?.dataset?.motion)
           || window.matchMedia?.("(prefers-reduced-motion: reduce)")?.matches);
-        target.scrollIntoView?.({behavior: reduced ? "instant" : "smooth", block: "center"});
+        if (typeof window.CompanionSearchScrollSettle === "function") {
+          window.CompanionSearchScrollSettle(target, {reduced, hadDetailsExpanded});
+        } else {
+          target.scrollIntoView?.({behavior: reduced ? "instant" : "smooth", block: "center"});
+        }
         if (target.matches?.("button, input, select, textarea, a")) target.focus?.({preventScroll: true});
         else {
           if (!target.hasAttribute?.("tabindex")) target.tabIndex = -1;
@@ -2822,8 +3363,29 @@ window.CompanionContactPage = (() => {
     requestAnimationFrame(() => locate());
     return true;
   }
+  function selectView(viewId) {
+    if (!viewId || !VIEWS.some(([id]) => id === viewId)) return false;
+    if (!root || !data) {
+      pendingView = viewId;
+      return true;
+    }
+    pendingView = "";
+    if (data.view !== viewId) {
+      switchView(viewId);
+      render();
+      if (viewId === "materials") void loadMaterials();
+      if (viewId === "tests") void loadRecipients();
+    } else {
+      const gateSettingsArea = document.getElementById("contact-gate-settings-area");
+      if (gateSettingsArea) gateSettingsArea.hidden = data.view !== "gates";
+    }
+    return true;
+  }
   function openGateSettingsView() {
-    if (!root || !data) return false;
+    if (!root || !data) {
+      pendingView = "gates";
+      return false;
+    }
     if (data.view !== "gates") { switchView("gates"); render(); }
     return focusGateSettings();
   }
@@ -2841,6 +3403,15 @@ window.CompanionContactPage = (() => {
     if (view) {
       switchView(view.dataset.view); render();
       if (view.dataset.view === "materials") void loadMaterials();
+      return;
+    }
+    const expandKey = event.target?.closest?.("[data-material-expand]")?.dataset?.materialExpand || "";
+    if (expandKey) {
+      if (expandedMaterialCards.has(expandKey)) expandedMaterialCards.delete(expandKey);
+      else expandedMaterialCards.add(expandKey);
+      render();
+      const safeKey = expandKey.replace(/\\/g, "\\\\").replace(/"/g, '\\"');
+      root?.querySelector?.(`[data-material-expand="${safeKey}"]`)?.focus?.({preventScroll:true});
       return;
     }
     const materialKind = event.target.closest("[data-material-kind-filter]")?.dataset.materialKindFilter;
@@ -2875,15 +3446,34 @@ window.CompanionContactPage = (() => {
     }
     const testCopy = event.target.closest("[data-test-copy]")?.dataset.testCopy;
     if (testCopy) { copyTestInstruction(testCopy); return; }
+    if (event.target.closest("[data-prospective-toggle]")) {
+      data.prospectiveOpen = !data.prospectiveOpen;
+      render();
+      if (data.prospectiveOpen && !data.prospectiveLoaded && !data.prospectiveLoading) {
+        void loadProspectiveItems();
+      }
+      return;
+    }
+    const dismissBtn = event.target.closest("[data-prospective-dismiss]");
+    if (dismissBtn && dismissBtn.dataset.prospectiveDismiss) {
+      void dismissProspectiveItem(
+        dismissBtn.dataset.prospectiveDismiss,
+        dismissBtn.dataset.prospectiveDismissContext || "",
+      );
+      return;
+    }
     const action = event.target.closest("[data-action]")?.dataset.action;
     if (action === "refresh") {
       data.notice = ""; data.error = false; loadContract();
       data.nativeWake = {...data.nativeWake, state:"idle", notice:""};
       if (data.view === "materials") void loadMaterials();
       if (data.view === "tests") void loadRecipients();
+      if (data.prospectiveOpen) void loadProspectiveItems();
+      else data.prospectiveLoaded = false;
       return;
     }
     if (action === "refresh-materials") { void loadMaterials(); return; }
+    if (action === "refresh-prospective") { void loadProspectiveItems(); return; }
     if (action === "retry-contract") { void loadContract(); return; }
     if (action === "open-gate-settings") { focusGateSettings(); return; }
     if (action === "save") { save(); return; }
@@ -2897,8 +3487,43 @@ window.CompanionContactPage = (() => {
       set("proactive_hour_activity_curve", curveText(new Array(24).fill(1)));
       notice("已拉平到 1.00，保存后生效：所有小时同等保留。"); render(); return;
     }
-    const tier = event.target.closest("[data-tier]")?.dataset.tier;
+    const contactPresetBtn = event.target.closest("[data-contact-preset]");
+    if (contactPresetBtn) {
+      void applyContactPreset(contactPresetBtn.dataset.contactPreset, contactPresetBtn);
+      return;
+    }
+    const contactUndoBtn = event.target.closest('[data-preset-undo="contact"]');
+    if (contactUndoBtn) {
+      void window.CompanionPresetDiffUndo?.undoLast?.("contact");
+      return;
+    }
+    const tierBtn = event.target.closest("[data-tier]");
+    const tier = tierBtn?.dataset.tier;
     if (tier && TIER_BY_KEY[tier]) {
+      const currentTier = data.tierDraft || tierOf(value("proactive_intensity_preset"));
+      const presetApi = window.CompanionPresetDiffUndo;
+      if (presetApi?.isInteractive?.() && tier !== currentTier) {
+        const meta = TIER_BY_KEY[tier];
+        void presetApi.applyPresetWithDiff({
+          scope: "contact",
+          presetId: `tier:${tier}`,
+          presetLabel: `强度档位 · ${meta.label}`,
+          presetDesc: tier === "off"
+            ? "停发后台自动主动消息，仅保留你主动发消息时的被动回应。"
+            : `切换主动联系强度档位至「${meta.label}」，不放宽每日上限与免打扰规则。`,
+          currentValues: { proactive_intensity_preset: currentTier },
+          targetValues: { proactive_intensity_preset: tier },
+          dirtyFields: new Set(data.touched),
+          triggerElement: tierBtn,
+          notify: msg => { notice(msg); render(); },
+          onApply: () => {
+            set("proactive_intensity_preset", tier);
+            render();
+          },
+          onRestore: (_patch, snapshot) => restoreContactPresetSnapshot(snapshot),
+        });
+        return;
+      }
       /* 环的形变不在这里当场加类：render() 会立刻重写整块 DOM，
          加在旧节点上的动画一帧都放不出来（改版前这里就是这么写的，
          于是 ct-shift 是一条从没跑过的规则）。
@@ -3037,6 +3662,15 @@ window.CompanionContactPage = (() => {
       if (shown) shown.textContent = isFractional ? Number(range.value).toFixed(2) : String(range.value);
       return;
     }
+    if (useLiveDom() && field.type !== "checkbox" && field.tagName !== "SELECT") {
+      if (name === "quiet_timezone") {
+        const tzSummary = ctMainSlot?.querySelector?.(".ct-timezone-override > summary");
+        if (tzSummary) tzSummary.textContent = "免打扰时区 · " + (value("quiet_timezone") || "未设置");
+      }
+      syncHeadInPlace();
+      scheduleRender();
+      return;
+    }
     render();
   }
   function readField(name, value_) { set(name, value_); }
@@ -3057,6 +3691,9 @@ window.CompanionContactPage = (() => {
     }
     const field = event.target.closest("[data-field]");
     if (field && field.type === "range") changed(event);
+    else if (field && field.tagName === "TEXTAREA" && String(field.dataset.field || "").endsWith(".guidance_prompt")) {
+      set(field.dataset.field, field.value);
+    }
   }
   async function copyTestInstruction(id) {
     const item = TEST_INSTRUCTIONS.find(candidate => candidate.id === id);
@@ -3240,6 +3877,10 @@ window.CompanionContactPage = (() => {
     }
     /* 页面切换只缓存草稿和筛选，不把旧的网络错误带回新的读取周期。 */
     if (data.error) { data.notice = ""; data.error = false; }
+    if (pendingView && VIEWS.some(([id]) => id === pendingView)) {
+      data.view = pendingView;
+      pendingView = "";
+    }
     const ticket = ++version;
     root.addEventListener("click", clicked);
     root.addEventListener("change", changed);
@@ -3249,6 +3890,7 @@ window.CompanionContactPage = (() => {
     root.addEventListener("pointermove", pointerMove);
     root.addEventListener("pointerup", pointerUp);
     root.addEventListener("pointercancel", pointerUp);
+    window.addEventListener?.("companion:preset-undo-changed", onContactUndoChanged);
     render();
     try {
       bridge = await whenBridgeReady(ticket);
@@ -3260,6 +3902,7 @@ window.CompanionContactPage = (() => {
       data.pendingWrite = restorePendingWrite();
       await loadContract();
       if (live(ticket) && data.view === "tests") void loadRecipients();
+      if (live(ticket) && data.prospectiveOpen && !data.prospectiveLoaded) void loadProspectiveItems();
       if (live(ticket)) render();
     } catch (error) {
       if (!live(ticket)) return;
@@ -3267,15 +3910,24 @@ window.CompanionContactPage = (() => {
       render();
     }
   }
+  function onContactUndoChanged(event) {
+    if (!root || !data) return;
+    if (!event?.detail?.scope || event.detail.scope === "contact") render();
+  }
   function unmount() {
     window.CompanionScreenObservation?.unmount();
+    window.removeEventListener?.("companion:preset-undo-changed", onContactUndoChanged);
+    window.CompanionPresetDiffUndo?.clearUndo?.("contact");
     ++version;
+    expandedMaterialCards.clear();
     pendingFocus = null;
     clearTimeout(testDialogCloseTimer);
     testDialogCloseTimer = null;
     if (ctTestDialogHost?.open && typeof ctTestDialogHost.close === "function") ctTestDialogHost.close();
     ctMainSlot = null;
     ctTestDialogHost = null;
+    isRendering = false;
+    renderQueued = false;
     lastRenderedGatesReady = false;
     lastRenderedTestDialogHtml = "";
     if (autoRecoveryTimer !== null) clearTimeout(autoRecoveryTimer);
@@ -3296,7 +3948,8 @@ window.CompanionContactPage = (() => {
   }
   /* `state` 只为测试驱动而暴露：这一页的 data 是模块私有的，
      测试要断言环的几何与阈值时没有别的入口。 */
-  return {mount, unmount, openGateSettingsView, focusField, viewForField,
+  const VALID_VIEWS = Object.freeze(VIEWS.map(([id]) => id));
+  return {mount, unmount, selectView, openGateSettingsView, focusField, viewForField, VALID_VIEWS,
     get state() { return {data}; },
     _internals:{minutes, hm, angle, point, curveOf, curveText, tierOf, arc, quietSpan}};
 })();

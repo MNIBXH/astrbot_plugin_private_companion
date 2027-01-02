@@ -18,6 +18,7 @@ from astrbot_host.core_reply_followup_guard import (
 )
 from astrbot_host.core_reply_tracking import CORE_REPLY_TRACKING_EXTRA
 from companion_v2.foundation.outcome import Outcome
+from tests.astrbot_test_compat import HostFollowUpTestAdapter
 
 _HAS_ASTRBOT_SDK = importlib.util.find_spec("astrbot") is not None
 
@@ -65,6 +66,12 @@ def _stub_event(
     def get_message_str():
         return ev.message_str
 
+    def get_message_type():
+        if _HAS_ASTRBOT_SDK:
+            from astrbot.core.platform.message_type import MessageType
+            return MessageType.FRIEND_MESSAGE if channel == "private" else MessageType.GROUP_MESSAGE
+        return ev.message_obj.type
+
     def get_message_outline():
         parts = []
         for comp in ev.message_obj.message:
@@ -104,8 +111,10 @@ def _stub_event(
         ev.sent.append((args, kwargs))
 
     ev.get_sender_id = get_sender_id
+    ev.is_admin = lambda: False
     ev.get_messages = get_messages
     ev.get_message_str = get_message_str
+    ev.get_message_type = get_message_type
     ev.get_message_outline = get_message_outline
     ev.get_extra = get_extra
     ev.set_extra = set_extra
@@ -271,6 +280,77 @@ class MediaDetectionTests(unittest.TestCase):
 
 
 class CoreReplyFollowUpGuardTests(unittest.IsolatedAsyncioTestCase):
+    async def test_interrupted_private_reply_finishes_before_text_followup_enters(self):
+        target_event = _stub_event(channel="private", message_id="interrupted-turn")
+        interrupt_signal = asyncio.Event()
+        interrupt_signal.set()
+        target_event.set_extra(
+            CORE_REPLY_CONTEXT_EXTRA,
+            {
+                "prepared": {"private_interrupt_mode": "text_only"},
+                "_private_input_signal": interrupt_signal,
+            },
+        )
+        runner = _FakeRunner(target_event)
+        guard = CoreReplyFollowUpGuard(
+            active_runners_getter=lambda: {target_event.unified_msg_origin: runner},
+            wait_timeout_seconds=0.03,
+            host_poll_interval_seconds=0.005,
+        )
+        followup = _stub_event(channel="private", message_id="followup")
+
+        waiting = asyncio.create_task(
+            guard.enter(followup, event_ref="followup", channel="private")
+        )
+        await asyncio.sleep(0.06)
+        self.assertFalse(waiting.done())
+
+        runner.finish()
+        outcome = await asyncio.wait_for(waiting, timeout=0.2)
+
+        self.assertEqual(outcome["reason"], "prior_turn_finished")
+        self.assertFalse(outcome["had_active_turn"])
+        guard.finish_turn(followup)
+
+    async def test_uninterrupted_private_runner_keeps_native_text_followup(self):
+        target_event = _stub_event(channel="private", message_id="active-turn")
+        runner = _FakeRunner(target_event)
+        guard = CoreReplyFollowUpGuard(
+            active_runners_getter=lambda: {target_event.unified_msg_origin: runner},
+        )
+        followup = _stub_event(channel="private", message_id="followup")
+
+        outcome = await guard.enter(followup, event_ref="followup", channel="private")
+
+        self.assertFalse(outcome["waited"])
+        self.assertTrue(outcome["had_active_turn"])
+        self.assertEqual(outcome["reason"], "immediate")
+        guard.finish_turn(followup)
+
+    async def test_native_session_runner_reports_same_origin_active_followup(self):
+        active = _stub_event(message_id="active")
+        same_sender = _stub_event(message_id="followup")
+        other_sender = _stub_event(message_id="unrelated", sender_id="20002")
+        other_origin = _stub_event(umo="onebot_qq:GroupMessage:10002")
+        runner = _FakeRunner(active)
+        session = NS(_runner=runner)
+        turn = NS(session=session, input=NS(event=active))
+        runtime = NS(active_turn={active.unified_msg_origin: turn}.get)
+        guard = CoreReplyFollowUpGuard(
+            host_context=NS(agent=NS(_runtimes={"astrbot": runtime})),
+            active_runners_getter=lambda: None,
+        )
+
+        self.assertTrue(guard.has_active_turn(same_sender))
+        self.assertFalse(guard.has_active_turn(active))
+        self.assertFalse(guard.has_active_turn(other_sender))
+        self.assertFalse(guard.has_active_turn(other_origin))
+        session._runner = _FakeRunner(_stub_event(message_id="later-turn"))
+        self.assertFalse(guard.has_active_turn(same_sender))
+        session._runner = runner
+        runner.finish()
+        self.assertFalse(guard.has_active_turn(same_sender))
+
     async def test_plain_text_followup_passes_immediately_when_no_media_ahead(self):
         guard = CoreReplyFollowUpGuard(active_runners_getter=lambda: {})
         ev1 = _stub_event(text="第一句", components=[NS(type="Plain", text="第一句")], message_id="m1")
@@ -446,13 +526,22 @@ class CoreReplyFollowUpGuardTests(unittest.IsolatedAsyncioTestCase):
         t_a = asyncio.create_task(run_a())
         await ready.wait()
 
-        out_b = await asyncio.wait_for(guard.enter(ev_b_same_group, event_ref="eb", channel="group"), timeout=0.5)
+        # Different groups never block each other.
         out_other = await asyncio.wait_for(guard.enter(ev_a_other_group, event_ref="eo", channel="group"), timeout=0.5)
-        self.assertFalse(out_b["waited"])
         self.assertFalse(out_other["waited"])
+
+        # Same-group cross-speaker media must wait until user-A's active turn finishes
+        # so it cannot penetrate into user-A's host turn (G1 isolation).
+        t_b = asyncio.create_task(guard.enter(ev_b_same_group, event_ref="eb", channel="group"))
+        await asyncio.sleep(0.02)
+        self.assertFalse(t_b.done())
 
         release.set()
         await t_a
+        out_b = await asyncio.wait_for(t_b, timeout=0.5)
+        self.assertTrue(out_b["waited"])
+        self.assertEqual(out_b["reason"], "prior_turn_finished")
+        self.assertEqual(out_b["multitarget_slots"], ())
         guard.finish_turn(ev_b_same_group)
         guard.finish_turn(ev_a_other_group)
         self.assertEqual(guard._keys, {})
@@ -812,10 +901,11 @@ class EndToEndPluginFollowUpTests(unittest.IsolatedAsyncioTestCase):
         multimodal_events_seen: list[str] = []
         runner1 = _FakeRunner(ev1)
         runner2 = _FakeRunner(ev2)
+        host_fu = HostFollowUpTestAdapter()
 
         async def simulate_event1():
             await plugin.receive_companion_message(ev1)
-            follow_up.register_active_runner(umo, runner1)
+            host_fu.register(umo, runner1)
             try:
                 await plugin.observe_companion_core_agent_begin(ev1, runner1.run_context)
                 run1_active.set()
@@ -824,14 +914,14 @@ class EndToEndPluginFollowUpTests(unittest.IsolatedAsyncioTestCase):
                 runner1.consume_tool_followups()
                 runner1.finish()
             finally:
-                follow_up.unregister_active_runner(umo, runner1)
+                host_fu.unregister(umo, runner1)
 
         async def simulate_event2():
             await plugin.receive_companion_message(ev2)
-            capture = follow_up.try_capture_follow_up(ev2)
+            capture = host_fu.try_capture(ev2)
             self.assertIsNone(capture, "Image follow-up must NOT be captured by active runner1")
             multimodal_events_seen.append(ev2.message_obj.message_id)
-            follow_up.register_active_runner(umo, runner2)
+            host_fu.register(umo, runner2)
             try:
                 await plugin.observe_companion_core_agent_begin(ev2, runner2.run_context)
                 run2_started.set()
@@ -839,11 +929,11 @@ class EndToEndPluginFollowUpTests(unittest.IsolatedAsyncioTestCase):
                 runner2.consume_tool_followups()
                 runner2.finish()
             finally:
-                follow_up.unregister_active_runner(umo, runner2)
+                host_fu.unregister(umo, runner2)
 
         async def simulate_event3():
             await plugin.receive_companion_message(ev3)
-            capture = follow_up.try_capture_follow_up(ev3)
+            capture = host_fu.try_capture(ev3)
             self.assertIsNotNone(capture, "Plain text after image should attach to runner2 (with image)")
             consumed, activated = await follow_up.prepare_follow_up_capture(capture)
             if consumed:
@@ -911,12 +1001,13 @@ class EndToEndPluginFollowUpTests(unittest.IsolatedAsyncioTestCase):
         run1_active = asyncio.Event()
         run1_consume = asyncio.Event()
         runner1 = _FakeRunner(ev1)
+        host_fu = HostFollowUpTestAdapter()
 
         async def simulate_run1():
             await plugin.receive_companion_message(ev1)
             # Mark first private request started so subsequent text is not folded pre-request.
             plugin._private_reply_followups().for_request(ev1)
-            follow_up.register_active_runner(umo, runner1)
+            host_fu.register(umo, runner1)
             try:
                 await plugin.observe_companion_core_agent_begin(ev1, runner1.run_context)
                 run1_active.set()
@@ -924,11 +1015,11 @@ class EndToEndPluginFollowUpTests(unittest.IsolatedAsyncioTestCase):
                 runner1.consume_tool_followups()
                 runner1.finish()
             finally:
-                follow_up.unregister_active_runner(umo, runner1)
+                host_fu.unregister(umo, runner1)
 
         async def simulate_text_followup():
             await plugin.receive_companion_message(ev_text_fu)
-            capture = follow_up.try_capture_follow_up(ev_text_fu)
+            capture = host_fu.try_capture(ev_text_fu)
             self.assertIsNotNone(capture)
             consumed, activated = await follow_up.prepare_follow_up_capture(capture)
             self.assertTrue(consumed)
@@ -941,7 +1032,7 @@ class EndToEndPluginFollowUpTests(unittest.IsolatedAsyncioTestCase):
 
         async def simulate_img_followup():
             await plugin.receive_companion_message(ev_img_fu)
-            capture = follow_up.try_capture_follow_up(ev_img_fu)
+            capture = host_fu.try_capture(ev_img_fu)
             self.assertIsNone(capture, "Private image follow-up must NOT be captured by runner1")
 
         t1 = asyncio.create_task(simulate_run1())
@@ -995,10 +1086,11 @@ class EndToEndPluginFollowUpTests(unittest.IsolatedAsyncioTestCase):
         runner1 = _FakeRunner(ev1)
         run1_active = asyncio.Event()
         run1_consume = asyncio.Event()
+        host_fu = HostFollowUpTestAdapter()
 
         async def simulate_run1():
             await plugin.receive_companion_message(ev1)
-            follow_up.register_active_runner(umo, runner1)
+            host_fu.register(umo, runner1)
             try:
                 await plugin.observe_companion_core_agent_begin(ev1, runner1.run_context)
                 run1_active.set()
@@ -1006,12 +1098,12 @@ class EndToEndPluginFollowUpTests(unittest.IsolatedAsyncioTestCase):
                 runner1.consume_tool_followups()
                 runner1.finish()
             finally:
-                follow_up.unregister_active_runner(umo, runner1)
+                host_fu.unregister(umo, runner1)
 
         async def simulate_captured_text():
             await plugin.receive_companion_message(ev2)
             self.assertIn("gc-2", admission.live)
-            capture = follow_up.try_capture_follow_up(ev2)
+            capture = host_fu.try_capture(ev2)
             self.assertIsNotNone(capture)
             consumed, activated = await follow_up.prepare_follow_up_capture(capture)
             self.assertTrue(consumed)
@@ -1221,10 +1313,11 @@ class EndToEndPluginFollowUpTests(unittest.IsolatedAsyncioTestCase):
         runner1 = _FakeRunner(ev1)
         run1_active = asyncio.Event()
         run1_release = asyncio.Event()
+        host_fu = HostFollowUpTestAdapter()
 
         async def run1():
             await plugin.receive_companion_message(ev1)
-            follow_up.register_active_runner(umo, runner1)
+            host_fu.register(umo, runner1)
             try:
                 await plugin.observe_companion_core_agent_begin(ev1, runner1.run_context)
                 run1_active.set()
@@ -1232,11 +1325,11 @@ class EndToEndPluginFollowUpTests(unittest.IsolatedAsyncioTestCase):
                 runner1.consume_tool_followups()
                 runner1.finish()
             finally:
-                follow_up.unregister_active_runner(umo, runner1)
+                host_fu.unregister(umo, runner1)
 
         async def run2():
             await plugin.receive_companion_message(ev2)
-            self.assertIsNone(follow_up.try_capture_follow_up(ev2))
+            self.assertIsNone(host_fu.try_capture(ev2))
 
         t1 = asyncio.create_task(run1())
         await run1_active.wait()
@@ -1294,6 +1387,7 @@ class EndToEndPluginFollowUpTests(unittest.IsolatedAsyncioTestCase):
         runner2 = _FakeRunner(ev2)
         folded_into_run1 = []
         order = []
+        host_fu = HostFollowUpTestAdapter()
 
         async def simulate_run1():
             await plugin.receive_companion_message(ev1)
@@ -1303,20 +1397,20 @@ class EndToEndPluginFollowUpTests(unittest.IsolatedAsyncioTestCase):
             resolved = plugin._private_reply_followups().for_request(ev1)
             if resolved is not None:
                 folded_into_run1.extend(item[1] for item in resolved[0])
-            follow_up.register_active_runner(umo, runner1)
+            host_fu.register(umo, runner1)
             try:
                 await plugin.observe_companion_core_agent_begin(ev1, runner1.run_context)
                 order.append("run1_done")
                 runner1.finish()
             finally:
-                follow_up.unregister_active_runner(umo, runner1)
+                host_fu.unregister(umo, runner1)
                 plugin._private_reply_followups().finish(ev1)
 
         async def simulate_run2():
             await plugin.receive_companion_message(ev2)
-            self.assertIsNone(follow_up.try_capture_follow_up(ev2))
+            self.assertIsNone(host_fu.try_capture(ev2))
             order.append("run2_enter")
-            follow_up.register_active_runner(umo, runner2)
+            host_fu.register(umo, runner2)
             try:
                 await plugin.observe_companion_core_agent_begin(ev2, runner2.run_context)
                 run2_started.set()
@@ -1324,13 +1418,13 @@ class EndToEndPluginFollowUpTests(unittest.IsolatedAsyncioTestCase):
                 runner2.consume_tool_followups()
                 runner2.finish()
             finally:
-                follow_up.unregister_active_runner(umo, runner2)
+                host_fu.unregister(umo, runner2)
 
         async def simulate_run3():
             await plugin.receive_companion_message(ev3)
             self.assertFalse(ev3.call_llm, "Txt3 must not be suppressed/folded into pre-request Txt1")
             order.append("run3_enter")
-            capture = follow_up.try_capture_follow_up(ev3)
+            capture = host_fu.try_capture(ev3)
             self.assertIsNotNone(capture)
             consumed, activated = await follow_up.prepare_follow_up_capture(capture)
             if consumed:
@@ -1590,6 +1684,104 @@ class EndToEndPluginFollowUpTests(unittest.IsolatedAsyncioTestCase):
 
         release.set()
         await t1
+
+    async def test_group_cross_speaker_extends_past_soft_timeout_during_pre_agent_core_handoff(self):
+        from astrbot_host.core_reply_perception import CORE_REPLY_CONTEXT_EXTRA
+
+        guard = CoreReplyFollowUpGuard(
+            wait_timeout_seconds=0.06,
+            max_live_wait_timeout_seconds=0.60,
+            host_poll_interval_seconds=0.01,
+            active_runners_getter=lambda: {},
+            host_serializes_media=False,
+        )
+        umo = "onebot_qq:GroupMessage:sf1-handoff"
+        ev1 = _stub_event(
+            umo=umo, sender_id="u-video", text="帮我看看这个视频",
+            components=[NS(type="Plain", text="帮我看看这个视频")],
+            channel="group", message_id="sf1-1",
+        )
+        ev1.set_extra(CORE_REPLY_CONTEXT_EXTRA, {
+            "_core_handoff_complete": True,
+            "_core_request_seen": True,
+        })
+        ev2 = _stub_event(
+            umo=umo, sender_id="u-other", text="在吗",
+            components=[NS(type="Plain", text="在吗")],
+            channel="group", message_id="sf1-2",
+        )
+        ev2.is_at_or_wake_command = True
+        entered = asyncio.Event()
+        release = asyncio.Event()
+
+        async def run_prior_handoff():
+            out1 = await guard.enter(ev1, event_ref="sf1-1", channel="group")
+            self.assertEqual(out1["reason"], "immediate")
+            entered.set()
+            await release.wait()
+            guard.finish_turn(ev1)
+
+        t1 = asyncio.create_task(run_prior_handoff())
+        await entered.wait()
+
+        async def run_second_speaker():
+            return await guard.enter(ev2, event_ref="sf1-2", channel="group")
+
+        t2 = asyncio.create_task(run_second_speaker())
+        # Wait past wait_timeout_seconds (0.06s) while host_runner is still False (pre-agent hook).
+        await asyncio.sleep(0.11)
+        self.assertFalse(
+            t2.done(),
+            "cross-speaker waiter must extend past soft timeout while prior turn is in active core_handoff/on_llm_request",
+        )
+
+        # Prior turn finishes before live_hard_deadline -> second speaker releases cleanly without timeout!
+        release.set()
+        await t1
+        out2 = await asyncio.wait_for(t2, timeout=0.5)
+        self.assertEqual(out2["reason"], "prior_turn_finished")
+        self.assertTrue(out2["waited"])
+        guard.finish_turn(ev2)
+
+        # When prior handoff exceeds live_hard_deadline, waiter still times out cleanly (no infinite wait).
+        ev3 = _stub_event(
+            umo=umo, sender_id="u-video", text="另一个视频",
+            components=[NS(type="Plain", text="另一个视频")],
+            channel="group", message_id="sf1-3",
+        )
+        ev3.set_extra(CORE_REPLY_CONTEXT_EXTRA, {"_core_handoff_complete": True})
+        ev4 = _stub_event(
+            umo=umo, sender_id="u-other", text="还在吗",
+            components=[NS(type="Plain", text="还在吗")],
+            channel="group", message_id="sf1-4",
+        )
+        ev4.is_at_or_wake_command = True
+        guard_cap = CoreReplyFollowUpGuard(
+            wait_timeout_seconds=0.04,
+            max_live_wait_timeout_seconds=0.10,
+            host_poll_interval_seconds=0.01,
+            active_runners_getter=lambda: {},
+            host_serializes_media=False,
+        )
+        entered3 = asyncio.Event()
+        release3 = asyncio.Event()
+
+        async def run_capped():
+            await guard_cap.enter(ev3, event_ref="sf1-3", channel="group")
+            entered3.set()
+            await release3.wait()
+            guard_cap.finish_turn(ev3)
+
+        t3 = asyncio.create_task(run_capped())
+        await entered3.wait()
+        out4 = await asyncio.wait_for(
+            guard_cap.enter(ev4, event_ref="sf1-4", channel="group"),
+            timeout=0.5,
+        )
+        self.assertEqual(out4["reason"], "timeout")
+        release3.set()
+        await t3
+        guard_cap.finish_turn(ev4)
 
 
 if __name__ == "__main__":

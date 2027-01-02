@@ -20,13 +20,69 @@ from companion_v2.conversation.quotes.forward_models import CapturedQuoteMedia, 
 from .native import (NativeAudioLocator, NativeConversationInput, NativePrivateBridge, NativeVideoLocator,
                      MEDIA_PREPARE_TIMEOUT, account_number, event_account_id, event_group_id,
                      event_peer_id, event_session_id, event_native_client, native_client_connected, native_id, native_user_subject_id,
-                     route_id, supported_platform_name)
+                     platform_client_matches, route_id, supported_platform_name)
 from .quotes import NativeQuoteLocator, image_locator
 from .forwards import NativeForwardLocator, resource_id
 from .group_mentions import group_message_parts, group_message_text, current_mention_text
-from .voice_stt import VOICE_TRANSCRIPT_PREFIX, trusted_stt_extra_transcript, trusted_stt_transcript
+from .voice_stt import (
+    VOICE_TRANSCRIPT_PREFIX,
+    has_external_stt_extra,
+    is_audio_file_name,
+    trusted_audio_file_transcript,
+    trusted_record_stt_transcript,
+    trusted_stt_extra_transcript,
+    trusted_stt_transcript,
+)
 from companion_v2.conversation.group_timing import SELF_MENTION
-from .files import file_locator, prepare_file_text, MAX_FILES
+from .files import file_locator, prepare_file_text, safe_name, MAX_FILES
+
+
+def _extract_file_name(part) -> str:
+    """Safely extract a bounded filename from a raw or native ``File`` without calling sync ``File.file``."""
+    if isinstance(part, Mapping):
+        data = part.get("data")
+        if isinstance(data, Mapping):
+            for key in ("name", "file_name", "file"):
+                val = data.get(key)
+                if isinstance(val, str) and val.strip():
+                    return safe_name(val.strip())
+        return ""
+    for attr in ("name", "file_", "path"):
+        val = getattr(part, attr, None)
+        if isinstance(val, str) and val.strip():
+            return safe_name(val.strip())
+    if not hasattr(part, "file_"):
+        val = getattr(part, "file", None)
+        if isinstance(val, str) and val.strip():
+            return safe_name(val.strip())
+    return ""
+
+
+def _all_raw_files_are_audio(segments) -> bool:
+    if not isinstance(segments, list):
+        return False
+    found = False
+    for part in segments:
+        if not isinstance(part, Mapping) or part.get("type") != "file":
+            continue
+        found = True
+        if not is_audio_file_name(_extract_file_name(part)):
+            return False
+    return found
+
+
+def _is_synthetic_audio_file_plain(text: str, transcripts: set[str]) -> bool:
+    if not isinstance(text, str) or not transcripts:
+        return False
+    stripped = text.strip()
+    if not stripped:
+        return False
+    for tr in transcripts:
+        if stripped == f"{VOICE_TRANSCRIPT_PREFIX}{tr}":
+            return True
+        if stripped.startswith(("[音频文件", "[引用音频文件")) and stripped.endswith(tr):
+            return True
+    return False
 
 
 @dataclass(frozen=True)
@@ -78,17 +134,137 @@ def _has_self_mention_segment(segments, event, account_id):
     return False
 
 
+def _native_reply_is_resolved(part) -> bool:
+    """True when a native ``Reply`` already carries quoted text or chain for native rendering."""
+    for attr in ("message_str", "text"):
+        val = getattr(part, attr, None)
+        if isinstance(val, str) and val.strip():
+            return True
+    chain = getattr(part, "chain", None)
+    return isinstance(chain, (list, tuple)) and bool(chain)
+
+
+def _extract_native_reply_preview(part, *, max_chars: int = 80) -> str:
+    """Extract compact single-line preview text from a resolved native ``Reply`` component."""
+    for attr in ("message_str", "text"):
+        val = getattr(part, attr, None)
+        if isinstance(val, str) and val.strip():
+            cleaned = " ".join(val.split()).strip()
+            return cleaned[:max_chars] + ("…" if len(cleaned) > max_chars else "")
+    chain = getattr(part, "chain", None)
+    if isinstance(chain, (list, tuple)):
+        pieces = []
+        for item in chain:
+            if isinstance(item, Mapping):
+                kind = item.get("type")
+                data = item.get("data") if isinstance(item.get("data"), Mapping) else {}
+                if kind == "text" and isinstance(data.get("text"), str):
+                    pieces.append(data["text"])
+            else:
+                kind = getattr(getattr(item, "type", None), "value", getattr(item, "type", None))
+                if kind == "Plain" and isinstance(getattr(item, "text", None), str):
+                    pieces.append(item.text)
+        cleaned = " ".join("".join(pieces).split()).strip()
+        if cleaned:
+            return cleaned[:max_chars] + ("…" if len(cleaned) > max_chars else "")
+    return ""
+
+
+def _find_resolved_native_reply(event, reply_id=None):
+    """Return the matching resolved native ``Reply`` component, or None."""
+    target_id = str(reply_id).strip() if reply_id is not None and str(reply_id).strip() else ""
+    native_parts = getattr(getattr(event, "message_obj", None), "message", ()) or ()
+    for part in native_parts:
+        kind = getattr(getattr(part, "type", None), "value", getattr(part, "type", None))
+        if kind != "Reply" and type(part).__name__ != "Reply":
+            continue
+        if target_id:
+            part_id = getattr(part, "id", None)
+            if part_id is not None and str(part_id).strip() and str(part_id).strip() != target_id:
+                continue
+        if _native_reply_is_resolved(part):
+            return part
+    return None
+
+
+def _event_has_resolved_native_reply(event, reply_id=None) -> bool:
+    """True when the event's native ``Reply`` component already holds resolved quote content."""
+    return _find_resolved_native_reply(event, reply_id) is not None
+
+
+def _format_resolved_native_reply_marker(part, *, account_id="", display_names=None) -> str:
+    """Render compact readable quote attribution for text-only group capture (no trailing space)."""
+    if part is None:
+        return ""
+    sender_id = str(getattr(part, "sender_id", "") or "").strip()
+    sender_name = ""
+    if sender_id and isinstance(display_names, Mapping):
+        raw_dn = display_names.get(sender_id)
+        if isinstance(raw_dn, str) and raw_dn.strip():
+            sender_name = " ".join(raw_dn.split()).strip()[:48]
+    if not sender_name:
+        for attr in ("sender_nickname", "sender_name"):
+            raw = getattr(part, attr, None)
+            if isinstance(raw, str) and raw.strip():
+                sender_name = " ".join(raw.split()).strip()[:48]
+                break
+    if not sender_name and sender_id:
+        if account_id and sender_id == str(account_id):
+            sender_name = "机器人"
+        elif len(sender_id) >= 4:
+            sender_name = f"群友(*{sender_id[-4:]})"
+        else:
+            sender_name = sender_id
+    preview = _extract_native_reply_preview(part, max_chars=80)
+    if sender_name and preview:
+        return f"[引用 {sender_name}: {preview}]"
+    if sender_name:
+        return f"[引用 {sender_name}]"
+    if preview:
+        return f"[引用: {preview}]"
+    return ""
+
+
+def _inline_display_names_from_event(event) -> dict[str, str]:
+    """Extract inline nickname hints already present on the authenticated event components."""
+    names: dict[str, str] = {}
+    msg_obj = getattr(event, "message_obj", None)
+    if msg_obj is None:
+        return names
+    sender = getattr(msg_obj, "sender", None)
+    if sender is not None:
+        uid = str(getattr(sender, "user_id", "") or "").strip()
+        nick = str(getattr(sender, "card", "") or getattr(sender, "nickname", "") or "").strip()
+        if uid and nick and nick != uid:
+            names[uid] = " ".join(nick.split())[:48]
+    for part in getattr(msg_obj, "message", ()) or ():
+        kind = getattr(getattr(part, "type", None), "value", getattr(part, "type", None))
+        if kind == "At":
+            qq = str(getattr(part, "qq", "") or "").strip()
+            nm = str(getattr(part, "name", "") or "").strip().lstrip("@")
+            if qq and nm and nm != qq:
+                names[qq] = " ".join(nm.split())[:48]
+        elif kind == "Reply":
+            sid = str(getattr(part, "sender_id", "") or "").strip()
+            snm = str(getattr(part, "sender_nickname", "") or getattr(part, "sender_name", "") or "").strip()
+            if sid and snm and snm != sid:
+                names[sid] = " ".join(snm.split())[:48]
+    return names
+
+
 def group_event_route(event):
     """Cross-check normalized fields against one supported authenticated event."""
     message, meta, session = event.message_obj, event.platform_meta, event.session
     if (getattr(message.type, "value", None) != "GroupMessage"
             or getattr(session.message_type, "value", None) != "GroupMessage"):
         raise TaskError("host_scene_unsupported", "group capture requires a native group event")
-    if meta.name == "telegram" or not supported_platform_name(meta.name):
+    raw_meta_name = getattr(meta, "name", None)
+    meta_name = str(raw_meta_name or "").strip().casefold()
+    if meta_name in {"telegram", "webchat"} or not supported_platform_name(raw_meta_name):
         raise TaskError("host_route_mismatch", "the native group platform is unsupported")
     sender, login, group = event_peer_id(event), event_account_id(event), event_group_id(event)
     event_id = native_id(message.message_id)
-    if meta.name == "aiocqhttp":
+    if meta_name == "aiocqhttp":
         raw = getattr(message, "raw_message", None)
         if (not isinstance(raw, Mapping) or raw.get("post_type") != "message" or raw.get("message_type") != "group"
                 or raw.get("anonymous") is not None or raw.get("sub_type") == "anonymous"
@@ -98,7 +274,11 @@ def group_event_route(event):
                 or sender == login):
             raise TaskError("host_group_identity_mismatch", "group sender and route must match the original OneBot message")
         valid_sessions = (group, sender + "_" + group)
-    elif meta.name == "wechat_native":
+    elif meta_name == "discord":
+        from .discord_channel import verify_channel_event
+        verify_channel_event(event, sender, group, event_id)
+        valid_sessions = (group,)
+    elif meta_name in {"wechat_native", "vocechat"}:
         valid_sessions = (event_session_id(event),)
     else:
         # QQ Official group openids are not OneBot envelopes.  AstrBot's
@@ -107,10 +287,10 @@ def group_event_route(event):
         valid_sessions = (group,)
     if (session.platform_id != meta.id or session.platform_name != meta.id
             or session.session_id not in valid_sessions
-            or message.session_id != (session.session_id if meta.name == "wechat_native" else group)
+            or message.session_id != (session.session_id if meta_name == "wechat_native" else group)
             or event.unified_msg_origin != f"{meta.id}:GroupMessage:{session.session_id}"):
         raise TaskError("host_route_mismatch", "group fields do not identify one native conversation")
-    return GroupEventRoute(meta.id, login, sender, group, session.session_id, event_id, meta.name)
+    return GroupEventRoute(meta.id, login, sender, group, session.session_id, event_id, meta_name)
 
 
 class NativeGroupBridge(NativePrivateBridge):
@@ -136,12 +316,20 @@ class NativeGroupBridge(NativePrivateBridge):
         return client
 
     def _connection_current(self, account, client, connection):
-        return (client is self.platforms[account.platform_id][1]
+        return (platform_client_matches(self.platforms[account.platform_id][0], client)
                 and self.account_connected(account, client)
                 and self._connection(client, account.self_id) is connection)
 
     @staticmethod
-    def _text_only_parts(event, route, *, require_text=False, include_parsed_forwards=True):
+    def _text_only_parts(
+        event,
+        route,
+        *,
+        require_text=False,
+        include_parsed_forwards=True,
+        display_names=None,
+        include_resolved_reply_summary=False,
+    ):
         """Read the authenticated text skeleton without requiring attachments.
 
         AstrBot may hand the plugin a message whose quote/image/forward lookup
@@ -163,22 +351,30 @@ class NativeGroupBridge(NativePrivateBridge):
             getattr(getattr(part, "type", None), "value", getattr(part, "type", None))
             for part in getattr(event.message_obj, "message", ())
         }
-        stt_text = trusted_stt_transcript(event)
+        stt_text = trusted_record_stt_transcript(event)
+        any_stt_text = trusted_stt_transcript(event)
+        has_trusted_stt = has_external_stt_extra(event)
         # AstrBot can replace a voice/video with a Plain component after a
         # failed host lookup.  The raw envelope must still match a native
         # component before its placeholder is accepted; otherwise an
         # untrusted text rewrite could masquerade as the original media.
         # Upstream astrbot_plugin_hear_voice（兼容 `_gemini_stt_*` /
         # `astrbot_stt_transcripts`）exports trusted transcript extras; allow
-        # transcribed group records in text-only capture when that trusted
-        # extra is explicitly present.
+        # transcribed group records (and audio files) in text-only capture when
+        # that trusted extra is explicitly present.
         native_for_raw = {"image": "Image", "reply": "Reply", "forward": "Forward",
                           "record": "Record", "video": "Video", "file": "File"}
-        if any(kind not in {"text", "at", "face", "mface", *native_for_raw} for kind in raw_kinds):
+        if any(kind not in {"text", "at", "face", "mface", "json", "ark", *native_for_raw} for kind in raw_kinds):
             raise TaskError("host_group_media_unsupported", "group component type is unavailable")
         if any(
             native_for_raw[kind] not in native_kinds
-            and not (kind == "record" and not require_text and bool(stt_text))
+            and not (kind == "record" and not require_text and bool(any_stt_text))
+            and not (
+                kind == "file"
+                and not require_text
+                and bool(any_stt_text)
+                and _all_raw_files_are_audio(segments)
+            )
             for kind in raw_kinds if kind in native_for_raw
         ):
             raise TaskError("host_group_media_unsupported", "group media differs from its original component")
@@ -189,8 +385,8 @@ class NativeGroupBridge(NativePrivateBridge):
         # remain strict, as they cannot prove which native media was sent.
         media_only_allowed = (
             bool(raw_kinds) and raw_kinds.issubset(
-                {"image", "record", "video", "file", "reply", "forward"})) or (
-            segments is None and any(kind in {"Image", "Record", "Video", "File", "Reply", "Forward", "Node", "Nodes"}
+                {"image", "record", "video", "file", "reply", "forward", "json", "ark"})) or (
+            segments is None and any(kind in {"Image", "Record", "Video", "File", "Reply", "Forward", "Node", "Nodes", "Json", "Ark"}
                                      for kind in native_kinds))
         forward_summary = ""
         extra_getter = getattr(event, "get_extra", None)
@@ -209,6 +405,19 @@ class NativeGroupBridge(NativePrivateBridge):
                 else:
                     forward_summary = "[合并转发消息]"
         forward_summary_used = False
+        has_resolved_reply = False
+        audio_file_transcripts: set[str] = set()
+        if has_trusted_stt:
+            for part in parts:
+                pkind = part.get("type") if isinstance(part, Mapping) else getattr(
+                    getattr(part, "type", None), "value", getattr(part, "type", None)
+                )
+                if pkind in ("file", "File"):
+                    fname = _extract_file_name(part)
+                    if is_audio_file_name(fname):
+                        ftr = trusted_audio_file_transcript(event, filename=fname, source_kind="direct")
+                        if ftr:
+                            audio_file_transcripts.add(ftr)
         text, has_text, stt_used = [], False, False
         for part in parts:
             if isinstance(part, Mapping):
@@ -217,6 +426,8 @@ class NativeGroupBridge(NativePrivateBridge):
                     raise TaskError("host_group_media_unsupported", "group component data is unavailable")
                 if kind == "text" and isinstance(data.get("text"), str):
                     value = data["text"]
+                    if has_trusted_stt and _is_synthetic_audio_file_plain(value, audio_file_transcripts):
+                        continue
                     if stt_text and value.strip() == "[语音消息]" and not stt_used:
                         value = VOICE_TRANSCRIPT_PREFIX + stt_text
                         stt_used = True
@@ -226,7 +437,14 @@ class NativeGroupBridge(NativePrivateBridge):
                     has_text |= bool(value.strip())
                 elif kind == "at":
                     try:
-                        value = current_mention_text(data.get("qq"), event, route.account_id)
+                        inline_name = data.get("name") if isinstance(data.get("name"), str) else ""
+                        value = current_mention_text(
+                            data.get("qq"),
+                            event,
+                            route.account_id,
+                            display_names=display_names,
+                            fallback_name=inline_name,
+                        )
                         text.append(value)
                         has_text |= value == SELF_MENTION
                     except (TaskError, ValueError, TypeError):
@@ -241,7 +459,20 @@ class NativeGroupBridge(NativePrivateBridge):
                     else:
                         text.append("\n[图片不可用]\n")
                 elif kind == "reply":
-                    text.append("\n[引用消息不可用]\n")
+                    resolved_reply = _find_resolved_native_reply(event, data.get("id"))
+                    if resolved_reply is not None:
+                        has_resolved_reply = True
+                        if include_resolved_reply_summary:
+                            marker = _format_resolved_native_reply_marker(
+                                resolved_reply,
+                                account_id=route.account_id,
+                                display_names=display_names,
+                            )
+                            if marker:
+                                text.append(marker)
+                        has_text |= not require_text
+                    else:
+                        text.append("\n[引用消息不可用]\n")
                 elif kind == "forward":
                     if forward_summary:
                         if not forward_summary_used:
@@ -261,11 +492,25 @@ class NativeGroupBridge(NativePrivateBridge):
                 elif kind == "video":
                     text.append("\n[视频不可用]\n")
                 elif kind == "file":
-                    text.append("\n[文件附件，正文尚未读取]\n")
+                    fname = _extract_file_name(part)
+                    if is_audio_file_name(fname):
+                        file_tr = trusted_audio_file_transcript(event, filename=fname, source_kind="direct")
+                        if file_tr:
+                            text.append(f"[音频文件 {fname}: {file_tr}]")
+                            has_text = True
+                        else:
+                            text.append(f"\n[音频文件: {fname}]\n")
+                    else:
+                        text.append("\n[文件附件，正文尚未读取]\n")
                 elif kind in ("face", "mface"):
                     # A sticker carries a feeling, not an attachment. Count it as
-                    # the member's message so the turn stays a normal reply.
-                    text.append("[表情]")
+                    # the member's message and preserve its QQ Face ID/label so
+                    # the LLM clearly sees a real emoji reaction rather than empty text.
+                    from .group_mentions import format_qq_face_marker
+                    text.append(format_qq_face_marker(data))
+                    has_text = True
+                elif kind in ("json", "ark"):
+                    text.append("[分享卡片]")
                     has_text = True
                 else:
                     text.append("\n[消息组件不可用]\n")
@@ -273,6 +518,8 @@ class NativeGroupBridge(NativePrivateBridge):
             kind = getattr(getattr(part, "type", None), "value", getattr(part, "type", None))
             if kind == "Plain" and isinstance(getattr(part, "text", None), str):
                 value = part.text
+                if has_trusted_stt and _is_synthetic_audio_file_plain(value, audio_file_transcripts):
+                    continue
                 if stt_text and value.strip() == "[语音消息]" and not stt_used:
                     value = VOICE_TRANSCRIPT_PREFIX + stt_text
                     stt_used = True
@@ -282,13 +529,24 @@ class NativeGroupBridge(NativePrivateBridge):
                 has_text |= bool(value.strip())
             elif kind == "At":
                 try:
-                    value = current_mention_text(part.qq, event, route.account_id)
+                    inline_name = getattr(part, "name", "")
+                    value = current_mention_text(
+                        part.qq,
+                        event,
+                        route.account_id,
+                        display_names=display_names,
+                        fallback_name=inline_name if isinstance(inline_name, str) else "",
+                    )
                     text.append(value)
                     has_text |= value == SELF_MENTION
                 except (TaskError, ValueError, TypeError):
                     text.append("[提及不可用]")
             elif kind in ("Face", "Mface"):
-                text.append("[表情]")
+                from .group_mentions import format_qq_face_marker
+                text.append(format_qq_face_marker(part))
+                has_text = True
+            elif kind in ("Json", "Ark"):
+                text.append("[分享卡片]")
                 has_text = True
             elif kind in ("Image", "Reply", "Forward", "Node", "Nodes", "Record", "Video", "File"):
                 if kind == "Record" and stt_text:
@@ -303,6 +561,28 @@ class NativeGroupBridge(NativePrivateBridge):
                         forward_summary_used = True
                     has_text = True
                     continue
+                if kind == "File":
+                    fname = _extract_file_name(part)
+                    if is_audio_file_name(fname):
+                        file_tr = trusted_audio_file_transcript(event, filename=fname, source_kind="direct")
+                        if file_tr:
+                            text.append(f"[音频文件 {fname}: {file_tr}]")
+                            has_text = True
+                        else:
+                            text.append(f"\n[音频文件: {fname}]\n")
+                        continue
+                if kind == "Reply" and _native_reply_is_resolved(part):
+                    has_resolved_reply = True
+                    if include_resolved_reply_summary:
+                        marker = _format_resolved_native_reply_marker(
+                            part,
+                            account_id=route.account_id,
+                            display_names=display_names,
+                        )
+                        if marker:
+                            text.append(marker)
+                    has_text |= not require_text
+                    continue
                 has_text |= kind == "Reply" and not require_text
                 text.append({"Image": "\n[图片不可用]\n", "Reply": "\n[引用消息不可用]\n",
                              "Forward": "\n[合并转发不可用]\n", "Node": "\n[合并转发不可用]\n",
@@ -311,9 +591,18 @@ class NativeGroupBridge(NativePrivateBridge):
                              "File": "\n[文件附件，正文尚未读取]\n"}[kind])
             else:
                 text.append("\n[消息组件不可用]\n")
-        value = "".join(text)
+        value = (
+            (text[0] + " " + "".join(text[1:]).lstrip(" "))
+            if (include_resolved_reply_summary and len(text) > 1 and text[0].startswith("[引用"))
+            else "".join(text)
+        )
+        if include_resolved_reply_summary:
+            value = value.strip()
         if not has_text and _has_self_mention_segment(segments, event, route.account_id):
             value = SELF_MENTION if not value.strip() else f"{SELF_MENTION} {value.strip()}"
+            has_text = True
+        if not value.strip() and has_resolved_reply and not require_text:
+            value = "[引用消息]"
             has_text = True
         if ((not has_text and (require_text or not media_only_allowed))
                 or not value.strip() or len(value) > 65536):
@@ -330,12 +619,21 @@ class NativeGroupBridge(NativePrivateBridge):
             account = self.accounts.get((route.platform_id, route.account_id))
             if target is None or account is None or target.bot_id != account.bot_id:
                 raise TaskError("host_target_unavailable", "group and account require an explicit target mapping")
+            if route.platform_name == "discord":
+                from .discord_channel import restore_channel_components
+                restore_channel_components(event)
             parts = self.component_reader(event) if self.component_reader is not None else tuple(event.message_obj.message)
             raw = getattr(event.message_obj, "raw_message", None)
             original_parts = raw.get("message") if isinstance(raw, Mapping) else None
             self._validate_quote_components(original_parts, parts)
-            text = self._text_only_parts(event, route, include_parsed_forwards=include_parsed_forwards)
-            message_text = group_message_text(event, route.account_id)
+            event_names = _inline_display_names_from_event(event)
+            text = self._text_only_parts(
+                event,
+                route,
+                include_parsed_forwards=include_parsed_forwards,
+                display_names=event_names or None,
+            )
+            message_text = group_message_text(event, route.account_id, display_names=event_names or None)
             lease = self.connections.acquire(account)
             at, event_client = datetime.fromtimestamp(event.created_at, timezone.utc), event_native_client(
                 self.context.get_platform_inst(route.platform_id), event)
@@ -345,7 +643,8 @@ class NativeGroupBridge(NativePrivateBridge):
             self.connections.assert_current(lease)
             scope = ScopeRef(self.installation_id, route.platform_id, ScopeKind.GROUP, route.group_id,
                              account.bot_id, route.account_id, cid, route.session_id)
-            if event_client is not self.client(scope) or not self.account_connected(account, event_client):
+            self.client(scope)
+            if not platform_client_matches(self.platform(scope), event_client) or not self.account_connected(account, event_client):
                 raise TaskError("host_client_mismatch", "group event did not originate from the connected account client")
             speaker = SubjectRef(self.installation_id, SubjectKind.HUMAN,
                 native_user_subject_id(route.platform_name, route.sender_id))
@@ -364,7 +663,7 @@ class NativeGroupBridge(NativePrivateBridge):
         if (not isinstance(original_parts, list) or not 1 <= len(original_parts) <= 128
                 or any(not isinstance(part, Mapping) or not isinstance(part.get("data"), Mapping)
                        or part.get("type") not in ("text", "at", "face", "mface", "image", "reply",
-                                                   "forward", "record", "video", "file")
+                                                   "forward", "record", "video", "file", "json", "ark")
                        for part in original_parts)):
             raise TaskError("host_group_media_unsupported", "original group components need their own source adapter")
         try:
@@ -468,6 +767,9 @@ class NativeGroupBridge(NativePrivateBridge):
                 # Host STT can replace Record with Plain before this plugin runs.
                 # Such text cannot bypass the original group media contract.
                 raise TaskError("host_group_media_unsupported", "original group components need their own source adapter")
+            if route.platform_name == "discord":
+                from .discord_channel import restore_channel_components
+                restore_channel_components(event)
             parts = self.component_reader(event) if self.component_reader is not None else tuple(event.message_obj.message)
             if not parts or len(parts) > 128:
                 raise TaskError("host_media_unsupported", "message components are empty or exceed the intake budget")
@@ -475,13 +777,21 @@ class NativeGroupBridge(NativePrivateBridge):
             text_parts, image_locators, quote_locators, forward_locators = [], [], [], []
             audio_locators, video_locators = [], []
             file_locators = []
+            inline_names = _inline_display_names_from_event(event) or None
             parts = group_message_parts(event, route.account_id, native_parts=parts)
             for position, part in enumerate(parts):
                 kind = getattr(part.type, "value", part.type)
                 if kind == "Plain" and isinstance(part.text, str):
                     text_parts.append(part.text)
                 elif kind == "At":
-                    text_parts.append(current_mention_text(part.qq, event, route.account_id))
+                    text_parts.append(
+                        current_mention_text(
+                            part.qq,
+                            event,
+                            route.account_id,
+                            display_names=inline_names,
+                        )
+                    )
                 elif kind == "Image" and self.image_type is not None and type(part) is self.image_type:
                     image_locators.append(image_locator(position, part.file, part.url))
                     text_parts.append("\n[图片 " + str(len(image_locators)) + "]\n")
@@ -506,13 +816,22 @@ class NativeGroupBridge(NativePrivateBridge):
                     video_locators.append(NativeVideoLocator(position, value))
                     text_parts.append("\n[视频 " + str(len(video_locators)) + "]\n")
                 elif kind == "File" and self.file_type is not None and type(part) is self.file_type:
-                    if len(file_locators) < MAX_FILES:
-                        file_locators.append(file_locator(position, part))
-                    text_parts.append("\n[文件附件，正文尚未读取]\n")
+                    fname = _extract_file_name(part)
+                    if is_audio_file_name(fname):
+                        file_tr = trusted_audio_file_transcript(event, filename=fname, source_kind="direct")
+                        if file_tr:
+                            text_parts.append(f"[音频文件 {fname}: {file_tr}]")
+                        else:
+                            text_parts.append(f"\n[音频文件: {fname}]\n")
+                    else:
+                        if len(file_locators) < MAX_FILES:
+                            file_locators.append(file_locator(position, part))
+                        text_parts.append("\n[文件附件，正文尚未读取]\n")
                 elif kind in ("Face", "Mface"):
                     # Sticker/emoji: an emotional expression with no payload. It
                     # must not reject the whole group turn as unreadable media.
-                    text_parts.append("[表情]")
+                    from .group_mentions import format_qq_face_marker
+                    text_parts.append(format_qq_face_marker(part))
                 else:
                     raise TaskError("host_group_media_unsupported", "this group component needs its own source adapter")
             if original_parts is not None:
@@ -586,7 +905,8 @@ class NativeGroupBridge(NativePrivateBridge):
             self.connections.assert_current(lease)
             scope = ScopeRef(self.installation_id, route.platform_id, ScopeKind.GROUP, route.group_id,
                              account.bot_id, route.account_id, cid, route.session_id)
-            if event_client is not self.client(scope) or not self.account_connected(account, event_client):
+            self.client(scope)
+            if not platform_client_matches(self.platform(scope), event_client) or not self.account_connected(account, event_client):
                 raise TaskError("host_client_mismatch", "group event did not originate from the connected account client")
             connection = self._connection(event_client, route.account_id)
             subject_id = native_user_subject_id(route._platform_name, route.sender_id)
@@ -678,7 +998,8 @@ class NativeGroupBridge(NativePrivateBridge):
                 if await self._role(account, route.session_id) != (cid, role, instruction):
                     raise TaskError("host_persona_changed", "group role changed while preparing attachments")
                 self.connections.assert_current(lease)
-                if (event_client is not self.client(scope)
+                self.client(scope)
+                if (not platform_client_matches(self.platform(scope), event_client)
                         or not self._connection_current(account, event_client, connection)):
                     raise TaskError("host_client_mismatch", "original group account connection changed")
             speaker = SubjectRef(self.installation_id, SubjectKind.HUMAN, subject_id)
@@ -691,7 +1012,8 @@ class NativeGroupBridge(NativePrivateBridge):
                     if await self._role(account, route.session_id) != (cid, role, instruction):
                         raise TaskError("host_persona_changed", "group role changed while preparing attachments")
                     self.connections.assert_current(lease)
-                    if (event_client is not self.client(scope)
+                    self.client(scope)
+                    if (not platform_client_matches(self.platform(scope), event_client)
                             or not self._connection_current(account, event_client, connection)):
                         raise TaskError("host_client_mismatch", "original group account connection changed")
                     return Outcome.success(fallback_input)

@@ -22,7 +22,14 @@ from pathlib import Path
 from astrbot.api.web import request
 from companion_v2.execution.models import TaskError
 from companion_v2.foundation.outcome import Outcome
-from companion_v2.storage.compaction import compact_and_slim_databases, database_health_report
+from companion_v2.storage.compaction import (
+    compact_and_slim_databases,
+    database_health_report,
+    register_native_image_migrator,
+)
+from .native_extensions.image_native.store import migrate_native_image_store_at
+
+register_native_image_migrator(migrate_native_image_store_at)
 from companion_v2.storage.management import (auto_backup_policy, cleanup_backups, cleanup_plan,
                                              inventory, retention_policy, valid_auto_backup_interval)
 
@@ -121,16 +128,18 @@ class StorageWebAPI:
         selected_backup = storage.get("backup_path", "") if isinstance(storage, dict) else ""
         desired = selected_root(default_root, selected)
         active = Path(controller.data_root).resolve()
-        _, installation_id, backup_directory, backup_root = self._backup_context(selected_backup)
-        active_inventory = inventory(active, backup_directory=backup_root or backup_directory)
+        runtime_root, installation_id, backup_directory, backup_root = self._backup_context(selected_backup)
+        active_inventory = inventory(active, backup_directory=backup_root or backup_directory, runtime_root=runtime_root)
         desired_inventory = active_inventory if desired == active else inventory(desired)
         plan = cleanup_plan(active, **policy, backup_directory=backup_directory,
                             installation_id=installation_id)
+        sqlite_low_io = bool(storage.get("sqlite_low_io") is True) if isinstance(storage, dict) else False
         return {"active_root": str(active), "selected_path": selected,
                 "desired_root": str(desired), "restart_required": desired != active,
                 "selected_backup_path": selected_backup, "backup_root": str(backup_directory),
                 "inventory": active_inventory,
                 "destination_free_bytes": desired_inventory["free_bytes"],
+                "sqlite_low_io": sqlite_low_io,
                 "policy": policy, "auto_backup": auto_backup_policy(configuration), "cleanup_preview": plan}
 
     # -- worker-thread helpers ------------------------------------------------
@@ -190,12 +199,39 @@ class StorageWebAPI:
                 options[key] = document[key]
         return options
 
+    def _resolve_native_image_dir(self, runtime) -> Path | None:
+        controller = self.controller
+        candidates: list[Path] = []
+        session = getattr(controller, "session", None) or getattr(controller, "last_session", None)
+        image_api = getattr(session, "image_extension", None) or getattr(controller, "image_extension", None)
+        if image_api is not None:
+            provider = getattr(image_api, "_native_v2_provider", None)
+            store = getattr(getattr(provider, "owner", None), "store", None)
+            store_dir = getattr(store, "directory", None)
+            if store_dir is not None:
+                candidates.append(Path(store_dir))
+            api_dir = getattr(image_api, "data_dir", None)
+            if api_dir is not None:
+                candidates.append(Path(api_dir) / "native_v2")
+        runtime_root = getattr(runtime, "data_root", None)
+        if runtime_root is not None:
+            candidates.append(Path(runtime_root) / "extensions" / "image" / "native_v2")
+        for candidate in candidates:
+            if (candidate / "native_image.sqlite3").is_file():
+                return candidate
+        return None
+
     def _health(self, runtime):
-        return database_health_report(runtime)
+        return database_health_report(runtime, native_image_dir=self._resolve_native_image_dir(runtime))
 
     def _compact(self, runtime, options: dict):
         with backup_operation_lock(self.controller):
-            return compact_and_slim_databases(runtime, **options)
+            return compact_and_slim_databases(
+                runtime,
+                native_image_dir=self._resolve_native_image_dir(runtime),
+                native_image_migrator=migrate_native_image_store_at,
+                **options,
+            )
 
     async def health(self):
         from .web_api import outcome_response
@@ -321,14 +357,19 @@ class StorageWebAPI:
                     return {"status": "ok", "data": {**data, "cleanup_result": result}}
 
                 required = {"action", "path", "backup_path", "retention_count", "retention_days"}
-                optional = set(auto_backup_policy({}))
+                optional = set(auto_backup_policy({})) | {"sqlite_low_io"}
                 if not required <= set(document) <= required | optional:
                     raise ValueError("unexpected fields")
-                schedule = {key: document[key] for key in optional if key in document}
+                schedule = {key: document[key] for key in auto_backup_policy({}) if key in document}
                 if ("auto_backup_enabled" in schedule and type(schedule["auto_backup_enabled"]) is not bool
                         or "auto_backup_interval_minutes" in schedule
                         and not valid_auto_backup_interval(schedule["auto_backup_interval_minutes"])):
                     raise ValueError("invalid automatic backup settings")
+                has_low_io = "sqlite_low_io" in document
+                if has_low_io and type(document["sqlite_low_io"]) is not bool:
+                    raise ValueError("invalid sqlite_low_io setting")
+                if has_low_io:
+                    schedule["sqlite_low_io"] = document["sqlite_low_io"]
                 selected = document["path"]
                 selected_backup = document["backup_path"]
                 count, days = document["retention_count"], document["retention_days"]
@@ -387,6 +428,13 @@ class StorageWebAPI:
                         plugin_root=Path(controller.data_root))
                     if getattr(controller, "runtime", None) is not None:
                         controller.runtime.backup_directory = next_backup_directory
+
+                if has_low_io:
+                    try:
+                        from .tuning_api import apply_host_performance_tuning
+                        await asyncio.to_thread(apply_host_performance_tuning, controller, config=candidate)
+                    except Exception:
+                        logger.warning("[CompanionV2] 保存低 IO 存储开关后热应用 SQLite 调优失败", exc_info=True)
 
                 if transfers:
                     try:

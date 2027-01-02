@@ -8,6 +8,7 @@ from zoneinfo import ZoneInfo
 
 from companion_v2.execution.models import TaskContext, TaskError, encode, require, stamp
 from companion_v2.execution.service import outcome
+from companion_v2.foundation.worker_reaping import reap_done_workers
 
 from .models import owner_key, text, timestamp
 from .configuration import validate_schedule
@@ -130,6 +131,24 @@ class MemorySchedule:
                 logger.warning("Memory schedule configuration row failed error_type=%s", type(error).__name__)
                 self.results["configuration"] = {"state": "failed", "code": "memory_schedule_configuration"}
 
+    def _paused_for_delegation(self, context, values=None) -> bool:
+        memory = getattr(self.reflection, "memory", None)
+        mem_ctx = getattr(memory, "context", None)
+        if values is not None:
+            if not bool(values.get("memory.pause_background_reflection_when_delegated", True)):
+                return False
+            delegated_fn = getattr(mem_ctx, "delegated", None)
+            if callable(delegated_fn):
+                return bool(delegated_fn(context))
+            return bool(getattr(memory, "delegated", lambda: False)())
+        pause_fn = getattr(mem_ctx, "pause_background_reflection", None)
+        if callable(pause_fn):
+            return bool(pause_fn(context))
+        delegated_fn = getattr(mem_ctx, "delegated", None)
+        if callable(delegated_fn):
+            return bool(delegated_fn(context))
+        return bool(getattr(memory, "delegated", lambda: False)())
+
     def _sync_configuration(self, context, role_instruction):
         settings = self.reflection.memory.settings
         if settings is None:
@@ -138,7 +157,11 @@ class MemorySchedule:
         validate_schedule(values)
         key = "memory-daily-" + owner_key(context)
         row = self.runtime.read_one("SELECT * FROM memory_schedules WHERE schedule_id = ?", (key,))
-        enabled = values["memory.enabled"] and values["memory.reflection_enabled"]
+        enabled = (
+            values["memory.enabled"]
+            and values["memory.reflection_enabled"]
+            and not self._paused_for_delegation(context, values)
+        )
         if row is None and not enabled:
             return
         if row and not enabled:
@@ -147,9 +170,10 @@ class MemorySchedule:
                     connection.execute("UPDATE memory_schedules SET enabled = 0, revision = revision + 1 WHERE schedule_id = ?", (key,))
                 return key, False
             return
-        if row and (json.loads(row["settings_json"]).get("configuration_token") == token
-                    and TaskContext.restore(json.loads(row["context_json"])).key == context.key
-                    and json.loads(row["settings_json"])["role_instruction"] == role_instruction):
+        if (row and bool(row["enabled"]) == enabled
+                and json.loads(row["settings_json"]).get("configuration_token") == token
+                and TaskContext.restore(json.loads(row["context_json"])).key == context.key
+                and json.loads(row["settings_json"])["role_instruction"] == role_instruction):
             return
         result = self._configure(context, schedule_id=key, expected_revision=row["revision"] if row else 0,
             role_instruction=role_instruction, zone=values["memory.reflection_timezone"],
@@ -205,12 +229,15 @@ class MemorySchedule:
         if self.recovery.state == "running":
             return
         self._schedule_configuration_refresh()
-        for key, worker in tuple(self.workers.items()):
-            if worker.done():
-                del self.workers[key]
-                if not worker.cancelled():
-                    error = worker.exception()
-                    self.results[key] = {"state": "failed", "code": "memory_schedule_failed"} if error else worker.result()
+        reap_done_workers(
+            self.workers,
+            on_result=lambda key, _worker, result: self.results.__setitem__(key, result),
+            on_error=lambda key, _worker, _exc: self.results.__setitem__(
+                key, {"state": "failed", "code": "memory_schedule_failed"}
+            ),
+            log=logger,
+            label="memory_schedule",
+        )
         capacity = self.reflection.tasks.limits.background_slots - len(self.workers)
         self.continuations.advance(capacity)
         capacity -= len(self.continuations.workers)
@@ -231,36 +258,49 @@ class MemorySchedule:
             worker.add_done_callback(lambda done: self.notify())
 
     async def _run(self, row, now):
+        from companion_v2.foundation.async_work import run_sqlite_work_shielded
         context = TaskContext.restore(json.loads(row["context_json"]))
         try:
-            self.reflection.memory.writer.access.check(context, "memory.reflect")
-            settings = json.loads(row["settings_json"])
-            batch_id = row["pending_batch"]
-            if batch_id is None:
-                prepared = require(self.reflection.prepare(context,
-                    request_id=row["schedule_id"] + ":" + row["next_at"], start=timestamp(row["covered_until"]), end=now,
-                    role_instruction=settings["role_instruction"], schedule_ref={"schedule_id": row["schedule_id"], "revision": row["revision"]}))
-                batch_id = prepared["batch_id"]
-                with self.runtime.transaction() as connection:
-                    connection.execute("UPDATE memory_schedules SET pending_batch = ? WHERE schedule_id = ? AND revision = ?",
-                                       (batch_id, row["schedule_id"], row["revision"]))
+            def _prepare_batch_sync():
+                self.reflection.memory.writer.access.check(context, "memory.reflect")
+                if self._paused_for_delegation(context):
+                    return None, {"state": "skipped", "code": "memory_reflection_paused_when_delegated"}
+                settings = json.loads(row["settings_json"])
+                bid = row["pending_batch"]
+                if bid is None:
+                    prepared = require(self.reflection.prepare(context,
+                        request_id=row["schedule_id"] + ":" + row["next_at"], start=timestamp(row["covered_until"]), end=now,
+                        role_instruction=settings["role_instruction"], schedule_ref={"schedule_id": row["schedule_id"], "revision": row["revision"]}))
+                    bid = prepared["batch_id"]
+                    with self.runtime.transaction() as connection:
+                        connection.execute("UPDATE memory_schedules SET pending_batch = ? WHERE schedule_id = ? AND revision = ?",
+                                           (bid, row["schedule_id"], row["revision"]))
+                return bid, None
+
+            batch_id, early_result = await run_sqlite_work_shielded(_prepare_batch_sync)
+            if early_result is not None:
+                return early_result
             outcome = await self.reflection.run(context, batch_id)
             if not outcome.is_success:
                 code = outcome.failure.code
-                if code in RETRYABLE:
-                    with self.runtime.transaction() as connection:
-                        connection.execute("""UPDATE memory_schedules SET next_at = ?
-                            WHERE schedule_id = ? AND revision = ? AND pending_batch = ? AND enabled = 1""",
-                            (stamp(now + timedelta(seconds=5)), row["schedule_id"], row["revision"], batch_id))
-                else:
-                    # Unresolved batches keep their reservations. Let a new
-                    # batch work through any independent sources in the window.
-                    result = require(self.reflection.status(context, batch_id))
-                    if result["state"] in ("running", "failed", "partial"):
-                        self._detach_failed_window(row, batch_id, now)
+
+                def _handle_failure_sync():
+                    if code in RETRYABLE:
+                        with self.runtime.transaction() as connection:
+                            connection.execute("""UPDATE memory_schedules SET next_at = ?
+                                WHERE schedule_id = ? AND revision = ? AND pending_batch = ? AND enabled = 1""",
+                                (stamp(now + timedelta(seconds=5)), row["schedule_id"], row["revision"], batch_id))
+                    else:
+                        # Unresolved batches keep their reservations. Let a new
+                        # batch work through any independent sources in the window.
+                        result = require(self.reflection.status(context, batch_id))
+                        if result["state"] in ("running", "failed", "partial"):
+                            self._detach_failed_window(row, batch_id, now)
+
+                await run_sqlite_work_shielded(_handle_failure_sync)
                 return {"state": "blocked", "code": code, "batch_id": batch_id}
             result = outcome.unwrap()
-            self._settle(row, batch_id, result, now)
+            await run_sqlite_work_shielded(self._settle, row, batch_id, result, now)
             return result
         except TaskError as error:
             return {"state": "blocked", "code": error.code}

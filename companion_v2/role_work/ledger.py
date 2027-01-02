@@ -105,11 +105,37 @@ class PersistentRoleLifeLedger:
         self._page(limit, after_id)
         if state is not None and not isinstance(state, RoleActivityState):
             raise ReferenceValidationError("activity state filter must be explicit")
-        rows = self.runtime.read_all("""SELECT record_json FROM role_activities
-            WHERE owner_key = ? AND (? IS NULL OR state = ?) AND (? IS NULL OR activity_id > ?)
-            ORDER BY activity_id LIMIT ?""",
-            (self._owner_key(owner), state.value if state else None, state.value if state else None,
-             after_id, after_id, limit))
+        clauses = ["owner_key = ?"]
+        params = [self._owner_key(owner)]
+        if state is not None:
+            clauses.append("state = ?")
+            params.append(state.value)
+        if after_id is not None:
+            clauses.append("activity_id > ?")
+            params.append(after_id)
+        params.append(limit)
+        rows = self.runtime.read_all(
+            f"SELECT record_json FROM role_activities WHERE {' AND '.join(clauses)} ORDER BY activity_id LIMIT ?",
+            tuple(params),
+        )
+        return tuple(activity_from_json(row["record_json"]) for row in rows)
+
+    def recent_activities_for_role(self, owner, *, state: RoleActivityState, since, kind=None, limit=32) -> tuple[RoleActivity, ...]:
+        """Bounded recent lookup by (owner_key, state, updated_at DESC) without paging full history."""
+        self._page(limit, None)
+        if not isinstance(state, RoleActivityState):
+            raise ReferenceValidationError("activity state filter must be explicit")
+        clauses = ["owner_key = ?", "state = ?", "updated_at >= ?"]
+        params = [self._owner_key(owner), state.value, stamp(since)]
+        if kind is not None:
+            clauses.append("json_extract(record_json, '$.work.kind') = ?")
+            params.append(str(kind))
+        params.append(limit)
+        rows = self.runtime.read_all(
+            f"SELECT record_json FROM role_activities WHERE {' AND '.join(clauses)} "
+            "ORDER BY updated_at DESC, activity_id DESC LIMIT ?",
+            tuple(params),
+        )
         return tuple(activity_from_json(row["record_json"]) for row in rows)
 
     def archive_activities(self, owner, scope, *, after_id=None, limit=30, kind=None):
@@ -206,6 +232,35 @@ class PersistentRoleLifeLedger:
                 updated_at DESC, activity_id DESC LIMIT ?""",
             (self._owner_key(owner), encode(scope), stamp(observed_at), limit))
         return tuple(activity_from_json(row["record_json"]) for row in rows)
+
+    def earlier_reading_parts(self, activity, *, observed_at):
+        """Return only completed, verified earlier spans from the same imported text."""
+        work = activity.work
+        rows = self.runtime.read_all(
+            """SELECT record_json FROM role_activities
+               WHERE owner_key = ? AND state = 'completed' AND updated_at <= ?
+                 AND json_extract(record_json, '$.scope') = json(?)
+                 AND json_extract(record_json, '$.work.kind') = 'reading'
+                 AND json_extract(record_json, '$.work.context_key') = ?
+                 AND json_extract(record_json, '$.work.source.source_id') = ?
+                 AND json_extract(record_json, '$.work.end_offset') <= ?
+               ORDER BY json_extract(record_json, '$.work.end_offset') DESC, activity_id LIMIT 3""",
+            (self._owner_key(activity.owner), stamp(observed_at), encode(activity.scope),
+             work.context_key, work.source.source_id, work.start_offset))
+        parts = []
+        for row in reversed(rows):
+            part = activity_from_json(row["record_json"])
+            receipt = part.reading
+            if (part.state is RoleActivityState.COMPLETED and receipt is not None
+                    and part.owner == activity.owner and part.scope == activity.scope
+                    and part.work.context_key == work.context_key
+                    and receipt.source == part.work.source == work.source
+                    and receipt.content_hash == part.work.content_hash == work.content_hash
+                    and receipt.start_offset == part.work.start_offset
+                    and receipt.end_offset == part.work.end_offset <= work.start_offset
+                    and receipt.completed_at <= observed_at):
+                parts.append(part)
+        return tuple(parts)
 
     def book_progress_for_sources(self, owner, scope, source_ids, *, observed_at=None):
         """Aggregate chunk completion per reading source inside one scope."""

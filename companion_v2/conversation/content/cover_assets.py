@@ -24,12 +24,17 @@ from __future__ import annotations
 
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
+from io import BytesIO
 import json
+import re
 from typing import Mapping
+import warnings
 
 from companion_v2.configuration.models import ApplyMode, ConfigLayer, ConfigTarget
 from companion_v2.configuration.owners import SparseConfigurationOwner
 from companion_v2.configuration.registry import FieldDefinition, ValueKind
+from companion_v2.conversation.media.codec import MAX_ORIGINAL_BYTES, check_static_frame
+from companion_v2.conversation.media.models import ImageDecodeBoundsError, open_bounded_image
 from companion_v2.execution.models import TaskError, digest, stamp
 
 from .authoring_service import GROUP as AUTHORING_GROUP
@@ -41,9 +46,79 @@ OWNER = "configuration"
 VERSION = 1
 PREFIX = "content.work.cover"
 PURPOSES = ("cover", "illustration")
+MAX_COVER_BYTES = 16 * 1024 * 1024
+COVER_JSON_MAX_EDGE = 1280
+COVER_JSON_QUALITY = 86
 
 # A cover association carries its own revision, exactly like the design's record table.
 STATES = ("active", "historical", "unavailable")
+_SAFE_ASSET_ID_RE = re.compile(r"^[A-Za-z0-9._:-]{1,128}$")
+
+
+def _encode_to_budget(image, *, max_bytes):
+    """Try the current resolution before reducing it for the byte budget."""
+    from PIL import Image
+
+    transparent = "A" in image.getbands() or "transparency" in image.info
+    fallback = ("PNG", "image/png") if transparent else ("JPEG", "image/jpeg")
+    while True:
+        smallest = None
+        for fmt, mime in (("WEBP", "image/webp"), fallback):
+            out = BytesIO()
+            try:
+                if fmt == "JPEG":
+                    image.convert("RGB").save(out, format=fmt, quality=COVER_JSON_QUALITY, optimize=True)
+                elif fmt == "PNG":
+                    image.save(out, format=fmt)
+                else:
+                    image.save(out, format=fmt, quality=COVER_JSON_QUALITY, method=4)
+            except (KeyError, OSError, ValueError):
+                continue
+            size = out.tell()
+            if 0 < size <= max_bytes:
+                return out.getvalue(), mime, image.width, image.height
+            smallest = min(smallest or size, size)
+        if not smallest or max(image.size) <= 1:
+            raise TaskError("work_cover_too_large", "the cover image exceeds the size limit")
+        scale = min(0.9, (max_bytes / smallest) ** 0.5)
+        image.thumbnail(tuple(max(1, int(n * scale)) for n in image.size), Image.Resampling.LANCZOS)
+
+
+def fit_cover_bytes(raw: bytes, mime_type: str, width: int, height: int, *, max_bytes: int,
+                    max_edge: int | None = None, max_pixels: int | None = None):
+    """Keep fitting originals. An explicit destination edge overrides the cover preview default."""
+    if (len(raw) <= max_bytes and (max_edge is None or max(width, height) <= max_edge)
+            and (max_pixels is None or width * height <= max_pixels)):
+        return raw, mime_type, width, height
+    from PIL import Image, ImageOps
+
+    try:
+        if len(raw) > MAX_ORIGINAL_BYTES:
+            raise ValueError("image exceeds native byte limit")
+        with open_bounded_image(raw, image_module=Image) as image:
+            check_static_frame(image)
+            edge = max_edge or COVER_JSON_MAX_EDGE
+            scale = min(1.0, edge / max(image.size))
+            if max_pixels is not None:
+                scale = min(scale, (max_pixels / (image.width * image.height)) ** 0.5)
+            if scale < 1.0:
+                target = tuple(max(1, int(n * scale)) for n in image.size)
+                image.thumbnail(target, Image.Resampling.LANCZOS)
+            if image.getexif().get(274, 1) != 1:
+                image = ImageOps.exif_transpose(image)
+            return _encode_to_budget(image, max_bytes=max_bytes)
+    except ImageDecodeBoundsError as error:
+        raise TaskError("work_cover_too_large", "the cover image could not be resized") from error
+    except (OSError, ValueError, SyntaxError, Image.DecompressionBombError, Image.DecompressionBombWarning) as error:
+        raise TaskError("work_cover_too_large", "the cover image could not be resized") from error
+
+
+def is_safe_asset_id(value: object) -> bool:
+    return (
+        type(value) is str
+        and _SAFE_ASSET_ID_RE.fullmatch(value) is not None
+        and ".." not in value
+    )
 
 
 def configuration_fields():
@@ -88,7 +163,7 @@ class CoverIntent:
     purpose: str = "cover"
 
     @classmethod
-    def from_arguments(cls, arguments):
+    def from_arguments(cls, arguments, *, default_work_id=None, default_version_id=None):
         """Read one optional cover intent out of a tool call, or return None."""
         if not isinstance(arguments, Mapping):
             return None
@@ -96,13 +171,21 @@ class CoverIntent:
         content_hash = arguments.get("cover_content_hash")
         if asset_id is None and content_hash is None:
             return None
-        work_id, version_id = arguments.get("work_id"), arguments.get("version_id") or arguments.get("base_version")
+        work_id = arguments.get("work_id")
+        if work_id is None:
+            work_id = default_work_id
+        version_id = arguments.get("version_id")
+        if version_id is None:
+            version_id = default_version_id if default_version_id is not None else arguments.get("base_version")
         if not all(type(value) is str and value.strip() for value in (work_id, version_id, asset_id, content_hash)):
             raise TaskError("content_cover_invalid", "a cover intent needs its work, version, asset and hash")
+        cleaned_asset_id = asset_id.strip()
+        if not is_safe_asset_id(cleaned_asset_id):
+            raise TaskError("content_cover_invalid", "a cover asset identifier contains disallowed characters")
         purpose = arguments.get("cover_purpose", "cover")
         if purpose not in PURPOSES:
             raise TaskError("content_cover_invalid", "a cover association needs a known purpose")
-        return cls(work_id, version_id, asset_id, content_hash, purpose)
+        return cls(work_id.strip(), version_id.strip(), cleaned_asset_id, content_hash.strip(), purpose)
 
     def asset(self, *, owner, scope, version):
         from companion_v2.foundation.refs import AssetRef
@@ -233,12 +316,21 @@ class ContentCoverService:
         current = head == version_id
         if current:
             state["head"] = version_id
+        new_id = association_id(work_id=work_id, version_id=version_id, purpose=purpose, asset=asset)
+        is_replay = any(item.association_id == new_id for item in state["items"])
         active = [item for item in state["items"] if item.purpose == purpose and item.state == "active"]
-        if current and len(active) >= settings["max_covers_per_work"]:
+        same_version = [
+            item for item in state["items"]
+            if item.purpose == purpose and item.version_id == version_id and item.state != "unavailable"
+        ]
+        if not is_replay and (
+            (current and len(active) >= settings["max_covers_per_work"])
+            or len(same_version) >= settings["max_covers_per_work"]
+        ):
             raise TaskError("content_cover_limit", "this work already carries the allowed number of active pictures")
         now = stamp(at or _now(self.runtime))
         association = CoverAssociation(
-            association_id=association_id(work_id=work_id, version_id=version_id, purpose=purpose, asset=asset),
+            association_id=new_id,
             work_id=work_id, version_id=version_id, basis_hash=basis_hash, basis_version=version_id,
             purpose=purpose, revision=len(state["items"]) + 1,
             state="active" if current else "historical", attached_at=now,
@@ -292,6 +384,56 @@ class ContentCoverService:
             self._write(connection, work_id, {"head": head_version, "items": updated})
         return tuple(out)
 
+    def list_for_version(self, work_id, version_id, *, purpose=None):
+        """Return non-unavailable picture associations bound to one fixed version."""
+        state = self._read(work_id)
+        return tuple(
+            item for item in state["items"]
+            if item.version_id == version_id
+            and item.state != "unavailable"
+            and item.asset is not None
+            and (purpose is None or item.purpose == purpose)
+        )
+
+    def for_version(self, work_id, version_id, *, purpose="cover"):
+        """Return the primary picture attached to one fixed version, or None."""
+        matches = self.list_for_version(work_id, version_id, purpose=purpose)
+        if not matches:
+            return None
+        active = [item for item in matches if item.state == "active"]
+        return active[-1] if active else matches[-1]
+
+    def on_head_adopted(self, work_id, *, head_version, head_hash, head_basis=None, at=None):
+        """Promote associations bound to the adopted head, or recheck prior head covers."""
+        state = self._read(work_id)
+        if not state["items"]:
+            return ()
+        has_head_cover = any(
+            item.version_id == head_version and item.state != "unavailable" and item.asset is not None
+            for item in state["items"]
+        )
+        if not has_head_cover:
+            return self.recheck(work_id, head_version=head_version, head_hash=head_hash,
+                                head_basis=head_basis, at=at)
+        now = stamp(at or _now(self.runtime))
+        updated = []
+        for item in state["items"]:
+            if item.version_id == head_version and item.state != "unavailable" and item.asset is not None:
+                if item.state != "active":
+                    item = replace(item, revision=item.revision + 1, state="active", attached_at=now, reason="")
+            elif item.state == "active":
+                item = replace(
+                    item,
+                    revision=item.revision + 1,
+                    state="historical",
+                    attached_at=now,
+                    reason="the work moved to a newer adopted version; this picture stays with its version",
+                )
+            updated.append(item)
+        with self.runtime.transaction() as connection:
+            self._write(connection, work_id, {"head": head_version, "items": updated})
+        return tuple(updated)
+
     def effective(self, work_id):
         """The picture a reader should see now: the current version's, else none."""
         state = self._read(work_id)
@@ -307,4 +449,5 @@ def _now(runtime):
 
 
 __all__ = ["ALL_FIELDS", "COVER_DEFAULTS", "ContentCoverService", "CoverAssociation", "CoverIntent", "GROUP",
-           "OWNER", "PREFIX", "PURPOSES", "STATES", "VERSION", "association_id", "configuration_fields"]
+           "OWNER", "PREFIX", "PURPOSES", "STATES", "VERSION", "association_id", "configuration_fields",
+           "is_safe_asset_id"]

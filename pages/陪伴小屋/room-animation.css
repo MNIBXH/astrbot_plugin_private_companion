@@ -1,0 +1,329 @@
+.stage-overlay.home-only [data-room-animation][aria-pressed="true"] {color:var(--t-accent-ink)}
+@media(max-width:600px){
+  .stage-overlay .ysm-prefix {display:none}
+  .stage-topbar {gap:var(--sp-1)}
+  .stage-topbar > .stage-role {padding:0 var(--sp-2);min-height:40px;height:40px}
+  .stage-topbar .stage-role-title {font-size:var(--fs-tiny);gap:var(--sp-1)}
+  .stage-overlay.home-only .stage-overlay-button {min-height:44px;min-width:44px;height:44px;padding:0 calc(var(--sp-1) * 1.5);gap:var(--sp-1)}
+  .stage-overlay.home-only [data-voxel-reset] {width:44px;min-width:44px;height:44px;min-height:44px;padding:0;justify-content:center;font-size:0;gap:0}
+  .stage-overlay.home-only [data-voxel-reset]::after {inset:-4px}
+}
+
+.cottage-module-dialog{box-sizing:border-box;width:min(720px,calc(100% - 24px));max-width:720px;max-height:min(88dvh,860px);padding:0;border:1px solid var(--t-line-firm);border-radius:var(--r-xl);background:var(--t-surface);color:var(--t-text);box-shadow:var(--t-shadow-lift)}
+.cottage-module-dialog::backdrop{background:var(--scrim);touch-action:none;overscroll-behavior:none}
+.cottage-module-shell{display:grid;gap:14px;padding:clamp(18px,4vw,30px)}
+.cottage-module-header{display:flex;align-items:flex-start;justify-content:space-between;gap:18px}
+.cottage-module-header h2{margin:0;color:var(--t-text-strong);font-size:clamp(20px,3vw,25px)}
+.cottage-module-header p{margin:6px 0 0;color:var(--t-text-soft);font-size:13px;line-height:1.6}
+.cottage-module-close{width:44px;height:44px;min-width:44px;min-height:44px;flex:0 0 44px;border:1px solid var(--t-line-firm);border-radius:50%;background:var(--t-surface-raised);color:var(--t-text);font-size:24px;line-height:1}
+.cottage-module-list{display:grid;gap:10px;padding:2px}
+.cottage-module-card{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:14px;align-items:center;padding:16px;border:1px solid var(--t-line);border-radius:var(--r-lg);background:var(--t-surface-raised)}
+.cottage-module-card h3{margin:0;color:var(--t-text-strong);font-size:15px}
+.cottage-module-card p{margin:6px 0 0;color:var(--t-text-soft);font-size:12px;line-height:1.65}
+.cottage-module-status{margin-top:9px;color:var(--t-ok-ink);font-size:12px}
+.cottage-module-feedback.is-error{color:var(--t-risk-ink)}
+.cottage-module-action{min-height:44px;padding:0 14px;border:1px solid var(--t-accent-solid);border-radius:var(--r-sm);background:var(--t-accent-solid);color:var(--t-on-solid);font-size:13px;font-weight:650;white-space:nowrap}
+.cottage-module-action.is-muted{border-color:var(--t-line-firm);background:var(--t-surface-soft);color:var(--t-text)}
+.cottage-module-action:disabled{opacity:.65}
+.cottage-module-feedback{margin:0;color:var(--t-ok-ink);font-size:12px;line-height:1.6}
+.cottage-module-footer{display:flex;align-items:center;justify-content:space-between;gap:12px}
+.cottage-module-footer small{color:var(--t-text-faint);font-size:11px;line-height:1.5}
+.cottage-module-refresh{min-height:44px;padding:0 12px;border:1px solid var(--t-line-firm);border-radius:var(--r-sm);background:var(--t-surface-raised);color:var(--t-text);font-size:12px}
+@media(max-width:540px){.cottage-module-card{grid-template-columns:1fr}.cottage-module-action{justify-self:start}.cottage-module-footer{align-items:flex-start;flex-direction:column}}
+.cottage-module-actions{display:flex;flex-wrap:wrap;gap:8px}
+.cottage-module-feedback:empty{display:none}
+.cottage-module-refresh{flex-shrink:0}
+
+dialog.cottage-ysm {
+  --ysm-ink: var(--t-text);
+  --ysm-strong: var(--t-text-strong);
+  --ysm-muted: var(--t-text-soft);
+  --ysm-line: var(--t-line-firm);
+  --ysm-line-soft: var(--t-line);
+  --ysm-accent: var(--t-accent-ink);
+  --ysm-solid: var(--t-accent-solid);
+  --ysm-solid-hover: var(--t-accent-solid-hover);
+  --ysm-on-solid: var(--t-on-solid);
+  --ysm-pale: var(--t-accent-quiet);
+  --ysm-surface: var(--t-surface);
+  --ysm-surface-soft: var(--t-surface-soft);
+  --ysm-surface-raised: var(--t-surface-raised);
+  --ysm-gap: clamp(16px, 2.5vw, 32px);
+  box-sizing: border-box;
+  position: fixed;
+  inset: 0;
+  margin: auto;
+  padding: 0;
+  width: min(1060px, 96vw);
+  height: min(735px, 94dvh);
+  max-width: 100%;
+  max-height: 100dvh;
+  overflow: hidden;
+  color: var(--ysm-ink);
+  border: 1px solid var(--ysm-line);
+  background: var(--ysm-surface);
+  border-radius: var(--r-xl);
+  box-shadow: var(--t-shadow-lift);
+  font-size: 14px;
+  line-height: 1.6;
+}
+.cottage-ysm[open] {display: flex; flex-direction: column}
+dialog.cottage-ysm:focus {outline: none}
+.cottage-ysm::backdrop {background: var(--scrim); touch-action: none; overscroll-behavior: none}
+.cottage-ysm *, .cottage-ysm *::before {box-sizing: border-box; min-width: 0}
+.cottage-ysm [hidden] {display: none !important}
+.cottage-ysm :is(p, h1, h2, h3, figure, ol) {margin: 0; overflow-wrap: anywhere}
+.cottage-ysm :is(h1, h2, h3) {color: var(--ysm-strong)}
+.cottage-ysm h1 {font-size: 18px; white-space: nowrap; flex-shrink: 0}
+.cottage-ysm h2 {font-size: clamp(21px, 2.2vw, 27px); line-height: 1.35; text-wrap: balance}
+.cottage-ysm h3 {font-size: 15px}
+.cottage-ysm p, .cottage-ysm small {color: var(--ysm-muted)}
+.cottage-ysm p {line-height: 1.75}
+.cottage-ysm :is(h2, h3, p) + p {margin-top: 6px}
+.cottage-ysm code {font-size: .94em; color: var(--ysm-accent); overflow-wrap: anywhere}
+.cottage-ysm svg {flex-shrink: 0; width: 17px; height: 17px; stroke-width: 1.8}
+.cottage-ysm :where(button, .ysm-btn) {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  position: relative;
+  gap: 7px;
+  min-height: 44px;
+  margin: 0;
+  padding: 8px 14px;
+  color: var(--ysm-ink);
+  background: var(--ysm-surface-raised);
+  border: 1px solid var(--ysm-line);
+  border-radius: var(--r-md);
+  box-shadow: none;
+  font: inherit;
+  font-weight: 600;
+  line-height: 1.4;
+  cursor: pointer;
+}
+.cottage-ysm .link, .cottage-ysm .ysm-icon {
+  border-color: transparent;
+  color: var(--ysm-accent);
+  background: transparent;
+  box-shadow: none;
+}
+.cottage-ysm .link {align-self: flex-start; padding-inline: 4px}
+.cottage-ysm :where(button:enabled, .ysm-btn):hover {background: var(--ysm-pale); border-color: var(--t-accent)}
+.cottage-ysm button:is(.primary, [aria-pressed="true"]) {
+  color: var(--ysm-on-solid);
+  background: var(--ysm-solid);
+  border-color: var(--ysm-solid);
+}
+.cottage-ysm button:is(.primary, [aria-pressed="true"]):enabled:hover {
+  background: var(--ysm-solid-hover);
+  border-color: var(--ysm-solid-hover);
+}
+.cottage-ysm :is(button, input, textarea, select, summary):focus-visible,
+.cottage-ysm :is(.ysm-btn, .ysm-drop):focus-within {outline: 3px solid var(--t-focus); outline-offset: 2px}
+.cottage-ysm :is(button, input, textarea, select):disabled {opacity: .55; cursor: default}
+.cottage-ysm .ysm-form[aria-busy] :is(button, .ysm-btn) {cursor: progress}
+.cottage-ysm .ysm-icon {width: 44px; height: 44px; min-width: 44px; min-height: 44px; padding: 0; flex-shrink: 0}
+.cottage-ysm .ysm-icon svg {width: 21px; height: 21px}
+.ysm-top, .ysm-brand, .ysm-row, .ysm-alert {display: flex; align-items: center; gap: 10px}
+.ysm-row {flex-wrap: wrap}
+.ysm-top {padding: 12px var(--ysm-gap); justify-content: space-between}
+.ysm-brand > svg {color: var(--ysm-accent); width: 23px; height: 23px}
+.ysm-brand span {
+  margin-left: 4px;
+  padding-left: 14px;
+  color: var(--ysm-muted);
+  border-left: 1px solid var(--ysm-line);
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  overflow: hidden;
+}
+.ysm-form {display: flex; overflow: hidden; flex: 1; flex-direction: column; min-height: 0; margin: 0; padding: 0; border: 0}
+.cottage-ysm nav {
+  display: flex;
+  flex-shrink: 0;
+  align-items: stretch;
+  gap: clamp(6px, 2vw, 26px);
+  padding: 0 var(--ysm-gap);
+  border-bottom: 1px solid var(--ysm-line-soft);
+}
+.cottage-ysm nav button {
+  min-height: 44px;
+  color: var(--ysm-muted);
+  padding: 8px 6px 11px;
+  background: transparent;
+  box-shadow: none;
+  border: 0;
+  border-bottom: 3px solid transparent;
+  border-radius: 0;
+}
+.cottage-ysm nav button:hover {
+  color: var(--ysm-accent);
+  background: transparent;
+  border-color: color-mix(in srgb, var(--t-accent) 45%, transparent);
+}
+.cottage-ysm nav button[aria-current] {color: var(--ysm-accent); border-color: currentColor}
+.ysm-body {flex: 1; min-height: 0; overflow: auto; overscroll-behavior: contain; padding: var(--ysm-gap)}
+.ysm-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1.36fr) minmax(330px, 1fr);
+  gap: var(--ysm-gap);
+  min-height: 100%;
+  align-items: stretch;
+}
+.ysm-stack, .ysm-view {display: flex; flex-direction: column; gap: 16px}
+.ysm-grid > .ysm-stack {align-self: center}
+.ysm-stack > label:not(.ysm-btn), .ysm-note label {display: grid; gap: 6px; font-weight: 600}
+.cottage-ysm :is(input:not([type="file"]), select, textarea) {
+  font: inherit;
+  font-weight: 400;
+  border: 1px solid var(--ysm-line);
+  background: var(--ysm-surface-raised);
+  color: var(--ysm-ink);
+  width: 100%;
+  min-height: 44px;
+  padding: 8px 11px;
+  border-radius: var(--r-sm);
+}
+.cottage-ysm textarea {resize: vertical; line-height: 1.6}
+.cottage-ysm textarea[readonly] {font-size: 13px; background: var(--ysm-surface-soft); margin-top: 8px}
+.cottage-ysm input[type="file"] {position: absolute; inset: 0; width: 100%; height: 100%; opacity: 0; cursor: pointer}
+.ysm-btn {overflow: hidden}
+.cottage-ysm [data-ysm-trial-tip] {font-size: 13px; margin: 0}
+.ysm-note {padding: 17px; border: 1px solid var(--ysm-line-soft); background: var(--ysm-surface-soft); border-radius: var(--r-lg)}
+.cottage-ysm .ysm-note > * + *, .cottage-ysm .ysm-steps :is(button, details) {margin-top: 10px}
+.cottage-ysm summary {cursor: pointer; color: var(--ysm-accent); font-weight: 600; padding-block: 10px; line-height: 24px}
+.ysm-steps {display: grid; gap: 20px; list-style-position: outside; padding-left: 1.5em}
+.ysm-steps li {padding-left: 5px}
+.ysm-steps li::marker {font-weight: 700; color: var(--ysm-accent)}
+.ysm-steps p, .ysm-note p {font-size: 13px}
+.ysm-art {
+  display: flex;
+  position: relative;
+  flex-direction: column;
+  border-radius: var(--r-lg);
+  border: 1px solid var(--ysm-line-soft);
+  overflow: hidden;
+  min-height: 340px;
+  background: linear-gradient(155deg, var(--t-surface-soft), var(--t-surface-sunken));
+}
+.ysm-art figure, .ysm-drop, .ysm-empty {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  text-align: center;
+  align-items: center;
+  padding: 18px;
+  gap: 10px;
+}
+.ysm-art figure {gap: 18px}
+.ysm-art figcaption {justify-content: center}
+.ysm-art img {width: 100%; height: auto; max-height: min(54dvh, 494px); object-fit: contain; border-radius: var(--r-sm)}
+.ysm-drop {
+  position: relative;
+  border: 1.5px dashed var(--ysm-line);
+  border-radius: var(--r-md);
+  margin: 14px;
+  cursor: pointer;
+}
+.ysm-drop:hover {background: color-mix(in srgb, var(--t-accent) 8%, var(--t-surface-raised))}
+.cottage-ysm.is-dragging .ysm-art {outline: 3px solid var(--t-focus); outline-offset: -4px}
+.cottage-ysm :is(.ysm-drop, .ysm-empty) > svg {width: 46px; height: 46px; stroke-width: 1.45; color: var(--ysm-accent); margin-bottom: 6px}
+.cottage-ysm :is(.ysm-drop, .ysm-empty) strong {color: var(--ysm-strong); font-size: 18px}
+.ysm-state {display: flex; align-items: center; gap: 8px; color: var(--ysm-accent); font-size: 13px; margin-bottom: 6px; font-weight: 650}
+.ysm-state::before {content: ""; width: 7px; height: 7px; background: currentColor; border-radius: 50%}
+.cottage-ysm [data-ysm-stats] {font-size: 13px; font-variant-numeric: tabular-nums}
+.ysm-stage {
+  flex: 1;
+  min-height: 360px;
+  background: radial-gradient(ellipse 31% 4% at 50% 90%, color-mix(in srgb, var(--t-text) 14%, transparent), transparent),
+    radial-gradient(ellipse at 48% 32%, var(--t-surface-raised), var(--t-surface-soft) 85%, var(--t-surface-sunken));
+}
+.ysm-stage [data-ysm-canvas], .ysm-stage canvas {position: absolute; inset: 0; width: 100%; height: 100%}
+.ysm-stage canvas {touch-action: none; cursor: grab}
+.ysm-stage canvas:active {cursor: grabbing}
+.ysm-stage .ysm-empty {position: relative; z-index: 1}
+.ysm-camera {
+  position: absolute;
+  top: 12px;
+  right: 12px;
+  display: flex;
+  border-radius: var(--r-sm);
+  padding: 2px;
+  background: var(--t-veil);
+  border: 1px solid var(--ysm-line-soft);
+  box-shadow: var(--t-shadow);
+}
+.cottage-ysm .ysm-camera button {
+  min-height: 44px;
+  min-width: 44px;
+  padding: 6px 10px;
+  border: 0;
+  font-size: 13px;
+  background: transparent;
+  box-shadow: none;
+}
+.cottage-ysm .ysm-camera button:enabled:hover {background: var(--ysm-pale)}
+.ysm-actions {display: grid; gap: 8px; grid-template-columns: repeat(4, 1fr)}
+.cottage-ysm .ysm-actions button {padding-inline: 4px}
+.ysm-feedback, .ysm-alert {
+  flex-shrink: 0;
+  padding: 12px var(--ysm-gap);
+  background: var(--ysm-pale);
+  color: var(--ysm-accent);
+  font-weight: 500;
+  max-height: 24dvh;
+  overflow: auto;
+  overflow-wrap: anywhere;
+}
+.ysm-feedback.is-error, .ysm-alert, .ysm-alert p {background: var(--t-risk-quiet); color: var(--t-risk-ink)}
+.ysm-alert {justify-content: space-between}
+.ysm-alert button {flex-shrink: 0}
+@media (max-width: 860px), (pointer: coarse) {
+  .cottage-module-dialog {
+    width: min(720px, calc(100% - max(var(--sp-4), env(safe-area-inset-left, 0px) + var(--sp-2)) - max(var(--sp-4), env(safe-area-inset-right, 0px) + var(--sp-2))));
+    max-width: calc(100% - max(var(--sp-4), env(safe-area-inset-left, 0px) + var(--sp-2)) - max(var(--sp-4), env(safe-area-inset-right, 0px) + var(--sp-2)));
+    max-height: calc(92dvh - env(safe-area-inset-top, 0px) - env(safe-area-inset-bottom, 0px));
+  }
+  .cottage-module-close {
+    width: 44px;
+    height: 44px;
+    min-width: 44px;
+    min-height: 44px;
+    flex: 0 0 44px;
+  }
+  dialog.cottage-ysm {
+    height: calc(94dvh - env(safe-area-inset-top, 0px) - env(safe-area-inset-bottom, 0px));
+  }
+  .cottage-ysm .ysm-icon {
+    width: 44px;
+    height: 44px;
+    min-width: 44px;
+    min-height: 44px;
+  }
+}
+@media (max-width: 760px) {
+  html:has(.cottage-ysm[open]) {scrollbar-gutter: auto; overflow: hidden}
+  dialog.cottage-ysm {width: 100%; height: 100dvh; border: 0; border-radius: 0; padding-block: env(safe-area-inset-top) env(safe-area-inset-bottom)}
+  .ysm-top {padding-block: 7px}
+  .cottage-ysm nav {gap: 4px; padding-inline: 8px}
+  .cottage-ysm nav button {flex: 1 0 auto; font-size: clamp(12px, 3.4vw, 14px); padding: 6px 0 9px; white-space: nowrap}
+  .cottage-ysm nav svg {display: none}
+  .ysm-grid {grid-template-columns: minmax(0, 1fr); min-height: 0}
+  .ysm-art {min-height: 205px}
+  .ysm-drop {margin: 10px; gap: 4px}
+  .ysm-art figure {padding: 12px; gap: 12px}
+  .ysm-art img {max-height: 36dvh}
+  .ysm-stage {min-height: clamp(285px, 43dvh, 485px)}
+  .ysm-camera {top: 8px; right: 8px}
+  .ysm-stage [data-ysm-canvas] {top: 24px; height: calc(100% - 24px)}
+  .cottage-ysm .ysm-camera button {min-height: 44px; min-width: 44px; padding-inline: 8px}
+  .ysm-stack, .ysm-view {gap: 12px}
+  .cottage-ysm .ysm-row > :is(button, .ysm-btn) {flex: 1 0 auto}
+  .ysm-note {padding: 14px}
+}
+@media (max-height: 500px) {
+  dialog.cottage-ysm {height: 100dvh}
+  .ysm-top {padding-block: 3px}
+  .ysm-stage {min-height: 270px}
+}

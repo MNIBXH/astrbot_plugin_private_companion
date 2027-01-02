@@ -15,6 +15,7 @@ from companion_v2.identity_policy.grants import PERSON_PERMISSION_GRANT_PREFIX
 from companion_v2.relationships.private_access import (DEFAULT_FOR_CAPABILITY, REVOCABLE_ABSENCE_CODES,
                                                         REVOCABLE_CAPABILITIES)
 from companion_v2.storage.codec import scope_values
+from companion_v2.storage.read_cache import cached_read
 from companion_v2.adapters.astrbot.native import native_user_subject_id
 from .group_settings import GroupTarget
 from .identity_derivation import derive_role_id, role_display_name
@@ -29,6 +30,7 @@ PHONE_ROLE_ALIASES = "astrbot.multi.phone_role_aliases.v1"
 VERIFIED_RUNTIME = "astrbot.multi.verified_runtime.v1"
 HOST_ID = "astrbot-native"
 DELIVERY = "message.delivery"
+_AUTHORITY_METADATA_TABLES = frozenset({"runtime_metadata"})
 
 
 class MultiAuthority:
@@ -41,6 +43,8 @@ class MultiAuthority:
         # 私聊权限默认值的读取器；由会话在应用装配好之后挂上。没挂上时保持旧行为
         # （配置能力表里有的就签发），不让"没挂"变成"新用户全都没权限"。
         self.private_access = None
+        self.group_access = None
+        self._ephemeral_target_check = None
         from .group_authority import GroupAuthority
         self.groups = GroupAuthority(self)
         from .group_delivery import GroupDeliveryAuthority
@@ -48,6 +52,45 @@ class MultiAuthority:
 
     def attach_private_access(self, settings):
         self.private_access = settings
+
+    def attach_group_access(self, settings):
+        self.group_access = settings
+
+    def attach_ephemeral_target_check(self, checker):
+        self._ephemeral_target_check = checker
+
+    def ephemeral_group_target_active(self, target) -> bool:
+        checker = getattr(self, "_ephemeral_target_check", None)
+        if not callable(checker):
+            return False
+        try:
+            return bool(checker(target))
+        except Exception:
+            return False
+
+    def non_whitelisted_group_bypass_enabled(self) -> bool:
+        reader = self.group_access
+        installation_id = getattr(self.runtime, "installation_id", None)
+        if reader is None or not installation_id:
+            return False
+        try:
+            from companion_v2.conversation.group_scope_policy import NonWhitelistedGroupPolicy
+            info = reader.policy_for_installation(installation_id)
+            return info.get("policy") is not NonWhitelistedGroupPolicy.OFF
+        except Exception:
+            return False
+
+    def non_whitelisted_full_companion_enabled(self) -> bool:
+        reader = self.group_access
+        installation_id = getattr(self.runtime, "installation_id", None)
+        if reader is None or not installation_id:
+            return False
+        try:
+            from companion_v2.conversation.group_scope_policy import NonWhitelistedGroupPolicy
+            info = reader.policy_for_installation(installation_id)
+            return info.get("policy") is NonWhitelistedGroupPolicy.ADMIN_FULL_COMPANION
+        except Exception:
+            return False
 
     def _defaults(self, context):
         if self.private_access is None:
@@ -86,8 +129,13 @@ class MultiAuthority:
                 valid_from=self.now(), expected_revision=self.identities.revision)
 
     def read(self, key):
-        row = self.runtime.read_one("SELECT value FROM runtime_metadata WHERE key = ?", (key,))
-        return json.loads(row["value"]) if row else None
+        def load():
+            row = self.runtime.read_one("SELECT value FROM runtime_metadata WHERE key = ?", (key,))
+            return row["value"] if row else None
+
+        value = cached_read(self.runtime, ("multi_authority.read", key),
+                            _AUTHORITY_METADATA_TABLES, load)
+        return json.loads(value) if value is not None else None
 
     def write(self, key, value):
         with self.runtime.transaction() as connection:
@@ -327,12 +375,19 @@ class MultiAuthority:
             raise TaskError("host_target_unavailable", "the native conversation route is unavailable")
 
     def _scope(self, target, scope, role):
-        session_id = target.participant_id
-        if callable(self.platform_name) and self.platform_name(target.platform_id) == "wechat_native":
+        platform_name = self.platform_name(target.platform_id) if callable(self.platform_name) else ""
+        if platform_name == "webchat":
+            from companion_v2.adapters.astrbot.webchat import is_webchat_session_for
+            if not is_webchat_session_for(scope.session_id, target.participant_id):
+                raise TaskError("host_target_mismatch", "scope and role must come from this configured private target")
+            session_id = scope.session_id
+        elif platform_name in {"wechat_native", "discord"}:
             session_id = (self.private_session_lookup(target.platform_id, target.account_id, target.participant_id)
                           if callable(self.private_session_lookup) else None)
             if not session_id:
                 raise TaskError("host_native_session_unavailable", "no authenticated private session is available")
+        else:
+            session_id = target.participant_id
         local_role = any(p.bot_id == target.bot_id and p.role_id == role.subject_id
                          for p in self.settings.personas)
         if not local_role:
@@ -501,44 +556,60 @@ class MultiAuthority:
             # Life and proactive workers must bind the same fresh actor as intake.
             return replace(context, actor=self.actor(target))
 
-    def context(self, target_id, role_id):
+    def context(self, target_id, role_id, *, read_only=False, role_scope=False):
         target = self.target(target_id)
         role_id = self.settings.canonical_role_id(role_id)
+        # Identity and persona validity can change as time advances.
         if isinstance(target, GroupTarget):
             raise TaskError("host_group_context_requires_event", "a group context requires its actual authenticated speaker")
-        stored = self.read(self.context_key(target, role_id))
-        if stored is None:
-            # Wildcard private targets are materialized per native participant.
-            # Their context is therefore keyed by the materialized target ID,
-            # while callers may still hold the account-level template.  Resolve
-            # the existing runtime records through StorageRuntime and match the
-            # stable route plus the role binding instead of inventing a second
-            # persistence path.
-            prefix = "host.multi.context:"
-            for row in self.runtime.read_all(
-                    "SELECT value FROM runtime_metadata WHERE substr(key, 1, ?) = ?",
-                    (len(prefix), prefix)):
-                try:
-                    candidate = json.loads(row["value"])
-                    scope = ScopeRef.restore(candidate)
-                except (TypeError, ValueError, KeyError):
+        # The profile can use this account's wildcard key. It points to an
+        # actual participant's scope and is refreshed when that role is selected.
+        sources = [target]
+        if role_scope and target.participant_id != "*":
+            template = self.settings.private_target(target.platform_id, target.account_id, "*")
+            if template is not None and template.bot_id == target.bot_id:
+                sources.append(template)
+        for source in sources:
+            stored = self.read(self.context_key(source, role_id))
+            if stored is None:
+                continue
+            try:
+                return self._bound_context(source, role_id, ScopeRef.restore(stored), read_only=read_only)
+            except TaskError as error:
+                if not role_scope or error.code not in {"host_context_unavailable", "host_persona_binding_changed"}:
+                    raise
+
+        # Older materialized windows may only have a participant-specific key.
+        # Window requests must still match the selected participant.
+        prefix = "host.multi.context:"
+        for row in self.runtime.read_all(
+                "SELECT value FROM runtime_metadata WHERE substr(key, 1, ?) = ?",
+                (len(prefix), prefix)):
+            try:
+                scope = ScopeRef.restore(json.loads(row["value"]))
+            except (TypeError, ValueError, KeyError):
+                continue
+            if (scope.installation_id != self.runtime.installation_id
+                    or scope.kind.value != "private"
+                    or scope.platform != target.platform_id
+                    or scope.account_id != target.account_id
+                    or scope.bot_id != target.bot_id
+                    or (not role_scope and target.participant_id != "*"
+                        and scope.native_scope_id != target.participant_id)):
+                continue
+            resolution = self.personas.resolve(scope, observed_at=self.now())
+            if (resolution.failure is not None or self.settings.canonical_role_id(
+                    resolution.unwrap().binding.role.subject_id) != role_id):
+                continue
+            source = target
+            if role_scope:
+                source = self.settings.private_target(scope.platform, scope.account_id, scope.native_scope_id)
+                if source is None or source.bot_id != target.bot_id:
                     continue
-                if (scope.kind.value != "private"
-                        or scope.platform != target.platform_id
-                        or scope.account_id != target.account_id
-                        or scope.bot_id != target.bot_id
-                        or (target.participant_id != "*"
-                            and scope.native_scope_id != target.participant_id)):
-                    continue
-                resolution = self.personas.resolve(scope, observed_at=self.now())
-                if (resolution.failure is None
-                        and self.settings.canonical_role_id(
-                            resolution.unwrap().binding.role.subject_id) == role_id):
-                    stored = candidate
-                    break
-        if stored is None:
-            raise TaskError("host_context_unavailable", "the private persona has no resolved host conversation yet")
-        scope = ScopeRef.restore(stored)
+            return self._bound_context(source, role_id, scope, read_only=read_only)
+        raise TaskError("host_context_unavailable", "the private persona has no resolved host conversation yet")
+
+    def _bound_context(self, target, role_id, scope, *, read_only):
         role = SubjectRef(scope.installation_id, SubjectKind.BOT, role_id)
         resolved_target = self.settings.private_target(scope.platform, scope.account_id, scope.native_scope_id)
         # A wildcard target is materialized for each native private route.  The
@@ -561,6 +632,9 @@ class MultiAuthority:
         if binding.role != role:
             if self.settings.canonical_role_id(binding.role.subject_id) != role.subject_id:
                 raise TaskError("host_persona_binding_changed", "the private persona binding changed")
+            if read_only:
+                # Keep the stored binding revision for the editor's authorization check.
+                return TaskContext(actor, binding, AudienceRef(scope, (actor.subject,)))
             # Existing runtime bindings may still carry the pre-merge role id.
             # Persist the shared role before returning the context: management
             # APIs re-resolve the binding and compare it with TaskContext, so a

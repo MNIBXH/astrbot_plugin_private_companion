@@ -13,6 +13,9 @@ import random
 from companion_v2.delivery.models import DeliveryReceipt
 from companion_v2.execution.models import TaskContext, TaskError, encode, require, stamp
 from companion_v2.proactive.configuration import GROUP
+from companion_v2.proactive.contact_models import contact_group_input_changed, contact_window_input_changed
+from companion_v2.proactive.linked_group import ACTIVE_ROUTING_MODES, LinkedProactiveCoordinator
+from companion_v2.proactive.reminder_events import reminder_voice_marker
 from .account_links import PrivateAccountLinks, member_for, member_key
 
 PREFIX = "account-link-delivery:"
@@ -60,7 +63,38 @@ class PrivateAccountDelivery:
         check = getattr(self.app, "private_account_link_persona", None)
         if not group or not check or check(member_for(original)) != group["persona_id"]:
             return None
-        return group if group.get("proactive", {}).get("mode", "off") != "off" else None
+        return group if group.get("proactive", {}).get("mode", "off") in ACTIVE_ROUTING_MODES else None
+
+    def planning_peers(self, context, *, at):
+        """Resolve live peers for coordination under the current proactive association."""
+        try:
+            current = member_for(context)
+            group = self._group(context)
+            if not group:
+                return ()
+            require(self.app.tasks.check_context_access(context, action=GROUP, observed_at=at))
+        except (TaskError, ValueError):
+            return ()
+
+        peers = []
+        for member in group["members"]:
+            if member == current or self.app.private_account_link_persona(member) != group["persona_id"]:
+                continue
+            try:
+                peer = self.resolve(member)
+                if member_for(peer) != member:
+                    continue
+                for action in (GROUP, "conversation.reply"):
+                    require(self.app.tasks.check_context_access(peer, action=action, observed_at=at))
+            except (TaskError, ValueError, KeyError, TypeError):
+                continue
+            peers.append(peer)
+        return tuple(peers)
+
+    @staticmethod
+    def _is_initial_reminder(data):
+        marker = reminder_voice_marker(data.get("automatic_origin") if isinstance(data, dict) else None)
+        return marker is not None and marker.get("kind") == "reminder_due"
 
     def _eligible(self, context, original, group, purpose, logical_key):
         current = self._group(original)
@@ -77,14 +111,79 @@ class PrivateAccountDelivery:
         preferences.require_contact(purpose)
         # Trust only the persisted source contact, never a request/UI flag.
         row = self.runtime.read_one("SELECT record_json FROM proactive_contacts WHERE contact_id=?", (logical_key,))
-        administrator_test = row is not None and json.loads(row["record_json"]).get("administrator_test") is True
-        if not administrator_test:
-            self.app.proactive.budget.contacts(context, preferences, self.app.now(), exclude_contact_id=logical_key)
+        data = json.loads(row["record_json"]) if row is not None else {}
+        if data.get("administrator_test") is not True and not self._is_initial_reminder(data):
+            resolved_peers = []
+            for peer_member in current["members"]:
+                try:
+                    resolved_peers.append(self.resolve(peer_member))
+                except (TaskError, ValueError, KeyError, TypeError):
+                    continue
+            if (contact_window_input_changed(self.runtime, context, data)
+                    or contact_group_input_changed(self.runtime, context, data, peers=resolved_peers)):
+                raise TaskError("contact_conversation_changed", "new private input superseded this contact route")
+        if data.get("administrator_test") is not True:
+            burst_round_id = str(data.get("burst_round_origin_id") or "").strip() if isinstance(data, dict) else ""
+            if not burst_round_id and isinstance(data, dict):
+                origin_doc = data.get("automatic_origin")
+                burst_ev = origin_doc.get("burst_event") if isinstance(origin_doc, dict) else None
+                parent_id = burst_ev.get("origin_contact_id") if isinstance(burst_ev, dict) else None
+                if isinstance(parent_id, str) and parent_id:
+                    burst_round_id = self.app.proactive._resolve_burst_round_origin_id(parent_id)
+            self.app.proactive.budget.contacts(
+                context,
+                preferences,
+                self.app.now(),
+                exclude_contact_id=logical_key,
+                exclude_round_id=burst_round_id,
+            )
         if not self.available(context):
             raise TaskError("account_link_transport_unavailable", "account transport is unavailable")
         return context
 
+    def _abort_if_group_input_changed(self, group, logical_key, rejections):
+        """Anti-fallback guard: new input on ANY linked member aborts the whole delivery."""
+        row = self.runtime.read_one("SELECT record_json FROM proactive_contacts WHERE contact_id=?", (logical_key,))
+        data = json.loads(row["record_json"]) if row is not None else {}
+        if data.get("administrator_test") is True or self._is_initial_reminder(data):
+            return
+        coordinator = LinkedProactiveCoordinator(
+            self.runtime,
+            resolve_context=self.resolve,
+            check_persona=getattr(self.app, "private_account_link_persona", None),
+            account_available=self.available,
+        )
+        resolved_pairs = []
+        for member in group["members"]:
+            try:
+                resolved_pairs.append((member, self.resolve(member)))
+            except (TaskError, ValueError, KeyError, TypeError):
+                continue
+        if not resolved_pairs:
+            return
+        resolved_ctxs = tuple(ctx for _, ctx in resolved_pairs)
+        if contact_group_input_changed(
+            self.runtime, resolved_ctxs[0], data, peers=resolved_ctxs, coordinator=coordinator,
+        ):
+            offender = resolved_pairs[0][0]
+            for member, peer_ctx in resolved_pairs:
+                if contact_window_input_changed(self.runtime, peer_ctx, data) or contact_group_input_changed(
+                    self.runtime, peer_ctx, data, peers=(peer_ctx,), coordinator=coordinator,
+                ):
+                    offender = member
+                    break
+            rejections.append({"member": offender, "code": "contact_conversation_changed"})
+            raise TaskError(
+                "contact_conversation_changed",
+                "new private input on a linked account superseded this contact route",
+            )
+
     def _candidates(self, original, group, purpose, request, *, rejections=None):
+        rejections = [] if rejections is None else rejections
+        # Abort the entire linked group delivery immediately if ANY linked peer
+        # received new input — NEVER fall back and fire the topic onto a sibling platform.
+        self._abort_if_group_input_changed(group, request.logical_key, rejections)
+
         pinned = self._read(CONTACT_PREFIX + request.logical_key)
         # An accepted/unknown/delivered part pins all remaining parts, even if
         # that account's random weight is now zero. Never split across platforms.
@@ -92,7 +191,6 @@ class PrivateAccountDelivery:
         policy = group["proactive"]
         weights = {member_key(entry["member"]): entry["weight"] for entry in policy.get("weights", [])}
         result = []
-        rejections = [] if rejections is None else rejections
         for member in members:
             if not pinned and policy["mode"] == "random" and weights.get(member_key(member), 1) == 0:
                 rejections.append({"member": member, "code": "account_link_weight_zero"})
@@ -101,8 +199,13 @@ class PrivateAccountDelivery:
                 context = self.resolve(member)
                 self._eligible(context, original, group, purpose, request.logical_key)
                 result.append(context)
-            except (TaskError, ValueError, KeyError, TypeError) as error:
-                rejections.append({"member": member, "code": error.code if isinstance(error, TaskError) else "account_link_context_unavailable"})
+            except TaskError as error:
+                rejections.append({"member": member, "code": error.code})
+                if error.code == "contact_conversation_changed":
+                    raise
+                continue
+            except (ValueError, KeyError, TypeError):
+                rejections.append({"member": member, "code": "account_link_context_unavailable"})
                 continue
         if not pinned and policy["mode"] == "random":
             if "weights" not in policy:
@@ -110,6 +213,26 @@ class PrivateAccountDelivery:
                 self.rng.shuffle(result)
             else:
                 result = weighted_order(result, weights, self.rng)
+        elif not pinned and policy["mode"] == "last_active":
+            preferred = policy.get("preferred")
+            pref_key = member_key(preferred) if isinstance(preferred, dict) else None
+            coordinator = LinkedProactiveCoordinator(
+                self.runtime,
+                resolve_context=self.resolve,
+                check_persona=getattr(self.app, "private_account_link_persona", None),
+                account_available=self.available,
+            )
+            now = self.app.now()
+            history = getattr(getattr(self.app, "proactive", None), "history", None)
+
+            def _last_active_key(ctx):
+                m = member_for(ctx)
+                mkey = member_key(m)
+                act = coordinator.member_latest_activity_at(ctx, at=now, history=history)
+                ts = act.timestamp() if act is not None else float("-inf")
+                return (0 if act is not None else 1, -ts, 0 if mkey == pref_key else 1, mkey)
+
+            result.sort(key=_last_active_key)
         elif not pinned:
             preferred = policy.get("preferred")
             result.sort(key=lambda context: member_for(context) != preferred)
@@ -148,7 +271,12 @@ class PrivateAccountDelivery:
             raise TaskError("contact_draft_unavailable", "retain the existing proactive source owner")
         purpose = json.loads(row["record_json"])["purpose"]
         rejections = []
-        candidates = self._candidates(request.context, group, purpose, request, rejections=rejections)
+        try:
+            candidates = self._candidates(request.context, group, purpose, request, rejections=rejections)
+        except TaskError:
+            if delivery_id is not None:
+                self._save_rejections(delivery_id, rejections)
+            raise
         if delivery_id is not None:
             self._save_rejections(delivery_id, rejections)
             if not candidates:
@@ -198,6 +326,32 @@ class PrivateAccountDelivery:
         journal = self._read(PREFIX + delivery_id)
         return TaskContext.restore(journal["target_context"]) if journal and journal.get("target_context") else None
 
+    def prefetch_actual_contexts(self, delivery_ids):
+        """Batch-load linked target contexts for multiple deliveries in one chunked metadata query."""
+        ids = tuple(dict.fromkeys(did for did in delivery_ids if isinstance(did, str) and did))
+        result = {did: None for did in ids}
+        if not ids:
+            return result
+        key_to_id = {PREFIX + did: did for did in ids}
+        keys = tuple(key_to_id.keys())
+        for start in range(0, len(keys), 400):
+            chunk = keys[start:start + 400]
+            marks = ",".join("?" for _ in chunk)
+            for row in self.runtime.read_all(
+                f"SELECT key, value FROM runtime_metadata WHERE key IN ({marks})",
+                chunk,
+            ):
+                did = key_to_id.get(row["key"])
+                if did is None:
+                    continue
+                try:
+                    journal = json.loads(row["value"])
+                except (TypeError, ValueError):
+                    continue
+                if isinstance(journal, dict) and journal.get("target_context"):
+                    result[did] = TaskContext.restore(journal["target_context"])
+        return result
+
     async def send(self, envelope, request, sender):
         if request.owner != GROUP or self._pinned_diagnostic(request):
             # Without explicit forwarding consent, administrator diagnostics stay
@@ -224,7 +378,13 @@ class PrivateAccountDelivery:
             raise TaskError("contact_draft_unavailable", "retain the existing proactive source owner")
         purpose = json.loads(row["record_json"])["purpose"]
         rejections = []
-        candidates = self._candidates(envelope.context, group, purpose, request, rejections=rejections)
+        try:
+            candidates = self._candidates(envelope.context, group, purpose, request, rejections=rejections)
+        except TaskError as error:
+            self._save_rejections(envelope.part_id, rejections)
+            if error.code == "contact_conversation_changed":
+                return self._receipt(envelope, error.code)
+            raise
         self._save_rejections(envelope.part_id, rejections)
         if not candidates:
             return self._receipt(envelope, "account_link_all_unavailable")
@@ -243,6 +403,8 @@ class PrivateAccountDelivery:
             except TaskError as error:
                 rejections.append({"member": member_for(context), "code": error.code})
                 self._save_rejections(envelope.part_id, rejections)
+                if error.code == "contact_conversation_changed":
+                    return self._receipt(envelope, error.code)
                 continue
             extras = {"linked_private_source": envelope.context} if getattr(envelope, "images", ()) and context.scope != envelope.context.scope else {}
             actual = replace(envelope, context=context, before_dispatch=fence, **extras)
@@ -274,6 +436,6 @@ class PrivateAccountDelivery:
                 if receipt.status != "not_sent":
                     self._put(connection, CONTACT_PREFIX + request.logical_key,
                         {"group_id": group["id"], "member": member_for(context), "state": receipt.status})
-            if receipt.status != "not_sent":
+            if receipt.status != "not_sent" or receipt.failure_code == "contact_conversation_changed":
                 return normalized
         return normalized

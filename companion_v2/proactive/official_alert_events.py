@@ -9,6 +9,7 @@ from companion_v2.agenda.planning_config import configured_weather_location
 from companion_v2.conversation.messages import source_from_document
 from companion_v2.execution.models import TaskContext, TaskError, digest, encode, require, stamp
 from companion_v2.foundation.refs import ScopeKind, SourceRef, VersionRef
+from companion_v2.model_gateway.failures import ConfigErrorBackoff
 from companion_v2.sources.governance import bind
 from companion_v2.sources.models import SourceRecord
 
@@ -36,7 +37,11 @@ class _NoCurrentAlert:
 NO_CURRENT_ALERT = _NoCurrentAlert()
 
 
-def attribution_suffix(attributions):
+def attribution_suffix(attributions, provider="qweather"):
+    if provider == "nmc":
+        header = "来源：中国气象局 " + NMC_SOURCE_URL
+        extras = [item for item in attributions if item not in ("中国气象局", NMC_SOURCE_URL)]
+        return "\n\n" + header + ("\n" + "\n".join(extras) if extras else "")
     return "\n\n来源：和风天气 " + SOURCE_URL + "\n" + "\n".join(attributions)
 
 
@@ -47,11 +52,13 @@ class OfficialAlertContactEvents:
         self.contacts, self.role_state, self.port = contacts, role_state, port
         self.runtime = contacts.runtime
         self.retry_at = {}
+        self._retry_backoff = ConfigErrorBackoff(base_seconds=int(RETRY.total_seconds()), max_seconds=3600, log_interval_seconds=3600)
         self.guard = bind(self.runtime, SOURCE_OWNER, self._validate_source)
 
     def close(self):
         self.guard.close()
         self.retry_at.clear()
+        self._retry_backoff.clear()
 
     def _location(self, context, preferences):
         if (context.scope.kind is not ScopeKind.PRIVATE or not preferences.values["official_weather_alert_enabled"]
@@ -59,13 +66,9 @@ class OfficialAlertContactEvents:
             return None
         settings, _ = self.role_state.settings(context)
         location = configured_weather_location(settings["planning_weather_location"])
-        if location is None:
-            return None
-        # QWeather's alert endpoint is coordinate-based; older migrated locations
-        # often have no explicit alert_area even though the credential and city are
-        # valid. Keep the location itself as the match key instead of silently
-        # disabling the whole warning lane.
-        return (location, digest(location))
+        # 覆盖硬门按 alert_area（目标镇街）核对原文覆盖证据；只有城市没有镇街时
+        # 每轮轮询都会被判 source_coverage 丢弃，因此这类位置不进入预警轮询。
+        return (location, digest(location)) if location is not None and location.alert_area else None
 
     def select(self, context, preferences, at):
         if self.port is None or self.retry_at.get(context.key, at) > at:
@@ -168,7 +171,7 @@ class OfficialAlertContactEvents:
     def _record(self, context, row, opportunity):
         alert = json.loads(row["alert_json"])
         attributions = json.loads(row["attributions_json"])
-        provider = getattr(self.port, "provider", "qweather")
+        provider = getattr(self.port, "provider", "qweather") or "qweather"
         source_url = NMC_SOURCE_URL if provider == "nmc" else SOURCE_URL
         meaning = NMC_MEANING if provider == "nmc" else MEANING
         body = {"event": "role_location_official_weather_alert", "provider": provider,
@@ -194,15 +197,30 @@ class OfficialAlertContactEvents:
             return None
         try:
             observation = await asyncio.wait_for(self.port.fetch(configured[0]), timeout=6)
-        except Exception:
-            self.retry_at[context.key] = self.contacts.tasks.now() + RETRY
+        except Exception as error:
+            now = self.contacts.tasks.now()
+            retry_dt, _ = self._retry_backoff.record_failure(
+                context.key,
+                now,
+                code=getattr(error, "code", type(error).__name__),
+                task_kind="proactive.official_alert_events",
+                signature=configured[1],
+            )
+            self.retry_at[context.key] = retry_dt
             return None
         at = self.contacts.tasks.now()
         preferences = require(self.contacts.preferences.read(context, observed_at=at))
         if self._location(context, preferences) != configured:
             return None
         if observation.location != configured[0] or not timedelta(0) <= at - observation.queried_at <= MAX_OBSERVATION_AGE:
-            self.retry_at[context.key] = at + RETRY
+            retry_dt, _ = self._retry_backoff.record_failure(
+                context.key,
+                at,
+                code="official_alert_observation_invalid",
+                task_kind="proactive.official_alert_events",
+                signature=configured[1],
+            )
+            self.retry_at[context.key] = retry_dt
             return None
         active = active_official_alerts(observation, configured[0], at)
         minimum = preferences.values["official_alert_min_severity"]
@@ -214,6 +232,7 @@ class OfficialAlertContactEvents:
                       if alert.severity == "unknown" or SEVERITY_RANK.get(alert.severity, 0) >= floor]
         self._save_observation(context, configured[1], observation, active, at)
         self.retry_at.pop(context.key, None)
+        self._retry_backoff.record_success(context.key)
         candidate = self._candidate(context, configured[1], at)
         if candidate is None:
             # 没有生效中的预警是常态（接口 zeroResult 或刚被取消），调用方要按

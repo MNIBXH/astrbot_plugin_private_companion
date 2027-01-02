@@ -1,5 +1,6 @@
 """Dashboard routes for Screen's per-private-window consent."""
 
+import asyncio
 import json
 
 from astrbot.api.web import request
@@ -13,7 +14,7 @@ from .capability_role_selection import (
     set_role_selection,
     validate_role_selection_command,
 )
-from .management_identity import dashboard_operator
+from .management_identity import current_request_username, dashboard_operator
 
 
 PREFIX = "/astrbot_plugin_private_companion/screen-access"
@@ -31,6 +32,8 @@ class ScreenAccessWebAPI:
                  "Enable or disable native Screen for one Bot role"),
                 (prefix + "/capture-source", self.capture_source, ["POST"],
                  "Select the local or remote Screen device source"),
+                (prefix + "/upgrade-screen", self.upgrade_screen, ["POST"],
+                 "Upgrade the reviewed native Screen package"),
                 *ScreenObservationWebAPI(self.controller).routes(prefix)]
 
     async def _run(self, command=None):
@@ -42,6 +45,35 @@ class ScreenAccessWebAPI:
             if type(username) is not str or not username.strip() or username.startswith("api_key:"):
                 raise TaskError("dashboard_identity_required", "sign in to the AstrBot Dashboard")
             controller = self.controller
+            if command is None:
+                async with controller._control_lock:
+                    if controller._terminated:
+                        raise TaskError("staging_host_terminated", "the V2 host has stopped")
+                    session = controller.session or controller.last_session
+                    runtime = controller.runtime
+                    if session is None or runtime is None:
+                        raise TaskError("staging_not_initialized", "load the explicit V2 profile first")
+                    registry = controller.native_extensions
+                    entries = tuple(item for item in registry.declarations()
+                        if item.descriptor.tool.action == ACTION) if registry else ()
+                    if len(entries) != 1 or registry.current_declaration(entries[0].host_tool_id) != entries[0]:
+                        raise TaskError("screen_provider_unavailable", "one active native Screen provider is required")
+                    descriptor = entries[0].descriptor
+                    if descriptor.binding.provider != PROVIDER:
+                        raise TaskError("screen_provider_changed", "the native Screen provider changed")
+                    at = controller.now()
+
+                def _read_status():
+                    operator = dashboard_operator(runtime, username, at=at)
+                    service = ScreenAccess(session.application, session.profile.target, descriptor)
+                    state = service.status(operator, at)
+                    if is_core(runtime, operator.subject):
+                        port = registry.api("companion.screen.native")
+                        state["capture_source"] = port.source.snapshot()
+                    return state
+
+                result = await asyncio.to_thread(_read_status)
+                return outcome_response(Outcome.success(result))
             async with controller._control_lock:
                 if controller._terminated:
                     raise TaskError("staging_host_terminated", "the V2 host has stopped")
@@ -59,19 +91,23 @@ class ScreenAccessWebAPI:
                 at = controller.now()
                 operator = dashboard_operator(controller.runtime, username, at=at)
                 service = ScreenAccess(session.application, session.profile.target, descriptor)
-                if command is None:
-                    result = service.status(operator, at)
-                elif "expected_revision" in command:
+                if "expected_revision" in command:
                     validate_role_selection_command(command, error_code="screen_access_request_invalid")
                     selection = set_role_selection(
                         controller, operator, "companion.screen.native", session.profile.target, command, at)
+                    observer = getattr(registry, "screen_observer", None)
+                    if observer is not None:
+                        observer.invalidate(scrub=True)
                     result = {"replayed": selection.replayed,
                               "status": service.status(operator, at)}
                 else:
                     result = service.configure(operator, command, at)
+                    observer = getattr(registry, "screen_observer", None)
+                    if observer is not None:
+                        observer.invalidate(scrub=True)
                 if is_core(controller.runtime, operator.subject):
                     port = registry.api("companion.screen.native")
-                    state = result if command is None else result["status"]
+                    state = result["status"]
                     state["capture_source"] = port.source.snapshot()
                 return outcome_response(Outcome.success(result))
         except TaskError as error:
@@ -105,6 +141,9 @@ class ScreenAccessWebAPI:
                 if port is None or not hasattr(port, "source"):
                     raise TaskError("screen_provider_unavailable", "the native Screen provider is unavailable")
                 result = port.source.update(command["updates"], command["revision"])
+                observer = getattr(controller.native_extensions, "screen_observer", None)
+                if observer is not None:
+                    observer.invalidate(scrub=True)
                 return outcome_response(Outcome.success({"saved": True, "capture_source": result}))
         except TaskError as error:
             return outcome_response(Outcome.failed(error.code, str(error)))
@@ -126,6 +165,25 @@ class ScreenAccessWebAPI:
             return await self._run(await self._command_body())
         except (ValueError, TypeError, KeyError, UnicodeError):
             return outcome_response(Outcome.failed("screen_access_request_invalid", "invalid Screen access command"))
+
+    async def upgrade_screen(self):
+        from .web_api import outcome_response
+        try:
+            username = current_request_username(request)
+            if (type(username) is not str or not username.strip() or username != username.strip()
+                    or len(username) > 128 or username.startswith("api_key:")):
+                raise TaskError("dashboard_identity_required", "sign in to the AstrBot Dashboard")
+            if request.query:
+                raise ValueError("query fields are not allowed")
+            command = await self._command_body()
+            if set(command) != {"previous_version", "previous_hash", "expected_revision"}:
+                raise ValueError("provide the exact previous package and revision")
+            return outcome_response(await self.controller.upgrade_screen(username=username, **command))
+        except TaskError as error:
+            return outcome_response(Outcome.failed(error.code, str(error)))
+        except (ValueError, TypeError, UnicodeError, KeyError):
+            return outcome_response(Outcome.failed(
+                "staging_screen_upgrade_invalid", "invalid Screen upgrade request"))
 
     async def _command_body(self):
         raw = await request.body()

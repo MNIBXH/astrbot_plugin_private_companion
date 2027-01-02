@@ -17,6 +17,8 @@ CATEGORY_WATER_HEATER = "热水器类别"
 CATEGORY_ROUTER = "路由器类别"
 CATEGORY_SPEAKER = "音箱类别"
 CATEGORY_SWITCH = "开关类别"
+CATEGORY_LIGHT = "灯"
+CATEGORY_DIFFUSER = "香薰机类别"
 CATEGORY_DOOR_SENSOR = "门磁传感器类别"
 CATEGORY_GAS_SENSOR = "燃气传感器类别"
 
@@ -34,6 +36,8 @@ VALID_CATEGORIES = {
     CATEGORY_ROUTER,
     CATEGORY_SPEAKER,
     CATEGORY_SWITCH,
+    CATEGORY_LIGHT,
+    CATEGORY_DIFFUSER,
     CATEGORY_DOOR_SENSOR,
     CATEGORY_GAS_SENSOR,
 }
@@ -203,6 +207,21 @@ CATEGORY_PROFILES = {
             "开扫风": True,
             "关扫风": False,
         },
+        "property_value_map": {
+            "mode": {
+                "制冷": "cool",
+                "制热": "heat",
+                "除湿": "dry",
+                "送风": "fan",
+                "自动": "auto",
+            },
+        },
+        "property_value_aliases": {
+            "vertical_swing": {
+                "开扫风": True,
+                "关扫风": False,
+            },
+        },
         "display_map": {
             "ac_work_mode": "空调工作模式",
             "vertical_swing": "上下扫风状态",
@@ -232,12 +251,18 @@ CATEGORY_PROFILES = {
             "屏幕": "brightness",
         },
         "value_map": {
+            "开": True,
+            "关": False,
             "自动": 0,
             "睡眠": 1,
             "最爱": 2,
             "亮": 0,
             "暗": 1,
             "熄灭": 2,
+        },
+        "property_value_map": {
+            "mode": {"自动": 0, "睡眠": 1, "最爱": 2},
+            "brightness": {"亮": 0, "暗": 1, "熄灭": 2},
         },
         "detail_writable": ["on", "mode", "fan_level", "physical_controls_locked", "alarm", "brightness"],
         "detail_readable": ["temperature", "relative_humidity", "pm2.5_density", "filter_left_time", "filter_life_level"],
@@ -357,6 +382,9 @@ CATEGORY_PROFILES = {
             "开": True,
             "关": False,
         },
+        "property_value_map": {
+            "mode": {"直吹": "straight", "自然风": "nature"},
+        },
         "detail_writable": ["on", "mode", "fan_level", "horizontal_swing", "physical_controls_locked"],
         "detail_readable": [],
         "detail_actions": [],
@@ -457,6 +485,20 @@ CATEGORY_PROFILES = {
             "2小时": 1,
             "3小时": 2,
             "4小时": 3,
+        },
+        "property_value_map": {
+            "mode": {"安静": 1, "标准": 2, "强力": 3, "超强": 4},
+            "sweep_mop_type": {"仅扫地": 1, "仅拖地": 2, "扫拖": 3, "先扫后拖": 4},
+            "sweep_type": {
+                "全屋清洁": 1,
+                "建图": 2,
+                "选区清扫": 3,
+                "沿边模式": 4,
+                "定制清扫": 5,
+                "指哪扫哪": 6,
+            },
+            "mop_water_output_level": {"0挡": 0, "1挡": 1, "2挡": 2, "3挡": 3},
+            "frequency_mop_wash": {"按房间": 0, "按面积": 1, "按时间": 2},
         },
         "display_map": {
             "status": "工作状态",
@@ -827,6 +869,10 @@ CATEGORY_PROFILES = {
         "value_map": {
             "开": 1,
         },
+        "property_value_map": {
+            "mute": {"开": 1},
+            "self_inspection": {"开": 1},
+        },
         "display_map": {
             "status": "工作状态",
             "gas_concentration": "天然气浓度(%LEL)",
@@ -861,7 +907,88 @@ CATEGORY_PROFILES = {
 # ==========================================
 # 🎯 型号精确模板库
 # ==========================================
+_POWER_SWITCH = {
+    "category": CATEGORY_SWITCH,
+    "detail_writable": ["on"],
+    "value_map": {"开": True, "关": False},
+}
+
+_LEMESH_LIGHT = {
+    "category": CATEGORY_LIGHT,
+    "prop_map": {"色温": "color_temperature", "夜灯": "night_light_switch"},
+    "detail_writable": ["on", "brightness", "color_temperature", "mode", "night_light_switch"],
+    "value_map": {"开": True, "关": False},
+    "property_value_map": {
+        "mode": {"日光": 4, "月光": 5, "温馨": 7, "影院": 8, "阅读": 9, "电脑": 10,
+                 "会客": 11, "娱乐": 12, "唤醒": 13, "黄昏": 14, "助眠": 15,
+                 "情景1": 16, "情景2": 17, "情景3": 18, "情景4": 19,
+                 "护眼": 20, "呼吸": 21, "节拍": 22, "节律": 23},
+    },
+    "value_display_map": {"mode": {0: "自定义"}},
+    "numeric_ranges": {"brightness": (1, 100, 1, "%"), "color_temperature": (2700, 6500, 1, "K")},
+    "help_examples": {"亮度": ["60"], "色温": ["4000"], "夜灯": ["开", "关"]},
+}
+
 MODEL_PROFILES: Dict[str, Dict[str, Any]] = {
+    "ouxim.switch.sw1a02": _POWER_SWITCH,
+    "ouxim.switch.sw4a02": _POWER_SWITCH,
+    "xiaomi.controller.86v1": _POWER_SWITCH,
+    "lemesh.light.wy0c24": _LEMESH_LIGHT,
+    "lemesh.light.wy0d02": _LEMESH_LIGHT,
+    "iot.acpartner.x2": {
+        "category": CATEGORY_AC,
+        "prop_map": {"上下扫风": "vertical_swing", "扫风": "vertical_swing"},
+        "detail_writable": ["on", "target_temperature", "mode", "fan_level", "vertical_swing"],
+        "property_value_map": {
+            "mode": {"制冷": 0, "制热": 1, "自动": 2, "送风": 3, "除湿": 4},
+            "fan_level": {"自动": 0, "低风": 1, "中风": 2, "高风": 3},
+        },
+        "value_map": {"开": True, "关": False},
+        "numeric_ranges": {"target_temperature": (16, 30, 1, "°C")},
+        "help_examples": {"温度": ["26"], "扫风": ["开", "关"]},
+    },
+    "xiaomi.airc.h69h00": {
+        "category": CATEGORY_AC,
+        "prop_map": {"上下扫风": "vertical_swing", "扫风": "vertical_swing"},
+        "detail_writable": ["on", "target_temperature", "mode", "fan_level", "vertical_swing"],
+        "detail_readable": ["temperature"],
+        "property_value_map": {
+            "mode": {"制冷": 2, "除湿": 3, "送风": 4, "制热": 5},
+            "fan_level": {"自动": 0, "一档": 1, "二档": 2, "三档": 3, "四档": 4,
+                          "五档": 5, "六档": 6, "七档": 7, "最大": 8},
+        },
+        "value_map": {"开": True, "关": False},
+        "numeric_ranges": {"target_temperature": (16, 31, 0.5, "°C")},
+        "help_examples": {"温度": ["26", "25.5"], "扫风": ["开", "关"]},
+    },
+    "xiaomi.diffuser.xw002": {
+        "category": CATEGORY_DIFFUSER,
+        "prop_map": {"出香时长": "fragrance_out_time", "出香间隔": "diffuser_fragrance_out_time",
+                     "氛围灯": "ambient_light_on", "氛围灯亮度": "brightness"},
+        "detail_writable": ["on", "fragrance_out_time", "diffuser_fragrance_out_time", "ambient_light_on", "brightness"],
+        "detail_readable": ["battery_level"],
+        "value_map": {"开": True, "关": False},
+        "numeric_ranges": {"fragrance_out_time": (2, 6, 1, "秒"),
+                           "diffuser_fragrance_out_time": (10, 20, 5, "分钟"), "brightness": (1, 100, 1, "%")},
+        "help_examples": {"出香时长": ["3"], "出香间隔": ["15"], "氛围灯": ["开", "关"], "氛围灯亮度": ["50"]},
+    },
+    "bwj.diffuser.s19": {
+        "category": CATEGORY_DIFFUSER,
+        "power_supported": False,
+    },
+    "xiaomi.wifispeaker.l15a": {
+        "category": CATEGORY_SPEAKER,
+        # MIoT 服务 6 是闹钟，属性 on 不代表音箱电源。
+        "power_supported": False,
+        "prop_map": {"音量": "volume", "静音": "mute", "睡眠模式": "sleep_mode"},
+        "detail_writable": ["volume", "mute", "sleep_mode"],
+        "detail_readable": ["playing_state"],
+        "display_map": {"playing_state": "播放状态"},
+        "value_display_map": {"playing_state": {0: "已停止", 1: "播放中", 2: "已暂停"}},
+        "value_map": {"开": True, "关": False},
+        "numeric_ranges": {"volume": (0, 100, 1, "%")},
+        "help_examples": {"音量": ["30"], "静音": ["开", "关"], "睡眠模式": ["开", "关"]},
+    },
     "careli.fryer.maf07c": {
         "category": CATEGORY_AIR_FRYER,
         "hidden_props": [],
@@ -898,6 +1025,27 @@ MODEL_PROFILES: Dict[str, Dict[str, Any]] = {
             "脆烤": 1,
             "嫩烤": 2,
             "脱脂": 3,
+        },
+        "property_value_map": {
+            "mode": {
+                "手动": 0,
+                "薯条": 1,
+                "鸡翅": 2,
+                "牛排": 3,
+                "羊排": 4,
+                "五花肉": 5,
+                "鱼": 6,
+                "红薯": 7,
+                "蛋糕": 8,
+                "蛋挞": 9,
+                "解冻": 10,
+                "果干": 11,
+                "酸奶": 12,
+            },
+            "texture": {"脆烤": 1, "嫩烤": 2, "脱脂": 3},
+        },
+        "property_value_aliases": {
+            "mode": {"手动模式": 0},
         },
         "display_map": {
             "status": "工作状态",
@@ -991,6 +1139,19 @@ MODEL_PROFILES: Dict[str, Dict[str, Any]] = {
             "食谱": 8,
             "预约模式": 9,
         },
+        "property_value_map": {
+            "mode": {
+                "火锅": 1,
+                "蒸煮": 2,
+                "煲汤": 3,
+                "煮粥": 4,
+                "煮面": 5,
+                "保温": 6,
+                "安全模式": 7,
+                "食谱": 8,
+                "预约模式": 9,
+            },
+        },
         "display_map": {
             "status": "工作状态",
             "mode": "工作模式",
@@ -1079,6 +1240,10 @@ MODEL_PROFILES: Dict[str, Dict[str, Any]] = {
             "低": 1,
             "中": 2,
             "高": 3,
+        },
+        "property_value_map": {
+            "mode": {"自动": 0, "制冷": 1, "除湿": 2, "制热": 3, "送风": 4},
+            "fan_level": {"低": 1, "中": 2, "高": 3},
         },
         "display_map": {
             "on": "开关状态",
@@ -1395,6 +1560,13 @@ MODEL_PROFILES: Dict[str, Dict[str, Any]] = {
             "暗": 1,
             "亮": 2,
         },
+        "property_value_map": {
+            "mode": {"自动": 0, "睡眠": 1, "最爱": 2},
+            "brightness": {"息屏": 0, "微亮": 1, "正常": 2},
+        },
+        "property_value_aliases": {
+            "brightness": {"熄灭": 0, "暗": 1, "亮": 2},
+        },
         "display_map": {
             "on": "开关状态",
             "mode": "运行模式",
@@ -1630,6 +1802,28 @@ MODEL_PROFILES: Dict[str, Dict[str, Any]] = {
             "一次": 1,
             "两次": 2,
             "三次": 3,
+        },
+        "property_value_map": {
+            "mode": {"安静": 1, "标准": 2, "强力": 3, "超强": 4},
+            "sweep_mop_type": {"仅扫地": 1, "仅拖地": 2, "扫拖": 3, "先扫后拖": 4},
+            "sweep_type": {
+                "全屋清洁": 1,
+                "建图": 2,
+                "选区清扫": 3,
+                "沿边模式": 4,
+                "定制清扫": 5,
+                "指哪扫哪": 6,
+                "自定义清扫": 7,
+                "预约清扫": 8,
+                "联动清扫": 9,
+                "快速建图": 10,
+                "AI托管清扫": 11,
+            },
+            "mop_water_output_level": {"0挡": 0, "1挡": 1, "2挡": 2, "3挡": 3},
+            "frequency_mop_wash": {"按房间": 0, "按面积": 1, "按时间": 2},
+            "water_output_for_washing_mop": {"深度": 0, "日常": 1, "节水": 2},
+            "drying_time": {"2小时": 1, "3小时": 2, "4小时": 3},
+            "dust_arrest_frequency": {"一次": 1, "两次": 2, "三次": 3},
         },
         "display_map": {
             "status": "工作状态",
@@ -2143,6 +2337,10 @@ def has_model_profile(model: str) -> bool:
     return bool(get_model_profile(model))
 
 
+def supports_power(model: str) -> bool:
+    return get_model_profile(model).get("power_supported", True)
+
+
 def get_model_hidden_props(model: str) -> List[str]:
     profile = get_model_profile(model)
     return profile.get("hidden_props", [])
@@ -2196,6 +2394,19 @@ def get_device_property_value_map(
         return {}
     value_map = property_maps.get(str(property_key or ""), {})
     return dict(value_map) if isinstance(value_map, dict) else {}
+
+
+def get_device_property_value_aliases(
+    model: str = "",
+    category: str = "",
+    property_key: str = "",
+) -> Dict[str, Any]:
+    profile = resolve_profile(model=model, category=category)
+    alias_maps = profile.get("property_value_aliases", {})
+    if not isinstance(alias_maps, dict):
+        return {}
+    alias_map = alias_maps.get(str(property_key or ""), {})
+    return dict(alias_map) if isinstance(alias_map, dict) else {}
 
 
 def get_device_display_map(model: str = "", category: str = "") -> Dict[str, str]:

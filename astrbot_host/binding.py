@@ -129,7 +129,20 @@ def event_identity(event: object) -> dict[str, str] | None:
     meta = getattr(event, "platform_meta", None)
     message = getattr(event, "message_obj", None)
     platform_id = getattr(meta, "id", None)
-    platform_name = str(getattr(meta, "name", "") or "").casefold()
+    raw_platform_name = getattr(meta, "name", None)
+    if isinstance(raw_platform_name, str) and raw_platform_name:
+        from companion_v2.adapters.astrbot.native import supported_platform_name
+        if not supported_platform_name(raw_platform_name):
+            return None
+    platform_name = str(raw_platform_name or "").strip().casefold()
+    if platform_name in {"discord", "webchat", "vocechat"}:
+        from companion_v2.adapters.astrbot.native import event_session_id
+        if platform_name == "vocechat" and getattr(message, "group_id", None):
+            return None
+        try:
+            event_session_id(event)
+        except (AttributeError, TypeError, ValueError):
+            return None
     account_id = _native_id(getattr(message, "self_id", None))
     # Non-OneBot adapters use the configured platform instance as the stable
     # account key. Some expose a bot open id instead; using it would not match
@@ -146,7 +159,8 @@ def event_identity(event: object) -> dict[str, str] | None:
     participant_id = _native_id(getattr(sender, "user_id", None))
     if not platform_id or not account_id or not participant_id:
         return None
-    if account_id == participant_id:
+    # VoceChat instance IDs can be numeric. Its webhook already checks the bot UID.
+    if account_id == participant_id and platform_name != "vocechat":
         return None  # The bot talking to itself is never a binding.
     return {"platform_id": str(platform_id), "account_id": account_id,
             "participant_id": participant_id}
