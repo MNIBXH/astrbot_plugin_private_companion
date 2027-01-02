@@ -75,6 +75,10 @@ async def run():
     # search path. A test launched from the checkout would otherwise hide this bug.
     sys.path[:] = [path for path in sys.path if Path(path or ".").resolve() != source]
     native = MultiNativeContext()
+    # AstrBot 4.30.4+ also enters the service lifecycle on failed loads and reloads.
+    if importlib.util.find_spec("astrbot.core.star.plugin_service") is not None:
+        from astrbot.core.star.plugin_service import PluginServiceRegistry
+        native.service = PluginServiceRegistry()
     native.get_registered_star = lambda name: next((item for item in star_registry if item.name == name), None)
     native.get_all_stars = lambda: list(star_registry)
     native.conversation_manager.session_conversations = {
@@ -106,6 +110,9 @@ async def run():
                 await asyncio.sleep(0.025)
             assert controller._accepting, controller.last_failure
             assert controller.session.application.state == "running"
+            api = metadata.star_cls.extension_api
+            assert api.negotiate_cep(client_versions=("cep.v2.5",))["ok"]
+            assert controller.session.application.clear_extension_vision_cache == api.extension_bus.vision_captions.clear
             await controller.session.account_recovery.refresh(wait=True)
             assert metadata.module is sys.modules[entry_name]
             assert metadata.star_cls_type is metadata.module.PrivateCompanionV2StagingPlugin

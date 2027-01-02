@@ -23,6 +23,7 @@ from astrbot.api.message_components import Image, Plain
 from astrbot.api.provider import ProviderRequest
 from astrbot.api.star import Context
 from companion_v2.product import PRODUCT_VERSION
+from companion_v2.secret_mask import mask_secret
 try:
     from astrbot.api.web import request
 except Exception:
@@ -50,43 +51,7 @@ _CAMERA_CONFIG_DEFAULTS: dict[str, Any] = {'enabled': False, 'index': 0, 'min_in
 _CAMERA_CONFIG_BOUNDS: dict[str, tuple[int, int]] = {'index': (0, 100000), 'min_interval_seconds': (10, 3600), 'capture_timeout_seconds': (2, 20), 'analysis_timeout_seconds': (5, 90), 'proactive_min_tier': (1, 5), 'proactive_max_daily': (0, 10), 'proactive_cooldown_minutes': (10, 1440)}
 _LEGACY_CAMERA_CONFIG_KEYS: dict[str, str] = {'enabled': 'camera_enabled', 'index': 'camera_index', 'min_interval_seconds': 'camera_min_interval_seconds', 'capture_timeout_seconds': 'camera_capture_timeout_seconds', 'analysis_timeout_seconds': 'camera_analysis_timeout_seconds', 'proactive_curiosity_enabled': 'camera_proactive_curiosity_enabled', 'proactive_min_tier': 'camera_proactive_min_tier', 'proactive_max_daily': 'camera_proactive_max_daily', 'proactive_cooldown_minutes': 'camera_proactive_cooldown_minutes'}
 _AUDIO_CONFIG_DEFAULTS: dict[str, Any] = {'default_playback_volume': 35}
-_V2_PERCEPTION_FIELDS: dict[str, dict[str, Any]] = {'global': {'enabled': bool, 'vision_provider_id': 160, 'timezone': 80}, 'camera': {'camera_enabled': bool, 'camera_index': (0, 100000), 'min_interval_seconds': (10, 3600), 'capture_timeout_seconds': (2, 20), 'analysis_timeout_seconds': (5, 90), 'proactive_curiosity_enabled': bool, 'proactive_min_tier': (1, 5), 'proactive_max_daily': (0, 10), 'proactive_cooldown_minutes': (10, 1440)}, 'mobile': {'enabled': bool, 'host': 120, 'port': (1, 65535), 'public_base_url': 300, 'allowed_user_id': 120, 'session_ttl_hours': (1, 720), 'location_ttl_seconds': (60, 86400), 'amap_reverse_geocode_enabled': bool, 'amap_api_key': 240, 'amap_cache_ttl_seconds': (60, 604800), 'amap_request_timeout_seconds': (1, 20), 'telemetry_enabled': bool, 'telemetry_ttl_seconds': (60, 604800), 'activity_enabled': bool, 'activity_ttl_seconds': (60, 86400), 'screen_upload_enabled': bool, 'pairing_token': 240}, 'health': {'enabled': bool, 'ttl_seconds': (60, 604800)}}
-
-def _reality_touch_tool_name(tool: Any) -> str:
-    return _single_line(getattr(tool, 'name', ''), 80)
-
-def _reality_touch_camera_tool_payload(tool_result: Any) -> dict[str, Any] | None:
-    """Read the camera receipt from AstrBot's CallToolResult or test-friendly forms."""
-    candidates: list[Any] = [tool_result]
-    if not isinstance(tool_result, (str, bytes, dict)):
-        candidates.extend(list(getattr(tool_result, 'content', []) or []))
-        structured = getattr(tool_result, 'structuredContent', None)
-        if structured is not None:
-            candidates.append(structured)
-    for candidate in candidates:
-        if isinstance(candidate, dict):
-            if 'status' in candidate or 'answer_available' in candidate:
-                return candidate
-            text = candidate.get('text')
-        elif isinstance(candidate, bytes):
-            text = candidate.decode('utf-8', errors='replace')
-        elif isinstance(candidate, str):
-            text = candidate
-        else:
-            text = getattr(candidate, 'text', None)
-        if not isinstance(text, str):
-            continue
-        try:
-            decoded = json.loads(text)
-        except (TypeError, ValueError):
-            continue
-        if isinstance(decoded, dict) and ('status' in decoded or 'answer_available' in decoded):
-            return decoded
-    return None
-
-def _reality_touch_camera_reply_needs_uncertain_fallback(text: str) -> bool:
-    """Only catch explanations and guesses forbidden by an uncertain camera receipt."""
-    return bool(re.search('(?:画面.{0,5}(?:黑|糊|模糊)|镜头.{0,5}(?:挡|遮)|看错了?|(?:又在)?吃(?:什么)?(?:不健康|东西)|老实交代|快点.{0,6}交代|你(?:刚才)?给我看了什么)', str(text or '')))
+_V2_PERCEPTION_FIELDS: dict[str, dict[str, Any]] = {'global': {'enabled': bool, 'vision_provider_id': 160, 'timezone': 80}, 'camera': {'camera_enabled': bool, 'camera_index': (0, 100000), 'min_interval_seconds': (10, 3600), 'capture_timeout_seconds': (2, 20), 'analysis_timeout_seconds': (5, 90), 'proactive_curiosity_enabled': bool, 'proactive_min_tier': (1, 5), 'proactive_max_daily': (0, 10), 'proactive_cooldown_minutes': (10, 1440)}, 'mobile': {'enabled': bool, 'host': 120, 'port': (1, 65535), 'public_base_url': 300, 'allowed_user_id': 120, 'session_ttl_hours': (1, 720), 'location_ttl_seconds': (60, 86400), 'allow_prompt_coordinates': bool, 'amap_reverse_geocode_enabled': bool, 'amap_api_key': 240, 'clear_amap_api_key': bool, 'amap_cache_ttl_seconds': (60, 604800), 'amap_request_timeout_seconds': (1, 20), 'telemetry_enabled': bool, 'telemetry_ttl_seconds': (60, 604800), 'activity_enabled': bool, 'activity_ttl_seconds': (60, 86400), 'screen_upload_enabled': bool, 'pairing_token': 240, 'clear_pairing_token': bool}, 'health': {'enabled': bool, 'ttl_seconds': (60, 604800)}}
 
 class RealityMiHomeExtensionAPI:
     """Embedded MiHome surface used by both Reality Companion pages."""
@@ -103,11 +68,38 @@ class RealityMiHomeExtensionAPI:
         web_api = self._plugin.mihome_web_api
         if web_api is None:
             raise ValueError(self._plugin.mihome_unavailable_reason())
-        handlers = {'start_login': lambda: web_api.extension_start_login(), 'login_status': lambda: web_api.extension_login_status((payload or {}).get('qr_revision', '')), 'sync_devices': web_api.extension_sync_devices, 'logout': web_api.extension_logout, 'save_mappings': lambda: web_api.extension_save_mappings((payload or {}).get('mappings', [])), 'device_status': lambda: web_api.extension_read_device_status(str((payload or {}).get('alias') or '')), 'control_power': lambda: web_api.extension_control_power(str((payload or {}).get('alias') or ''), bool((payload or {}).get('is_on')))}
-        handler = handlers.get(action)
-        if handler is None:
+        alias = payload.get('alias')
+        if action == 'start_login':
+            result = await web_api.extension_start_login()
+        elif action == 'login_status':
+            result = await web_api.extension_login_status(payload.get('qr_revision', ''))
+        elif action == 'sync_devices':
+            result = await web_api.extension_sync_devices()
+        elif action == 'refresh_states':
+            result = await web_api.extension_refresh_states()
+        elif action == 'logout':
+            result = await web_api.extension_logout()
+        elif action == 'save_mappings':
+            result = await web_api.extension_save_mappings(
+                payload.get('mappings'), revision=payload.get('mapping_revision'),
+            )
+        elif action == 'device_status':
+            result = await web_api.extension_read_device_status(alias)
+        elif action == 'control_power':
+            if type(payload.get('is_on')) is not bool:
+                raise ValueError('请选择开启或关闭')
+            result = await web_api.extension_control_power(alias, payload['is_on'])
+        elif action == 'device_profile':
+            result = web_api.extension_device_profile(alias)
+        elif action == 'device_action':
+            # 页面只提交属性名，保留 action 字段给宿主路由，避免调用其他设备动作。
+            key = payload.get('property')
+            profile = web_api.extension_device_profile(alias)
+            if key not in {item['key'] for item in profile['writable_properties']}:
+                raise ValueError('该设备未声明此属性可写')
+            result = await web_api.extension_device_action(alias, key, payload.get('value'))
+        else:
             raise ValueError('不支持的米家页面操作')
-        result = await handler()
         return {'ok': True, 'result': result, 'data': web_api.extension_snapshot()}
 
 class RealityExtensionAPI:
@@ -140,7 +132,9 @@ class RealityExtensionAPI:
         camera = plugin._reality_touch_camera_page_snapshot()
         camera['camera_enabled'] = camera.pop('global_enabled')
         vision_options = plugin._vision_provider_options()
-        return {'schema': 'companion.perception-settings.v1', 'plugin_id': PLUGIN_NAME, 'global': {key: settings[key] for key in _V2_PERCEPTION_FIELDS['global']}, 'vision_providers': vision_options, 'camera': {key: camera[key] for key in _V2_PERCEPTION_FIELDS['camera']}, 'mobile': {key: settings['mobile'].get(key, '') for key in _V2_PERCEPTION_FIELDS['mobile'] if key not in {'pairing_token', 'amap_api_key'}}, 'health': {key: settings['health'][key] for key in _V2_PERCEPTION_FIELDS['health']}, 'secrets': {'pairing_token_configured': settings['mobile']['pairing_token_configured'], 'amap_api_key_configured': settings['mobile']['amap_api_key_configured']}}
+        raw_pairing = plugin._mobile_pairing_token()
+        raw_amap = plugin._mobile_amap_api_key()
+        return {'schema': 'companion.perception-settings.v1', 'plugin_id': PLUGIN_NAME, 'global': {key: settings[key] for key in _V2_PERCEPTION_FIELDS['global']}, 'vision_providers': vision_options, 'camera': {key: camera[key] for key in _V2_PERCEPTION_FIELDS['camera']}, 'mobile': {key: settings['mobile'].get(key, '') for key in _V2_PERCEPTION_FIELDS['mobile'] if key not in {'pairing_token', 'amap_api_key', 'clear_pairing_token', 'clear_amap_api_key'}}, 'health': {key: settings['health'][key] for key in _V2_PERCEPTION_FIELDS['health']}, 'secrets': {'pairing_token_configured': settings['mobile']['pairing_token_configured'], 'pairing_token_hint': mask_secret(raw_pairing) if raw_pairing else '', 'amap_api_key_configured': settings['mobile']['amap_api_key_configured'], 'amap_api_key_hint': mask_secret(raw_amap) if raw_amap else ''}}
 
     def companion_v2_set_health_source_enabled(self, enabled: bool) -> dict[str, Any]:
         """Toggle only the health ingestion source without rebuilding Reality.
@@ -240,8 +234,17 @@ class RealityExtensionAPI:
         user = self._plugin._user(user_id)
         await self._plugin._test_wakeup_alarm(user)
 
-    def mobile_context(self, user_id: str='') -> dict[str, Any]:
-        return self._plugin.mobile_context(user_id)
+    def mobile_context(self, user_id: str = "", *, precise_location: bool = False) -> dict[str, Any]:
+        return self._plugin.mobile_context(user_id, precise_location=precise_location)
+
+    def is_driving_quiet_active(self, user_id: str = "") -> bool:
+        return self._plugin.is_driving_quiet_active(user_id)
+
+    def enqueue_car_quiet_notice(self, user_id: str, notice: dict[str, Any]) -> bool:
+        return self._plugin.enqueue_car_quiet_notice(user_id, notice)
+
+    def drain_car_quiet_notices(self, user_id: str = "") -> list[dict[str, Any]]:
+        return self._plugin.drain_car_quiet_notices(user_id)
 
     def wakeup_snapshot(self, user_id: str='') -> dict[str, Any]:
         """Return only the wake session state; never message bodies or feedback text."""

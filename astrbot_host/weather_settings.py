@@ -7,6 +7,7 @@ from time import monotonic
 from urllib.parse import urlsplit
 
 from companion_v2.execution.models import TaskError, digest
+from companion_v2.proactive.weather_alerts import MAX_OBSERVATION_AGE
 
 from .qweather_credentials import HOST_PATTERN, credentials_from_environment, read_credentials
 from .qweather_weather import configured_qweather_weather_port
@@ -62,27 +63,71 @@ class FallbackWeatherPort:
 
 
 class CachedWeatherPort:
-    """Reuse a source observation across page, planning and contact reads."""
+    """Reuse a source observation across page, planning and contact reads.
 
-    def __init__(self, port, refresh_minutes, *, clock=monotonic):
+    ``max_fresh_seconds`` optionally caps how long a cached snapshot counts as fresh.
+    """
+
+    def __init__(self, port, refresh_minutes, *, clock=monotonic, max_fresh_seconds=None):
         self.port, self.refresh_minutes, self.clock = port, refresh_minutes, clock
+        self.max_fresh_seconds = max_fresh_seconds
         self.provider = getattr(port, "provider", "")
         self.cache, self.pending = {}, {}
 
-    async def fetch(self, location):
-        saved = self.cache.get(location)
-        if saved is not None and 0 <= self.clock() - saved[0] < self.refresh_minutes * 60:
-            return saved[1]
+    @property
+    def _fresh_seconds(self):
+        limit = self.refresh_minutes * 60
+        return limit if self.max_fresh_seconds is None else min(limit, self.max_fresh_seconds)
+
+    @property
+    def _credentials(self):
+        return getattr(self.port, "_credentials", None)
+
+    def _ensure_pending(self, location):
         pending = self.pending.get(location)
         if pending is None:
             pending = asyncio.create_task(self._fetch(location))
             pending.add_done_callback(lambda task: None if task.cancelled() else task.exception())
             self.pending[location] = pending
+        return pending
+
+    def peek_swr(self, location):
+        """Return (cached_snapshot_or_None, status) without blocking on network.
+
+        status is 'fresh', 'stale', or 'miss'. For 'stale' and 'miss', schedules
+        a single-flight background refresh task on the current event loop.
+        """
+        saved = self.cache.get(location)
+        if saved is not None and 0 <= self.clock() - saved[0] < self._fresh_seconds:
+            return saved[1], "fresh"
+        try:
+            asyncio.get_running_loop()
+        except RuntimeError:
+            pass
+        else:
+            self._ensure_pending(location)
+        if saved is not None:
+            return saved[1], "stale"
+        return None, "miss"
+
+    async def fetch(self, location):
+        saved = self.cache.get(location)
+        if saved is not None and 0 <= self.clock() - saved[0] < self._fresh_seconds:
+            return saved[1]
+        pending = self._ensure_pending(location)
         return await asyncio.shield(pending)
 
     async def refresh(self, location):
         self.cache.pop(location, None)
         return await self.fetch(location)
+
+    async def aclose(self):
+        tasks = [task for task in list(self.pending.values()) if task is not None and not task.done()]
+        self.pending.clear()
+        for task in tasks:
+            task.cancel()
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
 
     async def _fetch(self, location):
         try:
@@ -95,6 +140,9 @@ class CachedWeatherPort:
             self.pending.pop(location, None)
 
 
+ALERT_CACHE_MINUTES = 15
+
+
 def configured_weather_ports(config):
     settings = weather_settings(config)
     primary = configured_qweather_weather_port(config)
@@ -102,7 +150,12 @@ def configured_weather_ports(config):
         from .weather import OpenMeteoWeatherPort
         primary = FallbackWeatherPort(primary, OpenMeteoWeatherPort())
     alert_port = configured_qweather_alert_port(config) or configured_nmc_alert_port()
-    return (CachedWeatherPort(primary, settings["refresh_minutes"]), alert_port)
+    # Every consumer discards an alert observation older than MAX_OBSERVATION_AGE, so
+    # the alert cache must stop reporting it as fresh once that age is reached.
+    cached_alert = (CachedWeatherPort(alert_port, ALERT_CACHE_MINUTES,
+                                      max_fresh_seconds=int(MAX_OBSERVATION_AGE.total_seconds()))
+                    if alert_port is not None else None)
+    return (CachedWeatherPort(primary, settings["refresh_minutes"]), cached_alert)
 
 
 class WeatherHostSettings:

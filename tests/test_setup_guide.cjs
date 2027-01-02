@@ -13,7 +13,8 @@ const flush = () => new Promise(resolve => setImmediate(resolve));
 const settle = async () => { for (let i = 0; i < 12; i += 1) await flush(); };
 
 function harness({status, responses = {}, targets = [], refreshedTargets = targets, accounts = [], personas = [],
-  bridgeResponses = {}, configEditorsAvailable = true, confirmResult = true, directoryError = null}) {
+  bridgeResponses = {}, configEditorsAvailable = true, confirmResult = true, directoryError = null,
+  stepInstance = null}) {
   const calls = [];
   const bridgeCalls = [];
   const editorCalls = [];
@@ -84,7 +85,8 @@ function harness({status, responses = {}, targets = [], refreshedTargets = targe
   }};
   const configEditors = configEditorsAvailable ? {create(kinds, rootProvider, views, endpoint) {
     editorCalls.push({kinds: [...kinds], host: rootProvider(), views, endpoint});
-    return {restore() {}, paint() {}, read() {}, stop() { editorStops.push([...kinds]); }};
+    return {restore() {}, paint() {}, read() {}, stop() { editorStops.push([...kinds]); },
+      state: {instances: stepInstance ? [stepInstance] : []}};
   }} : null;
   const sandbox = {window: {CompanionProduct: product, CompanionConfigEditors: configEditors,
     navigate: (...args) => navigation.push(args),
@@ -99,6 +101,7 @@ function harness({status, responses = {}, targets = [], refreshedTargets = targe
     isDirty: () => false, isBusy: () => modelBusy};
   vm.runInNewContext(fs.readFileSync(path.join(path.dirname(sourcePath), 'migration-config-review.js'), 'utf8'), sandbox);
   vm.runInNewContext(fs.readFileSync(path.join(path.dirname(sourcePath), 'migration-config-table.js'), 'utf8'), sandbox);
+  vm.runInNewContext(fs.readFileSync(path.join(path.dirname(sourcePath), 'legacy-migration-wizard.js'), 'utf8'), sandbox);
   vm.runInNewContext(source, sandbox);
   return {
     calls,
@@ -107,6 +110,7 @@ function harness({status, responses = {}, targets = [], refreshedTargets = targe
     prompts,
     get html() { return html; },
     mount: options => sandbox.window.CompanionSetup.mount(node, options),
+    refresh: () => sandbox.window.CompanionSetup.refresh(),
     mountMigration: () => sandbox.window.CompanionSetup.mountMigration(node),
     promptUpgradeAtStartup: callback => sandbox.window.CompanionSetup.promptUpgradeAtStartup(callback),
     continueUpgrade: upgrade => sandbox.window.CompanionSetup.continueUpgrade(upgrade),
@@ -611,6 +615,18 @@ test('first-run stages follow the old guide layout with grouped steps, time hint
   assert.match(page.html, /选择插件通用模型/);
 });
 
+test('the ready guide flags confirmed empty profiles and leaves unread profiles alone', async () => {
+  const page = harness({status: {...readyStatus(), profile_summary: {
+    role_profile_saved: false, relationship_profile_saved: null,
+  }}});
+  page.mount();
+  await settle();
+
+  assert.match(page.html, /首次设置已完成/);
+  assert.match(page.html, /角色档案为空/);
+  assert.doesNotMatch(page.html, /关系档案为空/);
+});
+
 test('confirming the core window advances to model without preparing early', async () => {
   const page = harness({status: {step: 'binding', mode: {accounts: 'single', personas: 'single'},
     mode_requires_reload: false, binding: {pending: true, account_id: '100', participant_id: '200'},
@@ -624,6 +640,27 @@ test('confirming the core window advances to model without preparing early', asy
 
   assert.ok(page.calls.some(item => item.method === 'POST' && item.route === 'setup/binding/confirm'));
   assert.ok(!page.calls.some(item => item.route === 'setup/prepare'));
+});
+
+test('invalid setup progress exposes a confirmed backup and reset action', async () => {
+  const invalid = Object.assign(new Error('setup_progress_invalid_json'), {code: 'setup_progress_invalid_json'});
+  const restored = {step: 'binding', binding_confirmed: false, ready: false};
+  const page = harness({status: restored, responses: {
+    'GET setup/status': [invalid, restored],
+    'POST setup/progress/reset': {reset: true, backup: 'progress.invalid-fixture.json'},
+  }});
+  page.mount();
+  await settle();
+  assert.match(page.html, /setup\/progress\.json 的 JSON 格式有误/);
+  assert.match(page.html, /备份并重置引导进度/);
+
+  page.click('reset-progress');
+  await settle();
+  assert.match(page.prompts.at(-1).message, /备份到插件的 setup 目录/);
+  assert.equal(page.calls.find(item => item.route === 'setup/progress/reset').body.confirm, true);
+  assert.match(page.html, /原文件已备份到 setup\/progress\.invalid-fixture\.json/);
+  assert.doesNotMatch(page.html, /备份并重置引导进度/);
+  page.unmount();
 });
 
 test('fixed profile binding conflicts remain visible after plugin reload', async () => {
@@ -703,6 +740,58 @@ test('setup uses loaded providers directly for task routing', async () => {
     changes: {provider: 'secondary-model', fallback: ''}, reset: []});
   assert.ok(!page.calls.some(item => item.route === 'setup/prepare'));
   assert.match(page.html, /世界知识/);
+});
+
+test('offline profile shows saved data read-only until the bound Bot reconnects', async () => {
+  const status = {step: 'relationships', prepared: true, binding_confirmed: true, completed: ['relationships']};
+  const card = {settings: {default_nickname: '阿晴<姐姐>', interaction: '提醒休息'}};
+  const page = harness({status, responses: {'GET setup/profile': [
+    {read_only: true, offline_reason: 'host_account_offline', relationship_profile: card},
+    {relationship_profile: {...card, edit_token: 'a'.repeat(64)}},
+  ]}});
+  page.mount();
+  await settle();
+  assert.match(page.html, /历史进度 · 已标记完成/);
+  assert.match(page.html, /本地档案只读/);
+  assert.match(page.html, /Bot 账号离线/);
+  assert.match(page.html, /阿晴&lt;姐姐&gt;/);
+  assert.match(page.html, /提醒休息/);
+  assert.match(page.html, /data-setup-action="refresh"[^>]*>重新读取/);
+  assert.match(page.html, /data-setup-action="generate-profile" disabled/);
+  assert.match(page.html, /data-setup-action="complete-step" disabled/);
+  assert.doesNotMatch(page.html, /正在读取档案|host_account_offline/);
+  await page.refresh();
+  assert.doesNotMatch(page.html, /本地档案只读|历史进度|data-setup-action="generate-profile" disabled/);
+  assert.match(page.html, /从人格生成熟人卡/);
+  assert.ok(page.calls.every(call => call.method === 'GET' && call.options?.bypassCache));
+});
+
+test('offline profile counts only saved role fields and ignores default controls', async () => {
+  const status = {step: 'knowledge', prepared: true, binding_confirmed: true};
+  const role = {settings: {name: '小伴', worldview_adaptation: 'default-mode', expression_private_source_mode: 'owner'},
+    provenance: {name: {layer: 'role'}, worldview_adaptation: {layer: null}}};
+  const page = harness({status, responses: {'GET setup/profile': {
+    read_only: true, offline_reason: 'host_account_offline', role_profile: role,
+  }}});
+  page.mount();
+  await settle();
+  assert.match(page.html, /已保存 1 项/);
+  assert.match(page.html, /小伴/);
+  assert.doesNotMatch(page.html, /default-mode|expression_private_source_mode/);
+});
+
+test('offline profile without a local card explains how to reconnect and retry', async () => {
+  const status = {step: 'relationships', prepared: true, binding_confirmed: true, completed: ['relationships']};
+  const error = Object.assign(new Error('读取没有完成'), {code: 'host_platform_unavailable'});
+  const page = harness({status, responses: {'GET setup/profile': error}});
+  page.mount();
+  await settle();
+  assert.match(page.html, /历史进度 · 已标记完成/);
+  assert.match(page.html, /平台实例不可用/);
+  assert.match(page.html, /账号与会话/);
+  assert.match(page.html, /data-setup-action="refresh"[^>]*>重新读取/);
+  assert.match(page.html, /暂时跳过/);
+  assert.doesNotMatch(page.html, /正在读取档案|host_platform_unavailable|本地档案只读/);
 });
 
 test('persona drafting and acquaintance-card saving stay inside the setup guide', async () => {
@@ -1252,7 +1341,28 @@ test('the guide carries the proactive, schedule and group steps with their edito
     assert.match(page.html, /data-setup-action="complete-step"/, step);
     assert.match(page.html, /data-setup-action="skip-step"/, step);
     assert.deepEqual(page.editorCalls.at(-1).kinds, kinds, step);
+    assert.equal(page.editorCalls.at(-1).endpoint, '/astrbot_plugin_private_companion/setup/config', step);
   }
+});
+
+test('completing a settings step keeps the editor and saves its draft first', async () => {
+  let dirty = true;
+  const instance = {dirty: () => dirty, state: {status: {}}, async saveBeforeLeave() {
+    dirty = false;
+    return true;
+  }};
+  const page = harness({status: {step: 'proactive', prepared: true, ready: false}, stepInstance: instance,
+    responses: {'POST setup/complete': () => { assert.equal(dirty, false); return {}; }}});
+  page.mount();
+  await settle();
+  page.click('refresh');
+  await settle();
+  assert.equal(page.editorCalls.length, 1);
+  assert.equal(dirty, true);
+  page.click('complete-step');
+  await settle();
+  assert.equal(page.calls.filter(call => call.route === 'setup/complete').length, 1);
+  assert.equal(dirty, false);
 });
 
 test('quick setup edits common V2 settings in place without leaving the start page', async () => {
@@ -2422,4 +2532,150 @@ test('a persona preview cannot attach its plan to an edited destination', async 
   await settle();
   assert.doesNotMatch(page.html, /data-setup-legacy-batch-option="expressions"/);
   assert.doesNotMatch(page.html, /data-setup-legacy-action="legacy-data-batch-apply"/);
+});
+
+const plain = value => JSON.parse(JSON.stringify(value));
+const draftResponse = body => ({target: body.target,
+  draft: {fields: {name: '航海者', key_lore: '熟悉潮汐和星图'}, notes: ['请核对推断']},
+  source: {name: '当前人格', source_preview: '以海图辨认方向'}, knowledge: [],
+  limits: {name: 200, key_lore: 2000}});
+
+const routes = page => page.calls.filter(call => call.method === 'POST' && call.route.startsWith('setup/'))
+  .map(call => call.route);
+
+test('reconfirming the knowledge step saves the edited role draft before recording completion', async () => {
+  const role = {edit_token: 'b'.repeat(64), settings: {name: '', key_lore: ''},
+    provenance: {name: {layer: 'role'}, key_lore: {layer: 'role'}}};
+  const status = {step: 'knowledge', prepared: true, ready: false, binding_confirmed: true,
+    completed: ['knowledge'], skipped: []};
+  const page = harness({status, responses: {
+    'GET setup/profile': () => ({role_profile: role, relationship_profile: {edit_token: 'c'.repeat(64), settings: {}}}),
+    'POST setup/profile/save': {saved: true},
+    'POST setup/complete': {completed: ['knowledge'], skipped: [], step: 'knowledge', prepared: true},
+  }, bridgeResponses: {'setup/profile-draft': draftResponse}});
+  page.mount();
+  await settle();
+  assert.match(page.html, /重新确认完成/);
+  page.click('generate-profile');
+  await settle();
+  page.change('', '海图学者', {profileField: 'name'});
+  page.click('complete-step');
+  await settle();
+
+  const writes = routes(page);
+  assert.ok(writes.includes('setup/profile/save'), 'edited draft must be written before completion');
+  const saveIndex = page.calls.findIndex(call => call.method === 'POST' && call.route === 'setup/profile/save');
+  const completeIndex = page.calls.findIndex(call => call.method === 'POST' && call.route === 'setup/complete');
+  assert.ok(saveIndex >= 0 && completeIndex > saveIndex, 'profile save must precede setup/complete');
+  const saved = page.calls[saveIndex];
+  assert.equal(saved.body.target, 'role_profile');
+  assert.equal(saved.body.edit_token, 'b'.repeat(64));
+  assert.ok(typeof saved.body.operation_key === 'string' && saved.body.operation_key.length > 0);
+  assert.deepEqual(plain(saved.body.changes), {name: '海图学者', key_lore: '熟悉潮汐和星图'});
+  const complete = page.calls[completeIndex];
+  assert.deepEqual(plain(complete.body), {step: 'knowledge', skipped: false});
+  assert.equal(page.calls.filter(call => call.route === 'setup/profile/save').length, 1);
+  assert.equal(page.calls.filter(call => call.route === 'setup/complete').length, 1);
+  assert.match(page.html, /已保存 2 项角色设定/);
+});
+
+test('completing the knowledge step without editing the draft does not write the profile again', async () => {
+  const role = {edit_token: 'b'.repeat(64), settings: {name: '航海者', key_lore: '熟悉潮汐和星图'},
+    provenance: {name: {layer: 'role'}, key_lore: {layer: 'role'}}};
+  const status = {step: 'knowledge', prepared: true, ready: false, binding_confirmed: true,
+    completed: [], skipped: []};
+  const page = harness({status, responses: {
+    'GET setup/profile': () => ({role_profile: role, relationship_profile: {edit_token: 'c'.repeat(64), settings: {}}}),
+    'POST setup/profile/save': {saved: true},
+    'POST setup/complete': {completed: ['knowledge'], skipped: [], step: 'knowledge', prepared: true},
+  }, bridgeResponses: {'setup/profile-draft': draftResponse}});
+  page.mount();
+  await settle();
+  assert.match(page.html, /已完成这部分/);
+  page.click('generate-profile');
+  await settle();
+  page.click('complete-step');
+  await settle();
+
+  assert.deepEqual(routes(page), ['setup/complete']);
+});
+
+test('reconfirming the relationships step saves the edited acquaintance card first', async () => {
+  const card = {edit_token: 'd'.repeat(64), settings: {default_nickname: '', interaction: ''},
+    provenance: {default_nickname: {layer: 'window'}, interaction: {layer: 'window'}}};
+  const status = {step: 'relationships', prepared: true, ready: false, binding_confirmed: true,
+    completed: ['relationships'], skipped: []};
+  const page = harness({status, responses: {
+    'GET setup/profile': () => ({relationship_profile: card, role_profile: {edit_token: 'b'.repeat(64), settings: {}}}),
+    'POST setup/profile/save': {saved: true},
+    'POST setup/complete': {completed: ['relationships'], skipped: [], step: 'relationships', prepared: true},
+  }, bridgeResponses: {'setup/profile-draft': body => ({target: body.target,
+    draft: {fields: {default_nickname: '阿晴', interaction: '提醒休息'}, notes: []},
+    source: {name: '当前人格'}, knowledge: [], limits: {default_nickname: 100, interaction: 2000}})}});
+  page.mount();
+  await settle();
+  assert.match(page.html, /重新确认完成/);
+  page.click('generate-profile');
+  await settle();
+  page.change('', '小晴', {profileField: 'default_nickname'});
+  page.click('complete-step');
+  await settle();
+
+  const saveIndex = page.calls.findIndex(call => call.method === 'POST' && call.route === 'setup/profile/save');
+  const completeIndex = page.calls.findIndex(call => call.method === 'POST' && call.route === 'setup/complete');
+  assert.ok(saveIndex >= 0 && completeIndex > saveIndex, 'acquaintance card save must precede setup/complete');
+  const saved = page.calls[saveIndex];
+  assert.equal(saved.body.target, 'relationship_profile');
+  assert.equal(saved.body.edit_token, 'd'.repeat(64));
+  assert.deepEqual(plain(saved.body.changes), {default_nickname: '小晴', interaction: '提醒休息'});
+  assert.deepEqual(plain(page.calls[completeIndex].body), {step: 'relationships', skipped: false});
+});
+
+test('a failed draft save keeps the step open and does not record completion', async () => {
+  const role = {edit_token: 'b'.repeat(64), settings: {name: '', key_lore: ''},
+    provenance: {name: {layer: 'role'}, key_lore: {layer: 'role'}}};
+  const status = {step: 'knowledge', prepared: true, ready: false, binding_confirmed: true,
+    completed: ['knowledge'], skipped: []};
+  const page = harness({status, responses: {
+    'GET setup/profile': () => ({role_profile: role, relationship_profile: {edit_token: 'c'.repeat(64), settings: {}}}),
+    'POST setup/profile/save': new Error('保存通道暂时不可用，请稍后重试。'),
+    'POST setup/complete': {completed: ['knowledge'], skipped: [], step: 'knowledge', prepared: true},
+  }, bridgeResponses: {'setup/profile-draft': draftResponse}});
+  page.mount();
+  await settle();
+  page.click('generate-profile');
+  await settle();
+  page.change('', '海图学者', {profileField: 'name'});
+  page.click('complete-step');
+  await settle();
+
+  assert.equal(page.calls.some(call => call.route === 'setup/complete'), false,
+    'completion must not be recorded when the edited draft could not be saved');
+  assert.equal(page.calls.filter(call => call.route === 'setup/profile/save').length, 1);
+  assert.match(page.html, /保存通道暂时不可用/);
+  assert.match(page.html, /重新确认完成/);
+});
+
+test('editing an already-saved field without overwrite prompts instead of silently dropping it', async () => {
+  const role = {edit_token: 'b'.repeat(64), settings: {name: '旧名', key_lore: ''},
+    provenance: {name: {layer: 'role'}, key_lore: {layer: 'role'}}};
+  const status = {step: 'knowledge', prepared: true, ready: false, binding_confirmed: true,
+    completed: ['knowledge'], skipped: []};
+  const page = harness({status, responses: {
+    'GET setup/profile': () => ({role_profile: role, relationship_profile: {edit_token: 'c'.repeat(64), settings: {}}}),
+    'POST setup/profile/save': {saved: true},
+    'POST setup/complete': {completed: ['knowledge'], skipped: [], step: 'knowledge', prepared: true},
+  }, bridgeResponses: {'setup/profile-draft': draftResponse}});
+  page.mount();
+  await settle();
+  page.click('generate-profile');
+  await settle();
+  page.change('', '海图学者', {profileField: 'name'});
+  page.click('complete-step');
+  await settle();
+
+  assert.equal(page.calls.some(call => call.route === 'setup/profile/save'), false);
+  assert.equal(page.calls.some(call => call.route === 'setup/complete'), false,
+    'completion must not be recorded while the edited field is still unsaved');
+  assert.match(page.html, /打开“覆盖已有字段”后再保存/);
 });

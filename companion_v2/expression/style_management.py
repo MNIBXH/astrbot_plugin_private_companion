@@ -30,6 +30,7 @@ from . import feedback as style_feedback
 from . import style_rotation
 from . import rule_details
 from . import rule_support
+from . import style_eviction
 from .configuration import read_settings
 from .learning import (
     DIMENSIONS,
@@ -40,7 +41,7 @@ from .learning import (
 )
 from .sharing import MAX_IMPORT_SIGNALS, build_pack, normalize_pack
 from .style_evidence import evidence_snapshot
-from .window_scope import active_rule_count, row_usable, rule_reason, rule_scope_counts
+from .window_scope import active_rule_count, handles_allowed, row_usable, rule_reason, rule_scope_counts
 
 
 SHARE_PACK_SOURCE = "shared_pack"
@@ -161,11 +162,13 @@ class ExpressionStyleManagement:
         from .rule_management import revise
         return revise(self, **arguments)
 
-    @staticmethod
-    def _token(operator, context, row, policy_revision):
+    def _token(self, operator, context, row, policy_revision, *, pins=None):
+        pin = (pins.get(row["signal_id"]) if pins is not None
+               else style_eviction.read_pin(self.runtime, row["signal_id"]))
         return digest(["expression-style-decision.v2", operator.subject, operator.binding_id,
             operator.binding_revision, context.key, row["signal_id"], row["run_id"],
-            row["state"], row["decision_key"], row["decided_at"], policy_revision])
+            row["state"], row["decision_key"], row["decided_at"], policy_revision,
+            (pin or {}).get("operation_key")])
 
     def _family(self, context):
         """Current window plus the earlier windows of the same owner.
@@ -266,9 +269,15 @@ class ExpressionStyleManagement:
         _, window, handles = self._run(row, owner, context)
         snapshot = evidence_snapshot(window, handles)
         if snapshot is not None:
-            if (window.get("source_kind") == "conversation_input"
-                    and not self.samples.reviews.allows_handles(context, handles)):
-                raise TaskError("expression_sample_changed", "sample approval was revoked")
+            if window.get("source_kind") == "conversation_input":
+                sample_context = None
+                if window.get("context_key"):
+                    try:
+                        sample_context = self._evidence_context(window, context)
+                    except TaskError:
+                        sample_context = None
+                if not handles_allowed(self.samples, context, handles, source=sample_context):
+                    raise TaskError("expression_sample_changed", "sample approval was revoked")
             return list(snapshot)
         opened_at, closed_at = self._window(window, at)
         if window.get("source_kind") == SHARE_PACK_SOURCE:
@@ -276,10 +285,11 @@ class ExpressionStyleManagement:
         if window.get("source_kind") == "legacy_expression":
             from .legacy_import import evidence
             return evidence(window, handles)
-        if window.get("source_kind") == "conversation_input" and not self.samples.reviews.allows_handles(context, handles):
-            raise TaskError("expression_sample_changed", "sample approval was revoked")
         try:
             sample_context = self._evidence_context(window, context)
+            if (window.get("source_kind") == "conversation_input"
+                    and not handles_allowed(self.samples, context, handles, source=sample_context)):
+                raise TaskError("expression_sample_changed", "sample approval was revoked")
             # The rule's own evidence is durable: a later /reset dates it but
             # never revokes it, so adopting, restoring or editing still works.
             return self.samples.describe_handles(handles, opened_at, closed_at, sample_context, at,
@@ -407,6 +417,13 @@ class ExpressionStyleManagement:
         # lock, so the page cost grew with the number of rules instead of the page.
         runs = self._page_runs(page_rows, owner_key)
         forms = forms_all
+        page_signal_ids = [row["signal_id"] for row in page_rows]
+        pins = style_eviction.pin_records(self.runtime, page_signal_ids)
+        retire_reasons = (
+            style_eviction.read_retire_reasons_many(self.runtime, page_signal_ids)
+            if state == "retired"
+            else {}
+        )
         for row in page_rows:
             unavailable, evidence = None, []
             applicability = None
@@ -449,7 +466,7 @@ class ExpressionStyleManagement:
                         # sample approval are the same preconditions
                         # injection applies.
                         unavailable = rule_reason(context, row["scope_key"], window, handles,
-                                                  samples=self.samples, at=at)
+                                                  samples=self.samples, at=at, family_keys=keys)
                         injectable = unavailable is None and row["state"] in ("pending", "adopted")
                         if unavailable is None and snapshot is not None:
                             # The run owns a bounded excerpt of the evidence it
@@ -481,19 +498,21 @@ class ExpressionStyleManagement:
                                     extra_window, extra_handles = extra["window"], extra["handles"]
                                     extra_start, extra_end = self._window(extra_window, at)
                                     extra_context = self._evidence_context(extra_window, context)
-                                    if self.samples.reviews.allows_handles(extra_context, extra_handles):
+                                    if handles_allowed(self.samples, context, extra_handles, source=extra_context):
                                         evidence.extend(describe_once(extra_handles,
                                             extra_start, extra_end, extra_context,
                                             "conversation_input"))
                                 except (TaskError, KeyError, TypeError, ValueError):
                                     continue
+            pinned = pins.get(row["signal_id"], {}).get("pinned") is True
+            can_pin = state == "adopted" and (pinned or unavailable is None)
             if state == "pending":
                 actions = ["reject"] if unavailable is not None else ["adopt", "reject"]
             elif state == "adopted":
                 # A rule can always be paused, even if the source has
                 # since become unavailable. The pause itself does not
                 # depend on re-reading the old evidence.
-                actions = ["retire"]
+                actions = ["retire", "unpin" if pinned else "pin"] if can_pin else ["retire"]
             elif state == "retired":
                 actions = [] if unavailable is not None else ["restore"]
             else:
@@ -509,6 +528,14 @@ class ExpressionStyleManagement:
             # cited text. A damaged stored record still hides the body,
             # because nothing verifiable is left to show.
             visible = unavailable is None or not damaged
+            retire_meta = retire_reasons.get(row["signal_id"]) or {}
+            auto_retired = bool(
+                row["state"] == "retired"
+                and (row["decided_by"] == style_eviction.AUTO_EVICT_ACTOR or retire_meta.get("reason"))
+            )
+            retire_reason = retire_meta.get("reason") or (
+                "capacity_auto_evict" if row["state"] == "retired" and row["decided_by"] == style_eviction.AUTO_EVICT_ACTOR else None
+            )
             items.append({"signal_id": row["signal_id"], "run_id": row["run_id"],
                 "dimension": row["dimension"], "source_kind": source_kind,
                 "applicability": applicability,
@@ -524,6 +551,8 @@ class ExpressionStyleManagement:
                 "evidence_snapshot": bool(snapshot),
                 "evidence_reset_at": reset_at if unavailable is None else None,
                 "confidence": row["confidence"], "state": row["state"],
+                "pinned": pinned, "can_pin": can_pin,
+                "auto_retired": auto_retired, "retire_reason": retire_reason,
                 "created_at": row["created_at"], "decided_at": row["decided_at"],
                 "injections": injections,
                 "last_injected_at": last.isoformat() if last is not None else None,
@@ -538,7 +567,7 @@ class ExpressionStyleManagement:
                 # original evidence, so they stay closed while it cannot be
                 # read; retiring never needed it.
                 "can_revise": unavailable is None,
-                "view_token": self._token(operator, context, row, policy_revision)})
+                "view_token": self._token(operator, context, row, policy_revision, pins=pins)})
         current_owner, current_revision = self._authorize(operator, context, self.management.ledger.now())
         if current_owner != owner or current_revision != policy_revision:
             raise TaskError("expression_view_stale", "the rule view changed while it was being read")
@@ -614,7 +643,7 @@ class ExpressionStyleManagement:
             rot_injections, last_injected = usage_map.get(row["signal_id"], (0, None))
             legacy_use = rule_details.legacy_counts(detail).get("use_count", 0)
             total_injections = rot_injections + legacy_use
-            injectable = (row_usable(context, row, samples=self.samples, at=at)
+            injectable = (row_usable(context, row, samples=self.samples, at=at, family_keys=keys)
                           if state in ("adopted", "pending") else False)
             entries_by_state[state].append({
                 "row": row,
@@ -845,7 +874,7 @@ class ExpressionStyleManagement:
                 try:
                     _, window, handles = self._run(row, owner, context)
                     if rule_reason(context, row["scope_key"], window, handles,
-                                   samples=self.samples, at=at) is None:
+                                   samples=self.samples, at=at, family_keys=keys) is None:
                         continue
                 except TaskError:
                     pass
@@ -862,8 +891,8 @@ class ExpressionStyleManagement:
 
     @outcome
     def command(self, *, operator, context, signal_id, action, view_token, operation_key):
-        if action not in ("adopt", "reject", "retire", "restore", "reconsider"):
-            raise TaskError("expression_command_invalid", "select adopt, reject, retire or restore")
+        if action not in ("adopt", "reject", "retire", "restore", "reconsider", "pin", "unpin"):
+            raise TaskError("expression_command_invalid", "select adopt, reject, retire, restore, pin or unpin")
         self.management._validate_operation_key(operation_key)
         at = self.management.ledger.now()
         with self.runtime.transaction() as connection:
@@ -871,6 +900,30 @@ class ExpressionStyleManagement:
             keys = self._family(context)
             row = self._row(signal_id, owner, context, keys=keys)
             decision_key = digest([operator.subject, context.key, operation_key, signal_id, action])
+            if action in ("pin", "unpin"):
+                if row["state"] != "adopted":
+                    raise TaskError("expression_command_invalid", "only adopted style rules can be pinned or unpinned")
+                desired_pin = action == "pin"
+                existing_pin = style_eviction.read_pin(self.runtime, signal_id, connection=connection)
+                if (existing_pin is not None
+                        and existing_pin.get("operation_key") == decision_key
+                        and existing_pin.get("pinned") is desired_pin):
+                    return {"signal_id": signal_id, "state": "adopted", "pinned": desired_pin, "replayed": True}
+                if type(view_token) is not str or view_token != self._token(operator, context, row, policy_revision):
+                    raise TaskError("expression_view_stale", "refresh the style signal before deciding")
+                if desired_pin:
+                    self._basis(row, owner, context, at)
+                style_eviction.set_pin(
+                    self.runtime,
+                    signal_id,
+                    pinned=desired_pin,
+                    at=at,
+                    actor=operator.subject.subject_id,
+                    operation_key=decision_key,
+                    connection=connection,
+                )
+                self.app.notify()
+                return {"signal_id": signal_id, "state": "adopted", "pinned": desired_pin, "replayed": False}
             if row["decision_key"] == decision_key and row["state"] == self._target(action):
                 return {"signal_id": signal_id, "state": row["state"], "replayed": True}
             if type(view_token) is not str or view_token != self._token(operator, context, row, policy_revision):
@@ -905,6 +958,10 @@ class ExpressionStyleManagement:
                  signal_id, digest(owner), row["scope_key"], row["state"]))
             if changed.rowcount != 1:
                 raise TaskError("expression_decided", "style signal changed during decision")
+            if action == "retire":
+                style_eviction.clear_pin(self.runtime, signal_id, connection=connection)
+            elif action == "restore":
+                style_eviction.clear_retire_reason(self.runtime, signal_id, connection=connection)
             self.app.notify()
             return {"signal_id": signal_id, "state": self._target(action), "replayed": False}
 
@@ -927,7 +984,7 @@ class ExpressionStyleManagement:
             FROM expression_style_signals s JOIN expression_style_runs r ON r.run_id = s.run_id
             WHERE s.owner_key = ? AND s.scope_key IN ({placeholders})
               AND s.state IN ('pending', 'adopted')""", (owner_key, *keys))
-            if row_usable(context, row, samples=self.samples, at=at)]
+            if row_usable(context, row, samples=self.samples, at=at, family_keys=keys)]
         existing, known_forms = set(), set()
         for row in rows:
             applicability = normalize_applicability(json.loads(row["applicability_json"]))

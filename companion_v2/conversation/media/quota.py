@@ -105,6 +105,44 @@ class ImageQuotaGate:
                 budget["count"] -= 1
                 connection.execute("UPDATE runtime_metadata SET value=? WHERE key=?", (json.dumps(budget), key))
 
+    def _extension_image_budget(self, context, scope, at):
+        key = "extension-images:" + digest([
+            scope,
+            context.scope.installation_id,
+            context.scope.bot_id,
+            context.role_binding.role.subject_id,
+            context.actor.subject.subject_id,
+        ])
+        day = stamp(self._day_start(at, context))
+        row = self.runtime.read_one("SELECT value FROM runtime_metadata WHERE key=?", (key,))
+        budget = json.loads(row["value"]) if row is not None else {}
+        count = int(budget["count"]) if budget.get("day") == day else 0
+        return key, day, count
+
+    def reserve_extension_image(self, context, at):
+        """Atomically enforce daily per-scope quota and reserve one slot for a CEP image request."""
+        scope = self._classify_context(context)
+        with self.runtime.transaction() as connection:
+            self._admit(context, scope, at)
+            key, day, count = self._extension_image_budget(context, scope, at)
+            connection.execute(
+                "INSERT OR REPLACE INTO runtime_metadata(key, value) VALUES (?, ?)",
+                (key, json.dumps({"day": day, "count": count + 1})),
+            )
+        return key, day
+
+    def release_extension_image(self, reservation):
+        """Release a reserved CEP image slot when dispatch is confirmed not to have succeeded."""
+        if not reservation:
+            return
+        key, day = reservation
+        with self.runtime.transaction() as connection:
+            row = connection.execute("SELECT value FROM runtime_metadata WHERE key=?", (key,)).fetchone()
+            budget = json.loads(row["value"]) if row is not None else {}
+            if budget.get("day") == day and int(budget.get("count", 0)) > 0:
+                budget["count"] = int(budget["count"]) - 1
+                connection.execute("UPDATE runtime_metadata SET value=? WHERE key=?", (json.dumps(budget), key))
+
     def _admit(self, context, scope, at):
         from .output_settings import effective_settings, image_request_denial
         settings = effective_settings(self.runtime, context)
@@ -197,23 +235,27 @@ class ImageQuotaGate:
             AND json_extract(n.value, '$.action') IN ('image.generate', 'image.edit', 'image.mask_edit')
             AND json_extract(n.value, '$.state') = 'succeeded'
             AND p.created_at >= ? AND {' AND '.join(predicates)}""", (len(PREFIX), PREFIX, *parameters))
-        return row[0] + native[0]
+        return row[0] + native[0] + self._extension_image_budget(context, scope, at)[2]
 
     def _day_start(self, at, context=None):
-        """The local day boundary, resolved the same way the role's calendar is.
+        """The local day boundary, resolved through the authoritative conversation timezone policy."""
+        from companion_v2.role_work.life.timezone_policy import effective_conversation_timezone
 
-        Counting from a different zone than the calendar the role reasons with made
-        the quota reset at a different midnight than the role's own day. The
-        perception setting is the operator-visible one, so it wins; the
-        conversation timezone stays as the fallback.
-        """
         zone = None
         if context is not None:
+            raw_tz = None
             try:
                 snapshot = PerceptionConfigurationOwner(self.runtime).read(
                     perception_target_for(context), PERCEPTION_TIMEZONE_FIELDS)
                 candidate = snapshot.fields.get(PERCEPTION_TIMEZONE_FIELD)
-                zone = ZoneInfo(candidate.value) if candidate is not None and candidate.value else None
+                raw_tz = candidate.value if candidate is not None and candidate.value else None
+            except (ValueError, KeyError, TaskError):
+                raw_tz = None
+            try:
+                effective_tz = effective_conversation_timezone(
+                    self.runtime, raw_tz, context=context, fallback=self.timezone_name,
+                )
+                zone = ZoneInfo(effective_tz) if effective_tz else None
             except (ZoneInfoNotFoundError, ValueError, KeyError, TaskError):
                 zone = None
         if zone is None:

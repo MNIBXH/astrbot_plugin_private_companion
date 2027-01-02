@@ -419,13 +419,12 @@ test("tuning page renders 5 profiles, sparse overrides, switch prompt, clamp not
   assert.equal(saveCall[2].profile, "compat");
   assert.equal(JSON.stringify(saveCall[2].overrides), "{}");
 
-  // Lite page toggle saves cleanly
+  // Client-side 3D cottage render toggle works immediately without any backend POST or plugin reload
+  const postCountBefore = calls.filter(c => c[0] === "POST").length;
   handlers.click({target: fakeButton({"data-tuning-lite-toggle": ""})});
-  await new Promise(resolve => setTimeout(resolve, 10));
-  const liteCall = calls.find(c => c[0] === "POST" && c[2].action === "lite_page");
-  assert.ok(liteCall);
-  assert.equal(liteCall[2].lite_page_enabled, true);
-  assert.match(root.innerHTML, /请重载插件后生效/);
+  assert.equal(calls.filter(c => c[0] === "POST").length, postCountBefore);
+  assert.match(root.innerHTML, /关闭 3D 小屋场景渲染（仅保留轻量文字入口）/);
+  assert.match(root.innerHTML, /无需重载插件/);
 });
 
 test("global search engine indexes DB compaction, 5-tier profiles, and tuning fields", () => {
@@ -735,15 +734,15 @@ test("mobile responsive CSS covers scrollable data nav, full-width tuning range 
     /@media\s*\(\s*max-width:\s*560px\s*\)\s*\{[\s\S]*?\.data-page-nav\s+a\s*\{[^}]*flex:\s*0\s+0\s+auto[^}]*white-space:\s*nowrap/
   );
 
-  // 2. tuning-page.css: <=520px container & <=560px media full-width .tuning-range + min-height >= 32px + wrappable shortcut head
+  // 2. tuning-page.css: <=520px container & <=560px media full-width .tuning-range + >=44px touch targets + wrappable shortcut head
   assert.match(tuningCss, /\.tuning-shortcut-head\s*\{[^}]*flex-wrap:\s*wrap/);
   assert.match(
     tuningCss,
-    /@container\s+tuning-dashboard\s*\(\s*max-width:\s*520px\s*\)\s*\{[\s\S]*?\.tuning-range\s*\{[^}]*flex:\s*1\s+0\s+100%[^}]*min-height:\s*32px/
+    /@container\s+tuning-dashboard\s*\(\s*max-width:\s*520px\s*\)\s*\{[\s\S]*?\.tuning-range\s*\{[^}]*flex:\s*1\s+0\s+100%[^}]*min-height:\s*44px/
   );
   assert.match(
     tuningCss,
-    /@media\s*\(\s*max-width:\s*560px\s*\)\s*\{[\s\S]*?\.tuning-range\s*\{[^}]*flex:\s*1\s+0\s+100%[^}]*min-height:\s*32px/
+    /@media\s*\(\s*max-width:\s*560px\s*\)\s*\{[\s\S]*?\.tuning-range\s*\{[^}]*flex:\s*1\s+0\s+100%[^}]*min-height:\s*44px/
   );
 
   // 3. storage-page.css: 2x2 KPI grid kept through 360-430px (only <=340px single-col), hint min-width:0, wrappable compaction buttons

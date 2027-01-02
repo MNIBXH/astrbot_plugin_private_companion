@@ -89,6 +89,61 @@ class FakeSettings:
 
 
 class ProtocolTests(unittest.TestCase):
+    def test_diagnostic_json_keeps_structure_and_hides_escaped_values(self):
+        detail = {"qzonetoken": 'first"tail', "code": -3000, "nested": [
+            {"api_key": "sample-key", "g_tk": 12345, "token": "other-value"},
+            {"p_skey": 'prefix123"suffix123', "note": "登录失败", "message": "Bearer demo-value"},
+        ]}
+        safe = P.redact_secret_text(json.dumps(detail, ensure_ascii=False), limit=512)
+        parsed = json.loads(safe)
+        self.assertEqual(parsed["code"], -3000)
+        self.assertEqual(parsed["nested"][1]["note"], "登录失败")
+        for value in ("first", "tail", "sample-key", "12345", "other-value", "prefix123", "suffix123", "demo-value"):
+            self.assertNotIn(value, safe)
+
+    def test_long_json_diagnostic_keeps_the_error_code_and_valid_syntax(self):
+        payload = {"qzonetoken": "demo-key", "code": -3000, "message": "登录失败" * 100}
+        safe = P.redact_secret_text(json.dumps(payload))
+        self.assertLessEqual(len(safe), 160)
+        self.assertNotIn("demo-key", safe)
+        self.assertEqual(json.loads(safe)["code"], -3000)
+        self.assertTrue(json.loads(safe)["message"].startswith("登录失败"))
+
+    def test_quoted_qq_assignments_are_redacted_in_text_and_json_messages(self):
+        text = r"""登录失败 p_skey="demo \"tail" g_tk='quoted-value' uin="account"；请重试"""
+        for raw in (text, json.dumps({"message": text}, ensure_ascii=False)):
+            safe = P.redact_secret_text(raw)
+            for value in ("demo", "tail", "quoted-value", "account"):
+                self.assertNotIn(value, safe)
+            self.assertIn("请重试", safe)
+
+    def test_diagnostics_cover_the_cookie_names_and_pair_shape_accepted_on_input(self):
+        for key in (*P.COOKIE_KEY_HINTS, *P.FIELD_ALIASES):
+            with self.subTest(key=key):
+                self.assertNotIn("sample", P.redact_secret_text(f"{key}=sample"))
+                data = [{"name": key, "value": "sample", "note": "登录失败"}]
+                item = json.loads(P.redact_secret_text(json.dumps(data)))[0]
+                self.assertEqual(item["value"], "***")
+                self.assertEqual(item["note"], "登录失败")
+
+    def test_escaped_diagnostic_messages_keep_a_readable_prefix_within_budget(self):
+        detail = {"code": -3000, "message": '请求失败 "路径\\地址"' * 40}
+        for data in (detail, [detail]):
+            safe = P.redact_secret_text(json.dumps(data), limit=80)
+            self.assertLessEqual(len(safe), 80)
+            parsed = json.loads(safe)
+            item = parsed[0] if isinstance(data, list) else parsed
+            self.assertEqual(item["code"], -3000)
+            self.assertTrue(item["message"].startswith("请求失败"))
+            self.assertTrue(item["message"].endswith("…"))
+
+    def test_diagnostics_redact_before_truncation(self):
+        value = "sk-" + "demo-" + "a" * 150
+        safe = P.redact_secret_text(f"api_key={value}", limit=24)
+        self.assertLessEqual(len(safe), 24)
+        self.assertNotIn("sk-demo-", safe)
+        self.assertIn("api_key=", safe)
+
     def test_cookie_shapes_and_signing(self):
         for raw in (COOKIE, {"cookies": COOKIE}, [{"name": "uin", "value": "o123456789"}, {"name": "p_skey", "value": "SECRET"}]):
             fields = P.parse_cookie_text(raw)
@@ -507,6 +562,7 @@ class ConfigurationTests(unittest.TestCase):
         self.assertFalse(values["like_enabled"])
         self.assertFalse(values["publish_enabled"])
         self.assertTrue(values["daily_limits_enabled"])
+        self.assertEqual(values["life_publish_active_hours"], "9-23")
         self.assertEqual(values["feed_recent_posts"], 10)
         self.patch({GROUP + ".enabled": True, GROUP + ".publish_enabled": True, GROUP + ".feed_recent_posts": 7},
                    key="qzone-config-1").unwrap()
@@ -514,6 +570,14 @@ class ConfigurationTests(unittest.TestCase):
         self.assertTrue(updated["enabled"])
         self.assertTrue(updated["publish_enabled"])
         self.assertEqual(updated["feed_recent_posts"], 7)
+
+    def test_active_hours_round_trip_and_reject_invalid_ranges(self):
+        name = GROUP + ".life_publish_active_hours"
+        self.patch({name: "22:30-02:15"}, key="qzone-publish-window").unwrap()
+        for index, invalid in enumerate(("", "9-9", "23-24:01", "25-26", "9:60-23")):
+            with self.subTest(invalid=invalid):
+                self.assertFalse(self.patch({name: invalid}, key=f"qzone-invalid-window-{index}").is_success)
+                self.assertEqual(self.settings.read(self.context, NOW)["life_publish_active_hours"], "22:30-02:15")
 
     def test_an_out_of_range_value_is_refused_before_it_is_stored(self):
         self.assertFalse(self.patch({GROUP + ".feed_recent_posts": 99}, key="qzone-config-2").is_success)

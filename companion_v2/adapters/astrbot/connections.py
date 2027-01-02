@@ -18,6 +18,7 @@ class NativeConnectionLease:
     generation: int
     platform: object
     client: object
+    transport: object = None
 
 
 @dataclass
@@ -37,11 +38,20 @@ class _Connection:
 
 def _identity(platform, account, name, client):
     """Use public account identifiers, never credentials, to permit rebinding."""
-    if name == "aiocqhttp":
-        return name, account.self_id
-    if name == "wechat_native":
+    norm_name = str(name or "").strip().casefold()
+    if norm_name == "aiocqhttp":
+        return norm_name, account.self_id
+    if norm_name == "webchat":
+        return norm_name, account.self_id
+    if norm_name == "wechat_native":
         value = getattr(getattr(platform, "native_config", None), "account_id", None)
-    elif name == "telegram":
+    elif norm_name == "discord":
+        from .discord_private import bot_id
+        try:
+            value = bot_id(client)
+        except ValueError:
+            return None
+    elif norm_name == "telegram":
         # The public bot ID is available before AstrBot initializes the client.
         token = getattr(client, "token", None)
         if not isinstance(token, str):
@@ -54,7 +64,11 @@ def _identity(platform, account, name, client):
             configuration = getattr(platform, "config", None)
             if isinstance(configuration, dict):
                 value = configuration.get("appid") or configuration.get("app_id")
-    return (name, str(value)) if value is not None and str(value) else None
+        if (value is None or not str(value)) and norm_name not in {
+            "qq_official", "qq_official_webhook", "lark", "weixin_oc", "douyin",
+        }:
+            return norm_name, account.self_id
+    return (norm_name, str(value)) if value is not None and str(value) else None
 
 
 def _transport(client, account_id):
@@ -118,7 +132,7 @@ class NativeAccountConnections:
         record.state, record.reason_code = state, reason
 
     def _refresh(self, record):
-        from .native import native_client_connected, supported_platform_name
+        from .native import native_client_connected, safe_platform_client, supported_platform_name
 
         account = record.account
         platform = self.context.get_platform_inst(account.platform_id)
@@ -132,14 +146,15 @@ class NativeAccountConnections:
         if not supported_platform_name(meta.name) or meta.id != account.platform_id:
             self._unavailable(record, "identity_changed", "host_platform_changed")
             return
-        client = platform.get_client()
-        identity = _identity(platform, account, meta.name, client)
+        meta_name = str(meta.name or "").strip().casefold()
+        client, _has_getter = safe_platform_client(platform)
+        identity = _identity(platform, account, meta_name, client)
         changed = record.platform is not None and (record.platform is not platform or record.client is not client)
-        if (record.platform_name and record.platform_name != meta.name
+        if (record.platform_name and record.platform_name != meta_name
                 or record.identity is not None and identity != record.identity):
             self._unavailable(record, "identity_changed", "host_account_changed")
             return
-        if changed and record.client is not None and record.identity is None:
+        if changed and record.client is not None and record.identity is None and meta_name != "discord":
             self._unavailable(record, "waiting", "host_account_identity_unavailable")
             return
         if record.identity is None:
@@ -153,7 +168,7 @@ class NativeAccountConnections:
         if replacement or record.state != state or record.reason_code != reason:
             self._advance(record)
         record.platform, record.client, record.transport = platform, client, transport
-        record.platform_name, record.state, record.reason_code = meta.name, state, reason
+        record.platform_name, record.state, record.reason_code = meta_name, state, reason
         if recovered:
             record.last_recovered_at = self.now().isoformat()
         self.platforms[account.platform_id] = platform, client
@@ -192,12 +207,23 @@ class NativeAccountConnections:
             if record.state != "online" and (connected or record.reason_code != "host_account_offline"):
                 raise TaskError(record.reason_code, "the configured account has no usable native connection")
             return NativeConnectionLease((record.account.platform_id, record.account.self_id),
-                                         record.generation, record.platform, record.client)
+                                         record.generation, record.platform, record.client, record.transport)
 
     def assert_current(self, lease, *, connected=True):
         with self._lock:
             current = self.acquire(lease.account_key, connected=connected)
+            transport_changed = hasattr(lease, "transport") and current.transport is not lease.transport
             if (current.generation != lease.generation or current.platform is not lease.platform
-                    or current.client is not lease.client):
+                    or current.client is not lease.client or transport_changed):
                 raise TaskError("host_connection_changed", "the account connection changed during this operation")
+            return current
+
+    def rebind_lease(self, lease, *, connected=True):
+        """Rebind a lease from a previous plugin instance only if the live underlying connection is identical."""
+        with self._lock:
+            current = self.acquire(lease.account_key, connected=connected)
+            transport_changed = hasattr(lease, "transport") and current.transport is not lease.transport
+            if (current.platform is not lease.platform or current.client is not lease.client
+                    or transport_changed):
+                raise TaskError("host_connection_changed", "the account connection changed across reload")
             return current
