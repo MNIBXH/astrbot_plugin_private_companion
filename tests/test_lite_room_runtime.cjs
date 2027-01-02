@@ -248,28 +248,72 @@ test('完整模式复用同一次引擎下载，切到轻量模式后迟到的�
   assert.equal(c.events.mounts, 1);
 });
 
-test('首次连接和稍后返回的宿主布局复用画布，切到另一角色时清空原布置', async () => {
+test('沙箱首次打开等角色、房型和外观就绪再搭建，其他角色不继承原布置', async () => {
   const saved = {version: 1, houseStyle: 'loft', items: {desk: {x: 7}}};
   const layouts = new Map([['["installation","bot",null,"role-a"]', saved]]);
   const c = cottage({mode: 'full', hostedLayouts: layouts, initialScope: null});
+  let finishAppearance;
+  const appearance = new Promise(resolve => { finishAppearance = resolve; });
+  c.window.CompanionProduct.whenDisplayPreferencesReady = () => appearance;
   c.run("state.roomHouseStyle='coastal'");
   c.loaded();
   await new Promise(resolve => setImmediate(resolve));
-  for (const task of c.microtasks.splice(0)) task();
-  assert.equal(c.run('voxelController.getLayout().houseStyle'), 'coastal');
+  assert.equal(c.events.mounts, 0);
+  assert.equal(c.document.documentElement.dataset.roomReady, undefined);
   c.setScope('role-a');
   c.run('refreshStageForScope()');
-  assert.equal(c.run('voxelController.getLayout().houseStyle'), 'coastal');
   await c.run('loadRoomLayout()');
+  assert.equal(c.events.mounts, 0);
+  finishAppearance();
+  await new Promise(resolve => setImmediate(resolve));
+  for (const task of c.microtasks.splice(0)) task();
   assert.equal(c.run('voxelController.getLayout().houseStyle'), 'loft');
   assert.equal(c.run('voxelController.getLayout().items.desk.x'), 7);
   assert.deepEqual([c.events.mounts, c.events.disposals, c.events.entrances], [1, 0, 1]);
+  await new Promise(resolve => setImmediate(resolve));
   c.setScope('role-b');
   c.run('refreshStageForScope()');
   await c.run('loadRoomLayout()');
-  assert.equal(c.run('voxelController.getLayout().houseStyle'), 'coastal');
+  assert.equal(c.run('voxelController.getLayout().houseStyle'), undefined);
   assert.equal(c.run('voxelController.getLayout().items.desk'), undefined);
   assert.deepEqual([c.events.mounts, c.events.disposals], [2, 1]);
+});
+
+test('开场等待中切换角色，迟到的旧布局不能放行或替换当前房间', async () => {
+  const c = cottage({mode: 'full', hostedLayouts: new Map(), initialScope: null});
+  const requests = new Map();
+  c.window.CompanionProduct.request = (_method, _path, {scope}) => new Promise(resolve => {
+    const role = JSON.parse(scope).at(-1);
+    assert.equal(requests.has(role), false);
+    requests.set(role, houseStyle => resolve({layout: {version: 1, houseStyle, items: {}}}));
+  });
+  c.loaded();
+  await new Promise(resolve => setImmediate(resolve));
+  for (const role of ['role-a', 'role-b']) {
+    c.setScope(role);
+    c.run('refreshStageForScope(); render()');
+  }
+  requests.get('role-a')('coastal');
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(c.events.mounts, 0);
+  requests.get('role-b')('washitsu');
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(c.events.mounts, 1);
+  assert.equal(c.run('voxelController.getLayout().houseStyle'), 'washitsu');
+});
+
+test('宿主连接卡住时放行小屋，恢复后沿用同一画布', async () => {
+  const saved = {version: 1, houseStyle: 'cabin', items: {}};
+  const layouts = new Map([['["installation","bot",null,"role-a"]', saved]]);
+  const c = cottage({mode: 'full', engineLoaded: true, hostedLayouts: layouts, initialScope: null});
+  assert.equal(c.events.mounts, 0);
+  const fallback = [...c.timers.values()].find(timer => timer.delay === 5000);
+  fallback.cb();
+  assert.equal(c.events.mounts, 1);
+  c.setScope('role-a');
+  await c.run('loadRoomLayout()');
+  assert.equal(c.run('voxelController.getLayout().houseStyle'), 'cabin');
+  assert.equal(c.events.mounts, 1);
 });
 
 test('full 模式继续挂载场景、安排入场并保持 15 秒摘要刷新', () => {

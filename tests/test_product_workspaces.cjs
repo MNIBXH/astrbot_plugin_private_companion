@@ -151,7 +151,7 @@ async function harness(savedTheme = null, extensions = [], options = {}) {
       },
     },
   };
-  const stageRole = {innerHTML: ""};
+  const stageRole = {innerHTML: "", querySelector: () => null};
   const document = {
     readyState: "interactive", documentElement: {dataset: {}},
     head: {appendChild(script) {
@@ -565,6 +565,7 @@ test("a bundle that still fails after token refresh identifies the remaining res
 
 test("a late home summary cannot replace a newer refresh in the same role", async () => {
   const h = await harness();
+  const initialUpdates = h.updates.length;
   const role = h.product.role();
   const endpoint = h.product.relative(role.state_api);
   const finishOld = h.defer(endpoint);
@@ -575,7 +576,7 @@ test("a late home summary cannot replace a newer refresh in the same role", asyn
   finishOld({state: {values: {location: "过期的状态"}}});
   assert.equal(await oldRefresh, false);
   assert.equal(h.product.data.state?.state?.values?.location, undefined);
-  assert.equal(h.updates.filter(reason => reason?.kind === "state-refresh").length, 1);
+  assert.equal(h.updates.slice(initialUpdates).filter(reason => reason?.kind === "state-refresh").length, 1);
 });
 
 test("persona questionnaire reads the selected source and relays standardization only to its role API", async () => {

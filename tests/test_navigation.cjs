@@ -627,6 +627,25 @@ test("profile and world details open the self editor and knowledge subpage", () 
   h.visit("#manage/reply/voice");assert.equal(h.run("replyPane"), "voice");
 });
 
+test("global search reaches the linked and derived projects below the development guides", async () => {
+  const h = harness(), target = h.anchor("helpProjects");
+  assert.ok(h.run("routeAssetsForDestination({next:'manage',tab:'help'}).bundles.includes('help')"));
+  h.run(page("help-projects.js"));
+  const help = h.run("renderHelpPage()");
+  const projects = help.split('id="helpProjects"');
+  assert.equal(projects.length, 2);
+  assert.match(projects[0], /id="helpDevelopment"/);
+  const links = [...projects[1].matchAll(/<a href="([^"]+)"/g)].map(match => match[1]);
+  assert.ok(links.length > 0);
+  assert.equal(new Set(links.map(link => link.toLowerCase())).size, links.length);
+  for (const link of links) assert.match(link, /^https:\/\/github\.com\/[\w-]+\/[\w.-]+$/);
+
+  assert.equal(await h.run("openSearchPage(rankedSearchResults('二改插件')[0].data)"), true);
+  assert.equal(h.window.location.hash, "#manage/help");
+  assert.equal(target.scrolled, true);
+  assert.equal(target.focused, true);
+});
+
 test("section anchors preserve the current page and focus their destination", () => {
   const h = harness(), target = h.anchor("expression-voice");
   h.run("navigate('manage','expression')");

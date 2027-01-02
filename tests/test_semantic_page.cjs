@@ -416,6 +416,52 @@ test('batch import reports new, duplicate, failed, and out-of-limit files withou
   assert.match(node.innerHTML, /新增 1 张，重复跳过 1 张，失败 1 张/);
 });
 
+test('an import reads all selected files serially and refreshes once after file 20', async () => {
+  const {page, requests, root} = harness();
+  const node = root();
+  page.mount(node, {view: 'expression'});
+  requests[0].resolve(settingsCatalog());
+  await flush();
+  const files = Array.from({length: 21}, (_, i) => ({
+    name: i + '.png', size: 1, dataUrl: 'data:image/png;base64,AA==',
+  }));
+  node.change('semanticFile', files);
+  for (const [index, file] of files.entries()) {
+    await flush();
+    assert.equal(requests.length, index + 2);
+    const request = requests.at(-1);
+    assert.equal(request.values.metadata.source_filename, file.name);
+    request.resolve({created: true});
+  }
+  await flush();
+  assert.equal(requests.at(-1).method, 'GET');
+  requests.at(-1).resolve(settingsCatalog());
+  await flush();
+  assert.match(node.innerHTML, /新增 21 张/);
+  page.unmount();
+});
+
+test('a file that finishes reading after a role switch cannot enter the next gallery', async () => {
+  let finishRead;
+  class DelayedReader {
+    readAsDataURL(file) {
+      finishRead = () => { this.result = file.dataUrl; this.onload(); };
+    }
+  }
+  const {page, requests, root} = harness(false, {FileReader: DelayedReader});
+  const first = root();
+  page.mount(first, {view: 'expression', scopeKey: 'a'});
+  requests[0].resolve(settingsCatalog());
+  await flush();
+  first.change('semanticFile', [{name: 'a.png', size: 1, dataUrl: 'data:image/png;base64,AA=='}]);
+  page.mount(root(), {view: 'expression', scopeKey: 'b'});
+  requests[1].resolve(settingsCatalog());
+  finishRead();
+  await flush();
+  assert.deepEqual(requests.map(request => request.method), ['GET', 'GET']);
+  page.unmount();
+});
+
 test('one button recognizes every pending reaction card and exposes progress', async () => {
   const {page, requests, root} = harness();
   const node = root();

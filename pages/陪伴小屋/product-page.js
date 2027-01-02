@@ -492,6 +492,7 @@ window.CompanionProduct = (() => {
   let browserPreferenceRevision = 0;
   const unsavedBrowserPreferences = new Map();
   let bridgeReady = false;
+  let displayPreferencesLoad = Promise.resolve();
   let releaseAppearanceContext = null;
   let generation = 0, changed = () => {}, loading = false, summaryLoading = false, summaryLoadingToken = 0, notice = "";
   const workspaceFrames = new Map();
@@ -1336,7 +1337,6 @@ window.CompanionProduct = (() => {
     data = {...(cached.data || {})};
     failures = {...(cached.failures || {})};
     failureCodes = {...(cached.failureCodes || {})};
-    changed({kind:"state-refresh"});
   }
   async function loadSummary(ticket, {force=false} = {}) {
     const loadingToken = ++summaryLoadingToken;
@@ -1348,7 +1348,7 @@ window.CompanionProduct = (() => {
         paintCachedSummary(cached);
         setTimeout(() => {
           if (ticket !== generation) return;
-          loadSummary(ticket, {force:true}).then(ok => { if (ok && ticket === generation) changed({kind:"state-refresh"}); }).catch(() => {});
+          loadSummary(ticket, {force:true}).catch(() => {});
         }, 0);
         return true;
       }
@@ -1375,6 +1375,7 @@ window.CompanionProduct = (() => {
       }
       return true;
     } finally {
+      // 缓存命中与网络回填都在此处通知一次，避免开场期间重复刷新场景。
       if (ticket === generation && loadingToken === summaryLoadingToken) {
         summaryLoading = false;
         changed({kind:"state-refresh"});
@@ -1387,7 +1388,6 @@ window.CompanionProduct = (() => {
     const refreshed=await loadSummary(ticket,{force:true});
     if(!refreshed||ticket!==generation)return false;
     void refreshProactiveVitality({quiet:false});
-    changed({kind:"state-refresh"});
     return true;
   }
   async function connect(callback) {
@@ -1445,7 +1445,7 @@ window.CompanionProduct = (() => {
           restoreAppearance();
         }, 250);
       }
-      preferencesTask.then(result => {
+      displayPreferencesLoad = preferencesTask.then(result => {
         if (appearanceFallbackTimer) {
           clearTimeout(appearanceFallbackTimer);
           appearanceFallbackTimer = null;
@@ -3185,6 +3185,7 @@ window.CompanionProduct = (() => {
     errorLabel:code=>errors[code]||"当前设置未能确认，请刷新并核对账号、人格与模型。",
     theme:currentTheme,setTheme,appearance:()=>({...appearance}),setAppearance,resetAppearance,dimensions,
     displayPreferences:displayPreferencesSnapshot,displayPreferencesChanged,
+    whenDisplayPreferencesReady:()=>displayPreferencesLoad,
     viewMode:()=>viewMode,setViewMode,simplePrivateShowGroup:()=>simplePrivateShowGroup,setSimplePrivateShowGroup,
     themeLight,lightOf:id=>themeLight[id]||"day",followLight:()=>followLight,setFollowLight,syncLight,
     targets:()=>catalog?.targets||[],

@@ -191,8 +191,8 @@ body:not(.room-editing) #homeShell[data-away="true"][data-section="help"] .stage
 .help-link strong, .help-page .button strong { font-weight: inherit; }
 .help-link:hover { text-decoration: underline; text-underline-offset: 4px; }
 .help-page h3 .help-link { color: inherit; font: inherit; }
-.help-development { scroll-margin-block-start: 80px; }
-.help-development .help-row { margin-bottom: var(--sp-2); }
+.help-development, .help-projects { scroll-margin-block-start: 80px; }
+.help-development .help-row, .help-projects > .help-row { margin-bottom: var(--sp-2); }
 .help-requirements {
   margin-bottom: var(--sp-3);
   padding: var(--sp-2) var(--sp-4) var(--sp-3);
@@ -242,6 +242,22 @@ body:not(.room-editing) #homeShell[data-away="true"][data-section="help"] .stage
 .help-guides a:hover { background: var(--t-surface-soft); border-color: var(--t-accent); }
 .help-guides a > svg { color: var(--t-accent-ink); }
 .help-guides a > svg:last-child { margin-left: auto; }
+.help-projects { margin-top: var(--sp-2); min-width: 0; }
+.help-projects .home-search { width: min(100%, 19rem); min-width: 0; }
+.help-projects .home-search:focus-within { border-color: var(--t-accent); }
+.help-projects > p { margin-bottom: var(--sp-2); }
+.help-projects details { border-top: 1px solid var(--t-line); }
+.help-projects summary { min-height: 46px; flex-wrap: nowrap; cursor: pointer; }
+.help-projects summary::-webkit-details-marker { display: none; }
+.help-projects summary > svg, .help-projects summary:hover { color: var(--t-accent-ink); }
+.help-projects summary > strong { margin-right: auto; }
+.help-projects summary > small { flex: none; }
+.help-projects details[open] summary > svg:last-child { transform: rotate(180deg); }
+.help-projects small { color: var(--t-text-soft); font-size: var(--fs-tiny); }
+.help-projects .help-guides { padding-bottom: var(--sp-3); }
+.help-projects a { overflow-wrap: anywhere; }
+.help-projects a small { display: inline-block; max-width: 100%; }
+.help-projects [hidden] { display: none; }
 @container (max-width: 850px) {
   .help-start { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .help-requirements ul { grid-template-columns: repeat(2, minmax(0, 1fr)); }
@@ -254,6 +270,7 @@ body:not(.room-editing) #homeShell[data-away="true"][data-section="help"] .stage
 }
 @container (max-width: 670px) {
   .help-start, .help-guides { grid-template-columns: minmax(0, 1fr); }
+  .help-projects .home-search { width: 100%; min-height: 42px; }
   .help-start > section { gap: var(--sp-1); }
   .help-start .help-wiki { grid-template-columns: minmax(0, 1fr); }
   .help-wiki figure { display: none; }

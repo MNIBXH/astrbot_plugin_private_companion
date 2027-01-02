@@ -99,7 +99,7 @@ test("search engine indexes vision_review_engine and vision review provider cont
   }
 });
 
-test("Playwright UI audit: vision_review_engine 4-mode selector mounts, updates hints, and has zero overflow across desktop and mobile", async () => {
+test("expression gallery exposes the native picker, fits previews and keeps vision controls usable on desktop and mobile", async () => {
   const { chromium } = require("playwright");
   const bundleCss = readPage("home-bundle.css") + "\n" + readPage("subpages-bundle.css");
   const workbenchJs = readPage("workbench-page.js");
@@ -107,7 +107,11 @@ test("Playwright UI audit: vision_review_engine 4-mode selector mounts, updates 
 
   const html = `<!doctype html>
   <html lang="zh-CN" data-theme-ready="1" data-room-ready="1"><head><meta charset="utf-8"><style>${bundleCss}\nbody{margin:0;padding:16px;background:var(--t-surface);color:var(--t-text-strong);}</style></head>
-  <body><main><div id="semanticExpressionWorkspace"></div></main></body></html>`;
+  <body><main class="expression-module-panels">
+    <div class="expression-reaction-workspace reaction-library">
+      <div id="semanticExpressionWorkspace" class="expression-semantic-workspace"></div>
+    </div>
+  </main></body></html>`;
 
   const browser = await chromium.launch({ headless: true });
   try {
@@ -171,7 +175,11 @@ test("Playwright UI audit: vision_review_engine 4-mode selector mounts, updates 
               },
               catalog: { reaction: { enabled: 1, total: 1 }, slang: { enabled: 0 } },
               sessions: [],
-              items: [],
+              items: [{
+                id: 'preview', kind: 'reaction', enabled: true, revision: 1,
+                payload: {name: '测试素材'},
+                thumbnail_url: 'data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==',
+              }],
               next_after: null,
             }),
             apiPost: async (route, payload) => {
@@ -197,6 +205,27 @@ test("Playwright UI audit: vision_review_engine 4-mode selector mounts, updates 
       });
       await page.waitForSelector('select[name="vision_review_engine"]', { state: "attached", timeout: 5000 });
 
+      const picker = page.locator("#semanticFile");
+      const nativeTarget = await picker.evaluate(input => {
+        const rect = input.closest("label").getBoundingClientRect();
+        return [0.1, 0.5, 0.9].every(x =>
+          document.elementFromPoint(rect.left + rect.width * x, rect.top + rect.height / 2) === input);
+      });
+      assert.ok(nativeTarget, "the native file input must cover the visible import label");
+      await picker.focus();
+      const [chooser] = await Promise.all([
+        page.waitForEvent("filechooser", {timeout: 5000}),
+        page.keyboard.press("Enter"),
+      ]);
+      assert.equal(chooser.isMultiple(), true);
+      await chooser.setFiles([]);
+      const preview = page.locator(".semantic-row-media");
+      assert.equal(await preview.locator("img").evaluate(img => getComputedStyle(img).objectFit), "contain");
+      assert.equal(await preview.locator(".semantic-row-check, .semantic-row-state").count(), 0);
+
+      const settings = page.locator("details.reaction-settings");
+      assert.equal(await settings.evaluate(node => node.open), false);
+      await settings.evaluate(node => { node.open = true; });
       const metrics = await page.evaluate(() => {
         const sel = document.querySelector('select[name="vision_review_engine"]');
         const rect = sel.getBoundingClientRect();

@@ -177,7 +177,12 @@ window.CompanionSemanticPage = (() => {
   function totalSemanticCount(){
     const loadedCount=(state?.items||[]).length;
     const catalog=state?.catalog||{};
-    if(view==="expression")return Math.max(loadedCount,Number(catalog.reaction?.total||0));
+    if(view==="expression"){
+      const counts=catalog.reaction||{};
+      const disabled=counts.manually_disabled??Math.max(0,(counts.disabled||0)-(counts.awaiting_confirmation||0));
+      const total=collectionFilter==="all"?counts.total:collectionFilter==="disabled"?disabled:counts[collectionFilter];
+      return Math.max(loadedCount,Number(total??counts.total??0));
+    }
     if(view==="learning"){
       const group=target()?.scope_kind==="group";
       const total=Number(catalog.reaction?.total||0)+(group?Number(catalog.slang?.total||0):0);
@@ -382,6 +387,13 @@ window.CompanionSemanticPage = (() => {
   function batchAnalyzeButton(){
     const count=pendingAnalysisCount();
     return '<button class="button" type="button" data-semantic="analyze-pending" '+(busy||!count?'disabled':'')+'>批量识别待补全'+(count?' ('+count+')':'')+'</button>';
+  }
+  function importControl(){
+    // 保持原生文件控件覆盖整个入口，让嵌入页里的用户手势直接交给浏览器。
+    return '<label class="semantic-import button primary" title="选择或拖入 PNG、JPEG、GIF、WebP 图片，每张最多 5 MB">'
+      +'<i data-lucide="upload"></i><span>导入素材</span>'
+      +'<input id="semanticFile" type="file" multiple aria-label="导入素材" accept="image/png,image/jpeg,image/webp,image/gif" '+(busy?'disabled':'')+'>'
+      +'</label>';
   }
   function dedupThumbMarkup(entry){
     const url=imageSource(entry?.thumbnail_url);
@@ -602,7 +614,7 @@ window.CompanionSemanticPage = (() => {
       html+='<div class="semantic-learning-toolbar"><form id="semanticSearch">';
       if(group)html+='<select name="kind" aria-label="素材类型"><option value="slang" '+(kind==="slang"?'selected':'')+'>群黑话</option><option value="reaction" '+(kind==="reaction"?'selected':'')+'>反应素材</option></select>';
       html+='<input name="query" type="search" maxlength="2000" placeholder="检索语义条目" aria-label="检索语义条目"><button class="button" '+(busy?'disabled':'')+'>检索</button></form>'+
-        '<label class="semantic-import button"><span>导入素材</span><input id="semanticFile" type="file" multiple accept="image/png,image/jpeg,image/webp,image/gif" '+(busy?'disabled':'')+'></label>'+
+        importControl()+
         (kind==="reaction"?batchAnalyzeButton():"")+'</div>';
       if(result)html+='<div class="semantic-results"><strong>检索结果</strong><span>'+(result.embedded||0)+'/'+(result.eligible||0)+' 已建索引</span>'+(result.items||[]).map((item,index)=>'<button data-semantic-open="'+escape(item.id)+'" data-semantic-kind="'+escape(item.kind||kind)+'">'+escape(item.payload.name||item.payload.term||'未命名条目 '+(index+1))+'</button>').join('')+'</div>';
       const rows=(state.items||[]).map(item=>{
@@ -675,21 +687,56 @@ window.CompanionSemanticPage = (() => {
       commitView(renderLearning(cfg,group), renderOpts);
       return;
     }
-    const heading=view==="expression"?"表情配图":group?"群词义与语义设置":"语义理解与学习素材";
-    let html='<div class="settings-heading"><div><h2>'+heading+'</h2></div><div class="refresh-cluster"><span class="semantic-state '+escape(state.state)+'">'+escape({ready:"嵌入已就绪",lexical_fallback:"关键词回退",disabled:"已停用"}[state.state]||"状态待核对")+'</span>'+(refreshedAt?'<span class="refresh-stamp" role="status">刚刚已刷新 '+escape(refreshedAt)+'</span>':'')+'<button type="button" class="lh-refresh'+(refreshing?' is-refreshing':'')+'" data-semantic="refresh" aria-label="重新读取" title="重新读取" aria-busy="'+(refreshing?'true':'false')+'" '+(busy?'disabled':'')+'><i data-lucide="refresh-cw"></i></button></div></div>';
+    const library=view==="expression";
+    const reactionCatalog=state.catalog?.reaction||{};
+    const reactionEnabled=Math.max(0,Number(reactionCatalog.enabled||0));
+    const reactionTotal=Math.max(reactionEnabled,Number(reactionCatalog.total)||0);
+    const heading=library?"表情库":group?"群词义与语义设置":"语义理解与学习素材";
+    const scopeHint=library?window.CompanionWorkbench.scopeHintMarkup("图库属于当前小屋角色；切换小屋角色即可查看其表情。","查看表情库范围"):"";
+    const status={ready:"嵌入已就绪",lexical_fallback:"关键词回退",disabled:"已停用"}[state.state]||"状态待核对";
+    let html='<div class="settings-heading"><div class="semantic-library-title"><h2>'+heading+scopeHint+'</h2>'
+      +(library?'<span>可用 '+reactionEnabled+' / '+reactionTotal+' 项</span>':'')+'</div>'
+      +'<div class="refresh-cluster">'+(library&&catalogReady()?'<span class="semantic-drop-note">可拖入图片 · 单张最多 5 MB</span>':'')
+      +'<span class="semantic-state '+escape(state.state)+'">'+escape(status)+'</span>'
+      +(refreshedAt?'<span class="refresh-stamp" role="status">刚刚已刷新 '+escape(refreshedAt)+'</span>':'')
+      +'<button type="button" class="lh-refresh'+(refreshing?' is-refreshing':'')+'" data-semantic="refresh" aria-label="重新读取" title="重新读取" aria-busy="'+refreshing+'" '+(busy?'disabled':'')+'><i data-lucide="refresh-cw"></i></button>'
+      +(library&&catalogReady()?importControl():"")+'</div></div>';
     if(message)html+='<p class="semantic-feedback'+(conflict?" semantic-conflict":"")+'" role="status">'+escape(message)+'</p>';
-    html+='<section class="semantic-section"><div class="semantic-heading"><h3>'+(view==="expression"?"表情使用与自动收录":"语义模型与学习")+(view==="expression"?window.CompanionWorkbench.scopeHintMarkup("表情包使用、自动收录与检索策略由所有账号与角色共用。\n主动联系使用表情包需开启「允许主动消息带表情包」。", "查看表情设置范围与使用说明"):"")+'</h3></div><form id="semanticSettings">';
-    html+='<div class="semantic-flags">'+currentViewFlags.map(([id,label])=>toggle(id,label,shown[id])).join("")+'</div>';
-    const currentViewSelects=visibleSelects();
-    if(currentViewProviders.length||currentViewNumbers.length||currentViewSelects.length)html+='<div class="semantic-providers">';
-    currentViewProviders.forEach(([id,label,type,emptyLabel])=>html+='<label data-semantic-field="'+id+'">'+label+'<select name="'+id+'">'+options(state.providers?.[type],shown[id]??"",emptyLabel)+'</select></label>');
-    currentViewNumbers.forEach(([id,label,min,max,step])=>{const rawValue=shown[id]??numberDefaults[id];
-      const value=percentageFields.has(id)?Number(rawValue||0)*100:
-      id==="learning_interval_seconds"?Math.round(Number(rawValue||0)/60):rawValue??"";
-      html+='<label data-semantic-field="'+id+'">'+label+'<input name="'+id+'" type="number" min="'+min+'" max="'+max+'" step="'+(step||1)+'" value="'+value+'"></label>';});
-    currentViewSelects.forEach(([id,label,choices])=>{const currentVal=shown[id]??selectDefaults[id]??"";html+='<label data-semantic-field="'+id+'">'+label+'<select name="'+id+'">'+choices.map(([value,text])=>'<option value="'+escape(value)+'" '+(currentVal===value?'selected':'')+'>'+escape(text)+'</option>').join('')+'</select></label>';});
-    if(currentViewProviders.length||currentViewNumbers.length||currentViewSelects.length)html+='</div>';
-    if(view==="expression")html+='<p class="semantic-meta semantic-vision-hint" data-vision-engine-hint>'+escape(visionEngineHintText(shown.vision_review_engine??selectDefaults.vision_review_engine))+'</p>';
+    if(library){
+      const open=root.querySelector?.(".reaction-settings")?.open;
+      const hint=window.CompanionWorkbench.scopeHintMarkup("表情包使用、自动收录与检索策略由所有账号与角色共用。\n主动联系使用表情包需开启「允许主动消息带表情包」。", "查看表情设置范围与使用说明");
+      html+='<details class="reaction-fold reaction-settings"'+(open||conflict?' open':'')+'>'
+        +'<summary><i data-lucide="settings-2"></i>表情使用与自动收录'+hint+'<i data-lucide="chevron-down"></i></summary>';
+    }else{
+      html+='<section class="semantic-section"><div class="semantic-heading"><h3>语义模型与学习</h3></div>';
+    }
+    html+='<form id="semanticSettings">';
+    const controls=new Map();
+    for(const [id,label,type,emptyLabel] of currentViewProviders){
+      controls.set(id,'<label data-semantic-field="'+id+'">'+label+'<select name="'+id+'">'+options(state.providers?.[type],shown[id]??"",emptyLabel)+'</select></label>');
+    }
+    for(const [id,label,min,max,step] of currentViewNumbers){
+      const raw=shown[id]??numberDefaults[id];
+      const value=percentageFields.has(id)?Number(raw||0)*100:id==="learning_interval_seconds"?Math.round(Number(raw||0)/60):raw??"";
+      controls.set(id,'<label data-semantic-field="'+id+'">'+label+'<input name="'+id+'" type="number" min="'+min+'" max="'+max+'" step="'+(step||1)+'" value="'+escape(value)+'"></label>');
+    }
+    for(const [id,label,choices] of visibleSelects()){
+      const selected=shown[id]??selectDefaults[id]??"";
+      const choicesHtml=choices.map(([value,text])=>'<option value="'+escape(value)+'" '+(selected===value?'selected':'')+'>'+escape(text)+'</option>').join('');
+      controls.set(id,'<label data-semantic-field="'+id+'">'+label+'<select name="'+id+'">'+choicesHtml+'</select></label>');
+    }
+    const groups=library?[
+      ["发送规则",id=>id.startsWith("reactions_")&&!id.startsWith("reactions_collection_")&&id!=="reactions_dedup_mode"],
+      ["自动收录",id=>id.startsWith("reactions_collection_")||id==="reactions_dedup_mode"],
+      ["识别与复核",id=>!id.startsWith("reactions_")],
+    ]:[["",()=>true]];
+    for(const [title,includes] of groups){
+      if(title)html+='<fieldset><legend>'+title+'</legend>';
+      html+='<div class="semantic-flags">'+currentViewFlags.filter(([id])=>includes(id)).map(([id,label])=>toggle(id,label,shown[id])).join("")+'</div>';
+      html+='<div class="semantic-providers">'+[...controls].filter(([id])=>includes(id)).map(([,control])=>control).join("")+'</div>';
+      if(title)html+='</fieldset>';
+    }
+    if(library)html+='<p class="semantic-meta semantic-vision-hint" data-vision-engine-hint>'+escape(visionEngineHintText(shown.vision_review_engine??selectDefaults.vision_review_engine))+'</p>';
     if(currentViewProviders.some(([,,type])=>type==="embedding")&&!(state.providers?.embedding||[]).length)html+='<p class="semantic-meta">没有读到向量模型。请先在 AstrBot 的模型服务页添加 embedding 类型的 Provider，再回到这里选择。</p>';
     html+='<div class="semantic-actions"><button class="button primary" type="submit" '+(busy?"disabled":"")+'>'+(draft?'保存草稿':'保存配置')+'</button>';
     /* 冲突时更要能放弃：否则用户只剩「按新版本再存一次」一条路。 */
@@ -704,23 +751,30 @@ window.CompanionSemanticPage = (() => {
     const recentErrors=Object.keys(state.errors||{}).length
       ?'最近异常：'+escape([...new Set(Object.values(state.errors).map(code=>localized({code},`处理异常（${code}），请核对模型服务与超时设置。`)))].join("、")) : "";
     if(recentErrors)html+='<p class="semantic-meta semantic-error-note">'+recentErrors+'</p>';
-    html+='</section>';
-    if(view==="expression")html+=collectionSummary(state.reaction_collection,state.catalog?.reaction,state.reaction_collection_circuit);
-    const reactionCatalog=state.catalog?.reaction||{};
-    const reactionEnabled=Math.max(0,Number(reactionCatalog.enabled||0));
+    html+=library?'</details>':'</section>';
+    if(library)html+=collectionSummary(state.reaction_collection,reactionCatalog,state.reaction_collection_circuit);
     const reactionAwaiting=Math.max(0,Number(reactionCatalog.awaiting_confirmation||0));
     const reactionDisabledTotal=Math.max(0,Number(reactionCatalog.disabled||0));
     const reactionManuallyDisabled=typeof reactionCatalog.manually_disabled==="number"
       ?Math.max(0,reactionCatalog.manually_disabled):Math.max(0,reactionDisabledTotal-reactionAwaiting);
-    const reactionTotalValue=Number(reactionCatalog.total);
-    const reactionTotal=Math.max(reactionEnabled,Number.isFinite(reactionTotalValue)&&reactionTotalValue>=0?reactionTotalValue:0);
-    html+='<section id="semanticReactionCatalog" class="semantic-section"><div class="semantic-heading"><h3>'+(view==="expression"?"表情库":"群词义素材")+(view==="expression"?window.CompanionWorkbench.scopeHintMarkup("图库属于当前小屋角色；切换小屋角色即可查看其表情。", "查看表情库范围"):"")+'</h3><span>'+(view==="expression"?'可用 '+reactionEnabled+' / '+reactionTotal+' 项':'群词义 '+(state.catalog?.slang?.enabled||0)+' 项')+'</span></div>';
+    const filters=[
+      ["enabled",`已启用 (${reactionEnabled})`],
+      ["awaiting_confirmation",`待人工确认 (${reactionAwaiting})`,reactionAwaiting>0],
+      ["disabled",`已停用 (${reactionManuallyDisabled})`],
+      ["all",`全部 (${reactionTotal})`],
+    ];
+    const filterTabs='<div class="semantic-filter-tabs" role="tablist" aria-label="表情库筛选">'+filters.map(([value,label,highlight])=>
+      '<button type="button" role="tab" class="semantic-filter-tab'+(collectionFilter===value?' is-active':'')+(highlight?' is-highlight':'')+'" aria-selected="'+(collectionFilter===value?'true':'false')+'" data-semantic-filter="'+value+'">'+(highlight?'<span class="semantic-filter-dot" aria-hidden="true"></span>':'')+escape(label)+'</button>'
+    ).join("")+'</div>';
+    html+='<section id="semanticReactionCatalog" class="semantic-section" aria-label="'+(library?"表情素材":"群词义素材")+'">';
+    if(!library)html+='<div class="semantic-heading"><h3>群词义素材</h3><span>群词义 '+(state.catalog?.slang?.enabled||0)+' 项</span></div>';
     if(group&&state.sessions?.length)html+='<label class="semantic-session">群会话<select id="semanticSession" aria-label="群会话">'+state.sessions.map((id,index)=>'<option value="'+escape(id)+'" '+(id===state.session_id?'selected':'')+'>'+escape(id===target()?.group_id?'主群会话':'群会话 '+(index+1))+'</option>').join('')+'</select></label>';
     if(kinds.length===1&&!catalogReady(kinds[0]))html+='<p class="memory-notice">当前群会话尚无可验证的成员输入；收到群消息后即可管理。</p>';
     else if(kinds.length) {
       /* 表情 / 群词义两个切页：按 ARIA tabs 写全（tablist + tab + 一个 tabpanel），
          之前只给了 role="tab"，读屏器报「标签页」却找不到受控面板。 */
       if(kinds.length>1)html+='<div class="semantic-toolbar"><div class="semantic-tabs" role="tablist"><button role="tab" id="semantic-tab-reaction" aria-controls="semantic-panel" aria-selected="'+(kind==="reaction")+'" data-semantic-kind="reaction">表情</button><button role="tab" id="semantic-tab-slang" aria-controls="semantic-panel" aria-selected="'+(kind==="slang")+'" data-semantic-kind="slang">群词义</button></div>';
+      else if(library)html+='<div class="semantic-toolbar">'+filterTabs;
       else html+='<div class="semantic-toolbar"><span class="semantic-kind-label">'+(kind==="reaction"?"表情素材":"当前群词义")+'</span>';
       if(catalogReady())html+='<form id="semanticSearch"><input name="query" type="search" maxlength="2000" placeholder="检索'+(kind==="reaction"?"表情":"群词义")+'" aria-label="检索素材"><button class="button" '+(busy?"disabled":"")+'>检索</button></form>';
       html+='</div>';
@@ -728,16 +782,9 @@ window.CompanionSemanticPage = (() => {
       if(!catalogReady())html+='<p class="memory-notice">当前群会话尚无可验证的成员输入；收到群消息后即可管理。</p>';
       else {
       if(kind==="reaction"){
-        const filterSpecs=[
-          ["enabled",`已启用 (${reactionEnabled})`,false],
-          ["awaiting_confirmation",`待人工确认 (${reactionAwaiting})`,reactionAwaiting>0],
-          ["disabled",`已停用 (${reactionManuallyDisabled})`,false],
-          ["all",`全部 (${reactionTotal})`,false],
-        ];
-        html+='<div class="semantic-filter-tabs" role="tablist" aria-label="表情库筛选">'+filterSpecs.map(([value,label,highlight])=>
-          '<button type="button" role="tab" class="semantic-filter-tab'+(collectionFilter===value?' is-active':'')+(highlight?' is-highlight':'')+'" aria-selected="'+(collectionFilter===value?'true':'false')+'" data-semantic-filter="'+value+'">'+(highlight?'<span class="semantic-filter-dot" aria-hidden="true"></span>':'')+escape(label)+'</button>'
-        ).join("")+'</div>';
-        html+='<div class="semantic-catalog-tools"><label class="semantic-import button"><span>导入素材</span><input id="semanticFile" type="file" multiple accept="image/png,image/jpeg,image/webp,image/gif" '+(busy?"disabled":"")+'></label>'+batchAnalyzeButton()+'<button class="button" type="button" data-semantic="scan-duplicates" '+(busy?'disabled':'')+'>扫描去重</button></div>';
+        const tools=batchAnalyzeButton()+'<button class="button" type="button" data-semantic="scan-duplicates" '+(busy?'disabled':'')+'><i data-lucide="scan"></i>扫描去重</button>';
+        if(!library)html+=filterTabs+'<div class="semantic-catalog-tools">'+importControl()+tools+'</div>';
+        else if(!state.items?.length)html+='<div class="semantic-catalog-tools">'+tools+'</div>';
         if(!dedupScan)html+=renderSoftMergeToast();
         html+=renderDedupPanel();
         if((state.items||[]).length){
@@ -747,7 +794,7 @@ window.CompanionSemanticPage = (() => {
           html+='<div class="semantic-batch-bar" role="region" aria-label="批量表情操作">'
             +'<label class="semantic-batch-select-all"><input type="checkbox" data-semantic-select-all '+(allSelected?'checked':'')+' '+(busy?'disabled':'')+'><span>全选已加载 ('+selectedCount+'/'+loadedIds.length+')</span></label>'
             +'<div class="semantic-batch-actions">'
-            +(collectionFilter==="awaiting_confirmation"
+            +(!selectedCount?(library?tools:""):collectionFilter==="awaiting_confirmation"
               ?'<button class="button small primary" type="button" data-semantic="batch-confirm" '+(busy||!selectedCount?'disabled':'')+'>批量通过所选'+(selectedCount?' ('+selectedCount+')':'')+'</button>'
                 +'<button class="button small danger" type="button" data-semantic="batch-reject" '+(busy||!selectedCount?'disabled':'')+'>批量拒绝并删除所选'+(selectedCount?' ('+selectedCount+')':'')+'</button>'
               :'<button class="button small danger" type="button" data-semantic="batch-delete" '+(busy||!selectedCount?'disabled':'')+'>批量删除所选'+(selectedCount?' ('+selectedCount+')':'')+'</button>')
@@ -767,8 +814,8 @@ window.CompanionSemanticPage = (() => {
         const awaiting=kind==="reaction"&&isAwaitingConfirmation(item);
         const collectionState=awaiting?"待人工确认":"";
         const sourceUrl=imageSource(item.thumbnail_url||item.image_url||payload.image_url||payload.url);
-        const media=sourceUrl?'<img src="'+escape(sourceUrl)+'" alt="" loading="lazy">':'<span class="semantic-row-placeholder" aria-hidden="true"><i data-lucide="image"></i></span>';
         const title=payload.name||payload.term||"未命名";
+        const media=sourceUrl?'<img src="'+escape(sourceUrl)+'" alt="'+escape(title)+'" loading="lazy" decoding="async">':'<span class="semantic-row-placeholder" aria-hidden="true"><i data-lucide="image"></i></span>';
         const detail=payload.description||payload.meaning||"待标注";
         const stateClass=awaiting?"is-awaiting":item.enabled?"is-enabled":"is-disabled";
         const stateText=awaiting?"待确认":item.enabled?"已启用":"已停用";
@@ -783,7 +830,15 @@ window.CompanionSemanticPage = (() => {
             +'</div>'
           :'<button class="button small" type="button" data-semantic-open="'+escape(item.id)+'">编辑</button>';
         const similarBadge=kind==="reaction"?similarBadgeMarkup(payload, true):"";
-        return '<article class="semantic-row'+(awaiting?' is-awaiting-card':'')+'" data-semantic-open="'+escape(item.id)+'"><div class="semantic-row-media">'+checkBox+media+'<span class="semantic-row-state '+stateClass+'">'+stateText+'</span></div><div class="semantic-row-body"><strong>'+escape(title)+'</strong>'+similarBadge+'<p>'+escape(detail)+'</p><small>'+escape(collectionState||source)+' · '+escape(analysis)+(item.source_valid===false?" · 来源已失效":"")+'</small></div>'+actions+'</article>';}).join("")+'</div>';
+        const animated=Number(payload.descriptor?.frame_count)>1;
+        return '<article class="semantic-row'+(awaiting?' is-awaiting-card':'')+'" data-semantic-open="'+escape(item.id)+'">'
+          +'<div class="semantic-row-media">'+media+'</div>'
+          +'<div class="semantic-row-title">'+checkBox+'<strong title="'+escape(title)+'">'+escape(title)+'</strong>'
+          +'<span class="semantic-row-state '+stateClass+'">'+stateText+'</span></div>'
+          +'<div class="semantic-row-body">'+similarBadge+'<p>'+escape(detail)+'</p>'
+          +'<small>'+(animated?'动图 · ':'')+escape(collectionState||source)+' · '+escape(analysis)+(item.source_valid===false?" · 来源已失效":"")+'</small></div>'
+          +actions+'</article>';
+      }).join("")+'</div>';
       if(!state.items?.length){
         if(kind==="reaction"&&collectionFilter==="awaiting_confirmation"){
           html+='<p class="memory-notice">当前没有待人工确认的表情素材。</p>';
@@ -847,7 +902,10 @@ window.CompanionSemanticPage = (() => {
       const badgeHtml=badge?'<span class="semantic-run-badge is-'+badge.tone+'" title="'+escape(badge.title)+'">'+escape(badge.label)+'</span>':'';
       return '<li><span>'+escape(scopes.find(([scope])=>scope===row.scope)?.[1]||"会话")+' · '+escape(labels[row.status]||"状态待核对")+'</span><span class="semantic-run-meta">'+badgeHtml+'<time>'+escape(formatMoment(row.updated_at))+'</time></span></li>';
     }).join(""):'<li class="semantic-collection-empty">当前范围还没有自动收录记录。</li>';
-    return '<section class="semantic-collection-summary" aria-label="表情库状态">'+circuitBanner+'<div class="semantic-catalog-stats">'+cards+'</div><div class="semantic-catalog-progress"><strong>自动识别 '+ratio+'%</strong><span><i style="width:'+ratio+'%"></i></span></div>'+quickBar+'<div class="semantic-collection-scopes">'+stats+'</div><ul>'+entries+'</ul></section>';
+    const open=root.querySelector?.(".reaction-activity")?.open??Boolean(circuit?.open);
+    return '<details class="reaction-fold reaction-activity"'+(open?' open':'')+'><summary><i data-lucide="chart-no-axes-column"></i>收录记录'
+      +'<span class="reaction-activity-note">'+(circuit?.open?"收录暂停":"已识别 "+ratio+"%")+'</span><i data-lucide="chevron-down"></i></summary>'
+      +'<section class="semantic-collection-summary" aria-label="表情库状态">'+circuitBanner+'<div class="semantic-catalog-stats">'+cards+'</div><div class="semantic-catalog-progress"><strong>自动识别 '+ratio+'%</strong><span><i style="width:'+ratio+'%"></i></span></div>'+quickBar+'<div class="semantic-collection-scopes">'+stats+'</div><ul>'+entries+'</ul></section></details>';
   }
   function formatMoment(value) {
     if(typeof value!=="number"||!Number.isFinite(value))return "时间未知";
@@ -1917,6 +1975,17 @@ window.CompanionSemanticPage = (() => {
         run("edit",{kind,id:editing.id,revision:editing.revision,values:changes,enabled:values.has("item_enabled")});
       }
     },{signal:abort.signal});
+    node.addEventListener("dragover",event=>{
+      if(!event.dataTransfer?.types?.includes("Files")||!node.querySelector("#semanticFile"))return;
+      event.preventDefault();
+      event.dataTransfer.dropEffect=busy||editing?"none":"copy";
+    },{signal:abort.signal});
+    node.addEventListener("drop",event=>{
+      const files=Array.from(event.dataTransfer?.files||[]);
+      if(!files.length||!node.querySelector("#semanticFile"))return;
+      event.preventDefault();
+      if(!editing)importFiles(files);
+    },{signal:abort.signal});
     node.addEventListener("change",event=>{
       if(event.target?.dataset?.semanticSelect){
         const id=String(event.target.dataset.semanticSelect);
@@ -2099,11 +2168,20 @@ window.CompanionSemanticPage = (() => {
   }
   async function importFiles(files) {
     if(busy||!current())return;
-    const selected=files.slice(0,20),omitted=Math.max(0,files.length-selected.length);
-    const ticket=++generation;let created=0,duplicates=0,failed=omitted,lastError="";
-    busy=true;message="正在导入表情素材…";render();
-    for(const file of selected){
+    if(pendingSoftMerge){
+      const initialGeneration=generation;
+      const committed=await commitPendingSoftMerge({skipReload:true});
+      if(!committed||!active(initialGeneration)||busy)return;
+    }
+    const ticket=++generation;
+    const destination=selection();
+    let created=0,duplicates=0,failed=0,lastError="";
+    busy=true;conflict=false;message="正在导入表情素材…";render();
+    const feedback=root.querySelector?.(".semantic-feedback");
+    // 逐张读取和上传，避免同时将一整批原图转成 Base64。
+    for(const [index,file] of files.entries()){
       if(!active(ticket))return;
+      if(feedback)feedback.textContent="正在导入 "+(index+1)+" / "+files.length+" · "+file.name;
       if(typeof file.size==="number"&&file.size<=0){failed++;lastError="host_image_invalid";continue;}
       if(file.size>5*1024*1024){failed++;lastError="host_image_limit";continue;}
       try{
@@ -2112,27 +2190,38 @@ window.CompanionSemanticPage = (() => {
         const encoded=comma>=0?data.slice(comma+1).trim():"";
         if(!encoded){failed++;lastError="host_image_invalid";continue;}
         const metadata=file.name?{source_filename:String(file.name)}:{};
-        const result=await api("POST",{...selection(),action:"import",content:encoded,metadata});
         if(!active(ticket))return;
-        if(result?.item?.id)deletedIds.delete(String(result.item.id));
-        if(result.created)created++;else duplicates++;
+        const imported=await api("POST",{...destination,action:"import",content:encoded,metadata});
+        if(!active(ticket))return;
+        if(typeof imported?.created!=="boolean")throw new Error("invalid_response");
+        if(imported.item?.id)deletedIds.delete(String(imported.item.id));
+        if(imported.created)created++;else duplicates++;
       }catch(error){failed++;lastError=error?.code||error?.message||"";}
     }
     if(!active(ticket))return;
     const parts=[];
     if(created)parts.push("新增 "+created+" 张");
     if(duplicates)parts.push("重复跳过 "+duplicates+" 张");
-    if(failed)parts.push("失败 "+failed+" 张"+(omitted?"（超出每批 20 张）":""));
-    if(created)parts.push("可点「批量识别待补全」补全空白字段");
+    if(failed)parts.push("失败 "+failed+" 张");
+    if(created){
+      result=null;
+      if(view==="expression"&&collectionFilter!=="enabled"&&collectionFilter!=="all"){
+        collectionFilter="enabled";
+        selectedReactionIds.clear();
+        after={};loaded={};
+        state={...state,items:[],next_after:null};
+      }
+      if(dedupScan&&!pendingSoftMerge)resetDedupState();
+    }
     busy=false;message=parts.join("，")||"没有可导入的图片";
-    if(failed&&lastError&&!created&&!duplicates)message=localized({code:lastError},"批量导入失败，请检查图片格式和大小。");
+    if(failed&&lastError)message+="。"+localized({code:lastError},"请检查图片格式和大小。");
     await load({mode:"refresh", afterImport:true});
   }
   function readDataUrl(file) {
     return new Promise((resolve,reject)=>{
       const reader=new FileReader();
       reader.onload=()=>resolve(String(reader.result||""));
-      reader.onerror=()=>reject(new Error("image_read_failed"));
+      reader.onerror=reader.onabort=()=>reject(new Error("image_read_failed"));
       reader.readAsDataURL(file);
     });
   }

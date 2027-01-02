@@ -95,7 +95,7 @@ function readRoomBootHints(){
 function getRoomBootHint(key=''){
   const cache=readRoomBootHints();
   const scopes=cache.scopes&&typeof cache.scopes==='object'?cache.scopes:{};
-  return (key&&scopes[key])||(cache.lastScope&&scopes[cache.lastScope])||null;
+  return scopes[key||cache.lastScope]||null;
 }
 function saveRoomBootHint(patch={}){
   const scoped=Boolean(product?.roomLayoutScope?.());
@@ -187,10 +187,8 @@ function loadRoomLayout(){
   const pending=product.request('GET','page/room-layout',{scope}).then(({layout})=>{
     if(layout&&!(arrangementDraft?.role===key)){
       state.roomLayouts[key]=layout;
-      if(roomHouseStyles.includes(layout.houseStyle)){
-        saveRoomBootHint({houseStyle:layout.houseStyle});
-      }
       if(layoutKey()===key){
+        if(roomHouseStyles.includes(layout.houseStyle))saveRoomBootHint({houseStyle:layout.houseStyle});
         if(isEntrancePulling()){
           pendingEntranceUpdates.add('room-layout');
         }else{
@@ -1199,11 +1197,13 @@ function syncFurnitureScene(){
   syncWorldGlobeTelemetry();
 }
 function stageLayout(){
-  const saved=state.roomLayouts[layoutKey()];
-  // 角色布局到达前沿用本地主题，家具只从当前角色的布局读取。
+  const key=layoutKey(), saved=state.roomLayouts[key];
   if(roomHouseStyles.includes(saved?.houseStyle))return saved;
-  if(saved)return {...saved,houseStyle:state.roomHouseStyle};
-  return state.roomHouseStyle==='classic'?null:{version:1,houseStyle:state.roomHouseStyle,items:{}};
+  // 连接失败时只借用当前角色的房型提示，独立预览继续使用本地偏好。
+  const hint=product.roomLayoutScope?.()?getRoomBootHint(key)?.houseStyle:state.roomHouseStyle;
+  const houseStyle=roomHouseStyles.includes(hint)?hint:'classic';
+  if(saved)return {...saved,houseStyle};
+  return houseStyle==='classic'?null:{version:1,houseStyle,items:{}};
 }
 function syncMountedStageIntegrations(signature=stageSignatureNow()){
   window.CompanionRoomAnimation?.sync();
@@ -1260,7 +1260,11 @@ function disposeStage(){
   stageSignature='';
 }
 function refreshStageForScope(){
-  if(!stageMounted||arrangementDraft)return;
+  if(arrangementDraft)return;
+  if(!stageMounted){
+    if(firstRoom?.timer!=null)mountStage();
+    return;
+  }
   const signature=stageSignatureNow();
   if(signature===stageSignature||syncMountedStageIntegrations(signature))return;
   disposeStage();
@@ -1270,13 +1274,14 @@ function refreshStageForScope(){
 // The first full view and the lite editor share one request, including the host-rewritten URL.
 let roomEngineLoad=null, stageLoading=false;
 /* === 子页样式与路由脚本按需加载器 ===
- * 首屏只同步加载 home-bundle.css + 19 个小屋核心脚本；其余子页样式与脚本以
+ * 首屏只同步加载 home-bundle.css + 小屋核心脚本；其余子页样式与脚本以
  * inert <template> 保存在 index.html 中，让 AstrBot 宿主透明改写 asset_token，
  * 在首次离开首页或打开搜索/布置/拓展面板时按依赖拓扑 DAG 去重加载。 */
 const ROUTE_BUNDLE_DEPS=Object.freeze({
   'room-editor':[],
   'search':[],
   'shared':['search'],
+  'help':['shared'],
   'native-extensions':['search'],
   'semantic':['shared'],
   'state':['shared'],
@@ -1361,7 +1366,6 @@ function routeAssetsForDestination(destination){
   const tab=destination.tab||'';
   if(tab==='all')return {bundles:['shared','expression','state','memory','perception'],styles:true};
   if(tab==='identity'||tab==='identity-people'||tab==='identity-groups'||tab==='identity-access'||tab==='identity-feelings')return {bundles:['shared'],styles:true};
-  if(tab==='host'||tab==='help')return {bundles:['shared'],styles:true};
   if(tab==='mobile')return {bundles:['shared','native-extensions'],styles:true};
   if(tab==='action')return {bundles:['shared','decision'],styles:true};
   if(tab==='understanding')return {bundles:['shared','expression'],styles:true};
@@ -1620,6 +1624,35 @@ function mountVoxelScene(mount){
   voxelController.setActive(!window.CompanionShell?.section&&!document.hidden&&!window.CompanionRoomAnimation?.opened);
   updateFurnitureDirectory();
 }
+// 引擎与宿主并行加载。首次搭建使用选定窗口的布局，避免先搭默认房型再整屋切换。
+let firstRoom={timer:null,key:null};
+function releaseFirstRoom(){
+  if(!firstRoom)return;
+  clearTimeout(firstRoom.timer);
+  firstRoom=null;
+  if(!arrangementDraft)mountStage();
+}
+function waitForFirstRoom(){
+  if(!firstRoom)return false;
+  const scoped=Boolean(product.roomLayoutScope?.());
+  const embedded=window.parent&&window.parent!==window&&document.querySelector('meta[name="companion-api-host"]');
+  if(!scoped&&(!(product.hosted?.()||embedded)||product.connection().state!=='checking')){
+    clearTimeout(firstRoom.timer);
+    firstRoom=null;
+    return false;
+  }
+  // 配置深链可以先展示面板。桥或接口无响应时，在页面的 7 秒兜底前放行场景。
+  if(window.CompanionShell?.section)document.documentElement.dataset.roomReady="";
+  if(firstRoom.timer===null)firstRoom.timer=setTimeout(releaseFirstRoom,5000);
+  const key=layoutKey();
+  if(scoped&&firstRoom.key!==key){
+    firstRoom.key=key;
+    Promise.allSettled([loadRoomLayout(),product.whenDisplayPreferencesReady?.()]).then(()=>{
+      if(layoutKey()===key)releaseFirstRoom();
+    });
+  }
+  return true;
+}
 function mountStage(){
   const mount=$('[data-voxel-room]');
   if(litePerformanceMode||!mount){
@@ -1642,6 +1675,7 @@ function mountStage(){
     });
     return;
   }
+  if(waitForFirstRoom())return;
   if(!window.CompanionShell?.section){
     try{
       renderStageBar();
@@ -6645,8 +6679,13 @@ function renderExpressionOriginal(){
   const sections=[
     ['分段回复','',`<div class="expression-text-workspace"><div id="expressionReplyHost">${renderReply()}</div></div>`,'expression-text'],
     ['语音朗读','',`<div class="expression-voice-workspace"><div id="expressionVoiceReplyHost"></div><div id="voiceReplyPolicyWorkspace"></div></div>`,'expression-voice'],
-    ['表情配图','',`<div class="expression-reaction-workspace">${configEditors('reactionConfigWorkspace',['reaction'],'表情检索')}
-        <div id="semanticExpressionWorkspace" class="expression-semantic-workspace">${consoleLoading('正在读取表情素材…')}</div></div>`,'expression-reaction'],
+    ['表情配图','',`<div class="expression-reaction-workspace reaction-library">
+        <div id="semanticExpressionWorkspace" class="expression-semantic-workspace">${consoleLoading('正在读取表情素材…')}</div>
+        <details class="reaction-fold reaction-retrieval">
+          <summary>${I('sliders-horizontal')}表情检索${I('chevron-down')}</summary>
+          <div class="expression-reaction-workspace">${configEditors('reactionConfigWorkspace',['reaction'],'表情检索')}</div>
+        </details>
+      </div>`,'expression-reaction'],
     ['平台动作','',`<div class="expression-platform-workspace"><div id="expressionPlatformReplyHost"></div>
         ${expressionPerceptionJump('管理撤回原文转写（感知页）')}
         <div id="pokePolicyWorkspace"></div>
@@ -7519,7 +7558,7 @@ const manageSubtitles={
 const allFunctionsGroups=[
   ['开始与账号',[
     ['setup','rocket','开始使用','首次连接、选择对象与决定发送方式'],
-    ['help','message-circle-question','我有问题','插件 Wiki、QQ 交流群、GitHub 仓库、问题反馈与二次开发指引'],
+    ['help','message-circle-question','我有问题','插件 Wiki、QQ 交流群、GitHub 仓库、问题反馈、二次开发与联动项目'],
     ['host','power','账号与会话','Bot 账号、人格映射与会话窗口'],
     ['models','sliders-horizontal','模型与连接','任务模型、备用模型与后台预算'],
     ['phone','smartphone','手机使用','ADB 设备、输入方式与操作范围'],
@@ -8696,6 +8735,7 @@ function renderMaintenancePage(){return renderMaintenancePageOriginal();}
 function renderSetupPage(){return renderSetupPageOriginal();}
 /* 2026-09-30 接回：内容清空期间这一页只渲染一句占位，实现整体保留在 renderHostPageOriginal。挂载点与挂载链从未动过，所以换回名字即可恢复。 */
 function renderHostPage(){return renderHostPageOriginal();}
+
 function renderHelpPage(){
   const wiki='https://vue.syuan.org';
   const repo='https://github.com/menglimi/astrbot_plugin_private_companion';
@@ -8806,6 +8846,7 @@ function renderHelpPage(){
           </a>`).join('')}
       </div>
     </section>
+    ${window.CompanionHelpProjects?.render()||''}
   </div>`;
 }
 
@@ -9350,7 +9391,7 @@ const searchIndex=[
   ['外观与设置','主题、密度、圆角、字号、动效、配置视图与提示引导','palette','manage','appearance',{aliases:['主题','字号','圆角','动效','深色模式','放大辅助文字','记忆搭档提醒','配置视图','新手核心','新手核心 6 项','常用进阶','专家实验室']}],
   ['自定义左上角图标','上传、裁剪并更换陪伴小屋左上角品牌图标，支持一键恢复默认','image-plus','manage','appearance',{openBrandIcon:true,aliases:['自定义图标','左上角图标','面板图标','陪伴小屋图标','更换图标','brand icon','zdytb','zsjtb']}],
   ['全部功能','全局功能开关地图与分域总览','layout-grid','manage','all',{aliases:['全部功能地图','功能开关','功能总览']}],
-  ['我有问题','插件 Wiki、QQ 交流群、GitHub 仓库、问题反馈与二次开发指引','message-circle-question','manage','help',
+  ['我有问题','插件 Wiki、QQ 交流群、GitHub 仓库、问题反馈、二次开发与联动项目','message-circle-question','manage','help',
     {aliases:['帮助','求助','加群','QQ群','群号','交流群','Wiki','插件 Wiki','使用教程','教程','故障排查','仓库地址','GitHub','Issue','反馈','提问']}],
   ['支持陪伴小屋','前往爱发电自愿投喂，或给 GitHub 仓库点 Star','heart','manage','help',
     {anchor:'helpSupport',aliases:['爱发电','投喂','赞助','打赏','捐赠','Star','点星','ifdian','afdian']}],
@@ -9358,6 +9399,8 @@ const searchIndex=[
     {anchor:'helpDevelopment',aliases:['扩展开发','拓展开发','CEP','二次开发','贡献指南','开发文档','源码结构',
       '二次开发要求','维护者要求','开源','公开源码','非商业用途','商用','自愿捐助','产品卖点','许可证',
       '源码共享许可','许可全文','贡献授权','独立联动','LicenseRef-Private-Companion-NC-1.0']}],
+  ['联动 / 二改插件整理','查看联动插件、二改版本、跨平台移植与配套客户端','blocks','manage','help',
+    {anchor:'helpProjects',aliases:['联动插件','二改插件','衍生项目','插件生态','第三方扩展','精简版','移植版']}],
 ];
 const configSearchLocations={
   'device.phone':{next:'manage',tab:'phone',root:'#phoneAdbWorkspace'},
@@ -12584,6 +12627,7 @@ document.addEventListener('paste',event=>{
 });
 document.addEventListener('input',event=>{
   const el=event.target;
+  if(el.dataset.helpProjectSearch!==undefined){window.CompanionHelpProjects.filter(el);return;}
   if(el.dataset.allFeatureFilter!==undefined){if(!event.isComposing)scheduleAllFeatureFilter(el.value);return;}
   /* QQ 空间的草稿只在这里同步进状态：动作结束后整块重画，正文才不会丢。 */
   if(el.dataset.qzoneDraft==='publish'){qzoneState.publishDraft=el.value;qzoneCounts();}
